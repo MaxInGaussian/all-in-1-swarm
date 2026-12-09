@@ -12,6 +12,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 
+import { TurnActivityTracker } from "./activity.mjs";
 import {
   discoverSessions,
   isConversationOnDisk,
@@ -2340,6 +2341,16 @@ export class FeishuBridge {
       onLog: (level, msg) => this.logger(level, msg),
     });
 
+    const activityTracker =
+      this.config.streamSteps !== false
+        ? new TurnActivityTracker({
+            agyHome: this.config.agyHome,
+            conversationId: conversationId || "",
+            cwd: safeCwd,
+            now: this.now,
+          })
+        : null;
+
     const run = {
       runId,
       scopeKey,
@@ -2360,6 +2371,7 @@ export class FeishuBridge {
       latestEntry: null,
       boardPostsInTurn: 0,
       watcher: null,
+      activityTracker,
       evolveContext: evolveContext || null,
       evolveWatcher: null,
       evolveSnapshot: null,
@@ -2371,8 +2383,17 @@ export class FeishuBridge {
 
     const isCurrentRun = () => this.activeRuns.get(scopeKey)?.runId === runId;
 
-    const renderDashboard = (status = "running", note = "") =>
-      buildDashboardCard({
+    const renderDashboard = (status = "running", note = "", { isFinal = false } = {}) => {
+      const activity = activityTracker
+        ? activityTracker.getSnapshot({
+            status: isFinal ? "done" : status,
+            nowMs: this.now(),
+          })
+        : null;
+      if (activity && isFinal) {
+        activity.expanded = false;
+      }
+      return buildDashboardCard({
         status,
         title: run.snapshot.title || run.title,
         goal: run.snapshot.goal,
@@ -2382,11 +2403,13 @@ export class FeishuBridge {
         members: run.snapshot.members,
         latestEntry: run.latestEntry,
         evolve: run.evolveSnapshot,
+        activity,
         queuedCount: run.queuedPrompt ? 1 : 0,
         permissionPrompt: status === "running" || status === "blocked" ? run.permissionPrompt : "",
         note,
         maxCardBytes: this.config.maxCardBytes,
       });
+    };
 
     run.refreshDashboard = (note = "") => {
       if (!isCurrentRun()) return;
@@ -2612,13 +2635,25 @@ export class FeishuBridge {
             },
             onInit: ({ conversationId: initCid }) => {
               if (!isCurrentRun()) return;
-              if (initCid) attachWatcher(initCid);
+              if (initCid) {
+                activityTracker?.setConversationId(initCid);
+                attachWatcher(initCid);
+              }
               run.refreshDashboard();
             },
-            onStepUpdate: (_step, meta) => {
+            onStepUpdate: (step, meta) => {
               if (!isCurrentRun()) return;
+              let dirty = false;
               if (!meta?.isPermissionStep && run.permissionPrompt) {
                 run.permissionPrompt = "";
+                dirty = true;
+              }
+              if (activityTracker && !meta?.isPermissionStep) {
+                if (activityTracker.ingestStep(step)) {
+                  dirty = true;
+                }
+              }
+              if (dirty) {
                 run.refreshDashboard();
               }
             },
@@ -2742,6 +2777,8 @@ export class FeishuBridge {
         }
       }
 
+      activityTracker?.finalize(finalStatus);
+
       await dashboard.flush(
         renderDashboard(
           finalStatus,
@@ -2755,7 +2792,8 @@ export class FeishuBridge {
                   ? "Turn ended with an error. See final card below."
                   : finalCardStatus === "waiting_input"
                     ? "Waiting for your reply or confirmation."
-                    : "Turn finished."
+                    : "Turn finished.",
+          { isFinal: true }
         )
       );
 

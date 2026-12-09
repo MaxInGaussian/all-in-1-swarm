@@ -192,24 +192,37 @@ export function enforceCardBudget(card, maxCardBytes = DEFAULT_MAX_CARD_BYTES) {
   const cloned = JSON.parse(JSON.stringify(card));
   const elements = cloned?.body?.elements;
   if (Array.isArray(elements)) {
-    // Phase 1: Iteratively trim the largest markdown element until within budget.
-    for (let pass = 0; pass < 20 && measurePatchEnvelopeBytes(cloned) > effectiveMax; pass += 1) {
-      let largestIdx = -1;
-      let largestLen = 0;
-      for (let i = 0; i < elements.length; i += 1) {
-        const el = elements[i];
+    const collectMarkdownNodes = () => {
+      const nodes = [];
+      for (const el of elements) {
         if (el?.tag === "markdown" && typeof el.content === "string") {
-          const b = Buffer.byteLength(el.content, "utf8");
-          if (b > largestLen) {
-            largestLen = b;
-            largestIdx = i;
+          nodes.push(el);
+        } else if (el?.tag === "collapsible_panel" && Array.isArray(el.elements)) {
+          for (const child of el.elements) {
+            if (child?.tag === "markdown" && typeof child.content === "string") {
+              nodes.push(child);
+            }
           }
         }
       }
-      if (largestIdx === -1 || largestLen <= 64) break;
+      return nodes;
+    };
+
+    // Phase 1: Iteratively trim the largest markdown element (including inside collapsible_panel) until within budget.
+    for (let pass = 0; pass < 24 && measurePatchEnvelopeBytes(cloned) > effectiveMax; pass += 1) {
+      let largestNode = null;
+      let largestLen = 0;
+      for (const node of collectMarkdownNodes()) {
+        const b = Buffer.byteLength(node.content, "utf8");
+        if (b > largestLen) {
+          largestLen = b;
+          largestNode = node;
+        }
+      }
+      if (!largestNode || largestLen <= 64) break;
       const targetBytes = Math.max(48, Math.floor(largestLen * 0.6));
-      elements[largestIdx].content = truncateUtf8(
-        elements[largestIdx].content,
+      largestNode.content = truncateUtf8(
+        largestNode.content,
         targetBytes,
         "\n… *(truncated to fit Feishu card limit)*"
       );
@@ -303,6 +316,7 @@ export function buildDashboardCard({
   members = {},
   latestEntry = null,
   evolve = null,
+  activity = null,
   queuedCount = 0,
   permissionPrompt = "",
   note = "",
@@ -337,11 +351,21 @@ export function buildDashboardCard({
     });
   }
 
+  const hasActivity = Boolean(activity && activity.hasActivity);
   const rosterMd = formatRosterLines(members);
   if (rosterMd) {
     elements.push({
       tag: "markdown",
       content: `**Swarm Roster**\n${rosterMd}`,
+    });
+  } else if (status === "running" && hasActivity && activity.currentLine) {
+    const focusPrefix =
+      activity.focusLine && !activity.currentLine.includes(activity.focusLine)
+        ? `🎯 **${truncateUtf8(activity.focusLine, 120)}**\n`
+        : "";
+    elements.push({
+      tag: "markdown",
+      content: `${focusPrefix}${truncateUtf8(activity.currentLine, 260)}`,
     });
   } else {
     elements.push({
@@ -350,6 +374,51 @@ export function buildDashboardCard({
         status === "running"
           ? "🐝 **Coordinator active** — waiting for Swarm board or response…"
           : `**Session:** \`${shortId}\``,
+    });
+  }
+
+  if (rosterMd && status === "running" && hasActivity && activity.currentLine) {
+    const focusPrefix =
+      activity.focusLine && !activity.currentLine.includes(activity.focusLine)
+        ? `🎯 **${truncateUtf8(activity.focusLine, 120)}**\n`
+        : "";
+    elements.push({
+      tag: "markdown",
+      content: `${focusPrefix}${truncateUtf8(activity.currentLine, 260)}`,
+    });
+  }
+
+  if (hasActivity && Array.isArray(activity.lines) && activity.lines.length > 0) {
+    const panelLines = [];
+    if (activity.hiddenEarlierCount > 0) {
+      const noun = activity.hiddenEarlierCount === 1 ? "step" : "steps";
+      panelLines.push(`*… +${activity.hiddenEarlierCount} earlier ${noun}*`);
+    }
+    panelLines.push(...activity.lines);
+    elements.push({
+      tag: "collapsible_panel",
+      expanded: Boolean(activity.expanded),
+      padding: "6px 10px 6px 10px",
+      vertical_spacing: "4px",
+      border: {
+        color: "grey",
+        corner_radius: "6px",
+      },
+      header: {
+        title: {
+          tag: "markdown",
+          content: `**${truncateUtf8(activity.headerSummary || "Activity", 140)}**`,
+        },
+        background_color: "grey",
+        padding: "6px 10px 6px 10px",
+        vertical_align: "center",
+      },
+      elements: [
+        {
+          tag: "markdown",
+          content: panelLines.join("\n"),
+        },
+      ],
     });
   }
 

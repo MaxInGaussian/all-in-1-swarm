@@ -132,6 +132,7 @@ async function runStatus(config) {
     remote_workspace_switching: config.allowedWorkspaces.length > 0,
     busy_policy: config.busyPolicy,
     stream_briefs: config.streamBriefs,
+    stream_steps: config.streamSteps,
     agy_print_timeout: config.agyPrintTimeout,
     resumable_sessions_found: sessions.length,
     lark_event_bus: larkEventStatus

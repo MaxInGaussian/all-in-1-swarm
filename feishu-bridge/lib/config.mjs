@@ -400,6 +400,7 @@ export function loadConfig({
     replyInThread: parseBool(merged.FEISHU_REPLY_IN_THREAD, true),
     streamBriefs,
     groupStreamBriefs,
+    streamSteps: parseBool(merged.FEISHU_STREAM_STEPS, true),
     busyPolicy,
     armedTtlMs: parsePositiveInt(merged.FEISHU_ARMED_TTL_MS, 10 * 60 * 1000, {
       min: 10_000,
