@@ -148,6 +148,38 @@ test("FeishuBridge enforces auth, bot/edit filtering, group @bot mention (with C
     const r5Dup = await bridge.handleIncomingEvent(groupEvt);
     assert.equal(r5Dup.reason, "duplicate_message");
     assert.equal(lark.calls.sendCard.length, 1);
+
+    // Newly created Feishu `post` (rich-text) messages often have update_time ~100ms after
+    // create_time due to server-side normalization and must NOT be dropped as `message_edit`.
+    const rPostFresh = await bridge.handleIncomingEvent({
+      message_id: "om_6_post_fresh",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_allowed1",
+      sender_type: "user",
+      message_type: "post",
+      content: "/help",
+      create_time: "1796838988945",
+      update_time: "1796838989047",
+    });
+    assert.equal(rPostFresh.handled, true);
+    assert.equal(rPostFresh.command, "help");
+    assert.equal(lark.calls.sendCard.length, 2);
+
+    // A genuinely edited `post` message (>= 5s later) is still filtered as `message_edit`.
+    const rPostEdited = await bridge.handleIncomingEvent({
+      message_id: "om_7_post_edited",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_allowed1",
+      sender_type: "user",
+      message_type: "post",
+      content: "/help",
+      create_time: "1796838988945",
+      update_time: "1796838995000",
+    });
+    assert.equal(rPostEdited.reason, "message_edit");
+    assert.equal(lark.calls.sendCard.length, 2);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

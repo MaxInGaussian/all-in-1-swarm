@@ -398,8 +398,22 @@ export class FeishuBridge {
     if (!event.sender_id || !event.chat_id || !event.message_id) {
       return { ok: false, reason: "missing_required_fields" };
     }
+    const msgType = event.message_type || event.msg_type || "text";
     if (event.update_time && event.create_time && event.update_time !== event.create_time) {
-      return { ok: false, reason: "message_edit" };
+      const createMs = Number(event.create_time);
+      const updateMs = Number(event.update_time);
+      // Feishu server-side normalization on newly created `post` (rich-text) messages
+      // frequently bumps `update_time` by ~50–500ms after `create_time` (e.g. +102ms).
+      // Only treat it as an edit when timestamps are non-numeric or drift beyond the grace window.
+      const editThresholdMs = msgType === "post" ? 5_000 : 1_000;
+      const isServerPostProcessing =
+        Number.isFinite(createMs) &&
+        Number.isFinite(updateMs) &&
+        updateMs >= createMs &&
+        updateMs - createMs < editThresholdMs;
+      if (!isServerPostProcessing) {
+        return { ok: false, reason: "message_edit" };
+      }
     }
 
     const senderAllowed = this.config.allowedOpenIds.includes(event.sender_id);
@@ -425,7 +439,6 @@ export class FeishuBridge {
       return { ok: false, reason: "chat_not_allowed" };
     }
 
-    const msgType = event.message_type || "text";
     if (msgType !== "text" && msgType !== "post") {
       return { ok: false, reason: "unsupported_message_type" };
     }
@@ -568,6 +581,12 @@ export class FeishuBridge {
 
     const auth = this.authorizeEvent(event);
     if (!auth.ok) {
+      if (auth.reason !== "non_user_sender") {
+        this.logger(
+          "info",
+          `Ignored incoming event (${auth.reason}): msg=${event?.message_id || "?"} type=${event?.message_type || event?.msg_type || "?"}`
+        );
+      }
       return { handled: false, reason: auth.reason };
     }
 
