@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdtempSync,
   mkdirSync,
@@ -16,12 +17,16 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseEnvContent } from "../lib/config.mjs";
 import {
+  HEADLESS_MCP_ALLOW_RULES,
   extractBotInfo,
   extractChatList,
   extractUserOpenId,
   formatEnvValue,
+  inspectAgyHeadlessSettings,
+  mergeAgyHeadlessSettings,
   mergeEnvContent,
   parseLarkAuthState,
+  writeAgyHeadlessSettingsAtomic,
   writeEnvFileAtomic,
 } from "../lib/setup-helpers.mjs";
 
@@ -161,6 +166,85 @@ test("mergeEnvContent & writeEnvFileAtomic preserve custom keys, quote spaces, e
   }
 });
 
+test("mergeAgyHeadlessSettings, inspectAgyHeadlessSettings, and writeAgyHeadlessSettingsAtomic preserve existing settings and enforce safety checks", () => {
+  const dir = mkdtempSync(join(tmpdir(), "setup-agy-settings-"));
+  try {
+    const settingsPath = join(dir, ".gemini", "antigravity-cli", "settings.json");
+
+    const before = inspectAgyHeadlessSettings(settingsPath);
+    assert.equal(before.exists, false);
+    assert.equal(before.validJson, true);
+    assert.equal(before.configured, false);
+    assert.deepEqual(before.missingMcpRules, [...HEADLESS_MCP_ALLOW_RULES]);
+
+    // Seed an existing settings.json with custom keys and deny/ask/allow rules
+    mkdirSync(dirname(settingsPath), { recursive: true });
+    writeFileSync(
+      settingsPath,
+      JSON.stringify(
+        {
+          colorScheme: "tokyo night",
+          toolPermission: "request-review",
+          permissions: {
+            allow: ["command(git)", "mcp(codex-bridge_codex/*)"],
+            deny: ["command(rm -rf)"],
+            ask: ["command(git push)"],
+          },
+        },
+        null,
+        2
+      )
+    );
+
+    const mid = inspectAgyHeadlessSettings(settingsPath);
+    assert.equal(mid.exists, true);
+    assert.equal(mid.configured, false);
+    assert.deepEqual(mid.missingMcpRules, ["mcp(coding-bridge_models/*)"]);
+    assert.equal(mid.hasDenyRules, true);
+
+    const res = writeAgyHeadlessSettingsAtomic(settingsPath);
+    assert.equal(res.ok, true);
+    assert.equal(res.created, false);
+    assert.equal(lstatSync(settingsPath).mode & 0o777, 0o600);
+
+    const written = JSON.parse(readFileSync(settingsPath, "utf8"));
+    assert.equal(written.colorScheme, "tokyo night");
+    assert.equal(written.toolPermission, "always-proceed");
+    assert.equal(written.allowNonWorkspaceAccess, true);
+    assert.deepEqual(written.permissions.allow, [
+      "command(git)",
+      "mcp(codex-bridge_codex/*)",
+      "mcp(coding-bridge_models/*)",
+    ]);
+    assert.deepEqual(written.permissions.deny, ["command(rm -rf)"]);
+    assert.deepEqual(written.permissions.ask, ["command(git push)"]);
+
+    const after = inspectAgyHeadlessSettings(settingsPath);
+    assert.equal(after.configured, true);
+    assert.deepEqual(after.missingMcpRules, []);
+
+    // Wildcard mcp(*) satisfies MCP requirement without duplicating specific rules
+    const wildcardMerged = mergeAgyHeadlessSettings({
+      permissions: { allow: ["mcp(*)"] },
+    });
+    assert.deepEqual(wildcardMerged.permissions.allow, ["mcp(*)"]);
+
+    // Reject symlinks
+    const linkPath = join(dir, "symlink-settings.json");
+    symlinkSync(settingsPath, linkPath);
+    assert.equal(inspectAgyHeadlessSettings(linkPath).validJson, false);
+    assert.throws(() => writeAgyHeadlessSettingsAtomic(linkPath), /symlink/);
+
+    // Reject corrupt JSON instead of clobbering user file
+    const badPath = join(dir, "corrupt.json");
+    writeFileSync(badPath, "{ not valid json");
+    assert.equal(inspectAgyHeadlessSettings(badPath).validJson, false);
+    assert.throws(() => writeAgyHeadlessSettingsAtomic(badPath), /invalid JSON/i);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("setup_feishu.sh guides QR login when whoami != user, fetches open_id via contact +get-user --as user, and writes 0600 env", () => {
   const dir = mkdtempSync(join(tmpdir(), "setup-feishu-e2e-"));
   try {
@@ -228,7 +312,8 @@ fi
     // 7. Verbosity -> 1 (compact)
     // 8. Auto /all-in-1-swarm prefix -> y
     // 9. Customize advanced agy defaults -> n
-    // 10. Install ./install.sh now? -> n
+    // 10. Configure headless agy CLI permissions (~/.gemini/antigravity-cli/settings.json)? [Y/n] -> "" (default Y)
+    // 11. Install ./install.sh now? -> n
     const answers = [
       "y",
       "y",
@@ -239,6 +324,7 @@ fi
       "1",
       "y",
       "n",
+      "",
       "n",
       "",
     ].join("\n");
@@ -271,6 +357,16 @@ fi
     assert.equal(parsed.FEISHU_BOT_OPEN_ID, "ou_mock_bot_01");
     assert.equal(parsed.FEISHU_STREAM_BRIEFS, "compact");
     assert.equal(parsed.FEISHU_AUTO_SWARM_PREFIX, "true");
+
+    // Step 5 defaulted to Y, explained trade-offs, and created ~/.gemini/antigravity-cli/settings.json (0600)
+    assert.match(res.stdout, /Security trade-off/i);
+    const agySettingsPath = join(fakeHome, ".gemini", "antigravity-cli", "settings.json");
+    assert.equal(existsSync(agySettingsPath), true);
+    assert.equal(lstatSync(agySettingsPath).mode & 0o777, 0o600);
+    const agySettings = JSON.parse(readFileSync(agySettingsPath, "utf8"));
+    assert.equal(agySettings.toolPermission, "always-proceed");
+    assert.equal(agySettings.allowNonWorkspaceAccess, true);
+    assert.deepEqual(agySettings.permissions?.allow, [...HEADLESS_MCP_ALLOW_RULES]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -345,7 +441,8 @@ fi
     // 10. model -> gemini-4-neon-high
     // 11. effort -> high
     // 12. mode -> accept-edits
-    // 13. Run install.sh? -> n
+    // 13. Configure headless agy CLI permissions? [Y/n] -> n (verify opt-out leaves settings.json untouched)
+    // 14. Run install.sh? -> n
     const answers = [
       "1",
       "y",
@@ -359,6 +456,7 @@ fi
       "gemini-4-neon-high",
       "high",
       "accept-edits",
+      "n",
       "n",
       "",
     ].join("\n");
@@ -389,6 +487,10 @@ fi
     assert.equal(parsed.FEISHU_AGY_MODEL, "gemini-4-neon-high");
     assert.equal(parsed.FEISHU_AGY_EFFORT, "high");
     assert.equal(parsed.FEISHU_AGY_MODE, "accept-edits");
+
+    // Declining Step 5 leaves ~/.gemini/antigravity-cli/settings.json untouched
+    const agySettingsPath = join(fakeHome, ".gemini", "antigravity-cli", "settings.json");
+    assert.equal(existsSync(agySettingsPath), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -13,12 +13,13 @@
 
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discoverSessions } from "../lib/agy.mjs";
 import { FeishuBridge } from "../lib/bridge.mjs";
 import { BRIDGE_VERSION, loadConfig } from "../lib/config.mjs";
 import { LarkClient } from "../lib/lark.mjs";
+import { inspectAgyHeadlessSettings } from "../lib/setup-helpers.mjs";
 
 function checkAgyExecutable(agyBin) {
   return new Promise((resolve) => {
@@ -45,7 +46,7 @@ function printHelp() {
   process.stdout.write(
     `all-in-1-swarm-feishu v${BRIDGE_VERSION} — Feishu mobile IM bridge for all-in-1-swarm\n\n` +
       `Usage:\n` +
-      `  all-in-1-swarm-feishu setup [--env <path>] [--skip-start]\n` +
+      `  all-in-1-swarm-feishu setup [--env <path>] [--skip-start] [--skip-agy-permissions]\n` +
       `  all-in-1-swarm-feishu start [--env <path>]\n` +
       `  all-in-1-swarm-feishu status [--env <path>]\n` +
       `  all-in-1-swarm-feishu doctor [--env <path>]\n` +
@@ -161,6 +162,29 @@ async function runDoctor(config) {
   checks.push({
     name: "agy_binary",
     ...agyCheck,
+  });
+
+  const agySettingsPath =
+    process.env.AGY_CLI_SETTINGS_FILE ||
+    join(config.homeDir, ".gemini", "antigravity-cli", "settings.json");
+  const agyPerms = inspectAgyHeadlessSettings(agySettingsPath);
+  checks.push({
+    name: "agy_headless_permissions",
+    ok: true,
+    configured: config.agyDangerouslySkipPermissions || agyPerms.configured,
+    mode: config.agyDangerouslySkipPermissions
+      ? "dangerously-skip-permissions"
+      : agyPerms.configured
+        ? "settings.json"
+        : "unconfigured",
+    settings_path: agyPerms.path,
+    missing_mcp_rules: config.agyDangerouslySkipPermissions ? [] : agyPerms.missingMcpRules,
+    note: config.agyDangerouslySkipPermissions
+      ? "FEISHU_AGY_DANGEROUSLY_SKIP_PERMISSIONS=true"
+      : agyPerms.configured
+        ? "headless agy permissions configured in settings.json"
+        : agyPerms.error ||
+          "headless agy turns calling MCP tools may auto-deny; re-run `all-in-1-swarm-feishu setup` to configure ~/.gemini/antigravity-cli/settings.json",
   });
 
   try {

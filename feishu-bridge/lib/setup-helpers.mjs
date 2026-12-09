@@ -24,6 +24,15 @@ import { parseEnvContent } from "./config.mjs";
 const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]+$/;
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]+$/;
 
+export const HEADLESS_MCP_ALLOW_RULES = Object.freeze([
+  "mcp(codex-bridge_codex/*)",
+  "mcp(coding-bridge_models/*)",
+]);
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 function safeJsonParse(raw) {
   const text = String(raw || "").trim();
   if (!text) return null;
@@ -325,6 +334,235 @@ export function writeEnvFileAtomic(envPath, updates, { templatePath = "" } = {})
   return resolved;
 }
 
+/**
+ * Merges the headless `agy` CLI permission policy (Plan 1) into an existing
+ * `~/.gemini/antigravity-cli/settings.json` object while preserving all other
+ * user settings and existing `permissions.allow` / `ask` / `deny` rules.
+ */
+export function mergeAgyHeadlessSettings(
+  existingObj = {},
+  { mcpAllowRules = HEADLESS_MCP_ALLOW_RULES } = {}
+) {
+  const base = existingObj === null || existingObj === undefined ? {} : existingObj;
+  if (!isPlainObject(base)) {
+    throw new Error("Expected agy settings.json root to be a JSON object.");
+  }
+
+  const rawPerms = base.permissions;
+  if (rawPerms !== undefined && !isPlainObject(rawPerms)) {
+    throw new Error("Expected agy settings.json `permissions` field to be a JSON object.");
+  }
+  const basePerms = rawPerms ? { ...rawPerms } : {};
+
+  if (basePerms.allow !== undefined && !Array.isArray(basePerms.allow)) {
+    throw new Error("Expected agy settings.json `permissions.allow` field to be an array.");
+  }
+  const allowList = Array.isArray(basePerms.allow) ? [...basePerms.allow] : [];
+  const hasWildcardMcp = allowList.includes("mcp(*)");
+
+  if (!hasWildcardMcp) {
+    for (const rule of mcpAllowRules) {
+      if (!allowList.includes(rule)) {
+        allowList.push(rule);
+      }
+    }
+  }
+
+  return {
+    ...base,
+    toolPermission: "always-proceed",
+    allowNonWorkspaceAccess: true,
+    permissions: {
+      ...basePerms,
+      allow: allowList,
+    },
+  };
+}
+
+/**
+ * Inspects `~/.gemini/antigravity-cli/settings.json` for headless Feishu readiness.
+ */
+export function inspectAgyHeadlessSettings(
+  settingsPath,
+  { mcpAllowRules = HEADLESS_MCP_ALLOW_RULES } = {}
+) {
+  const resolved = resolve(settingsPath);
+  if (!existsSync(resolved)) {
+    return {
+      path: resolved,
+      exists: false,
+      validJson: true,
+      configured: false,
+      toolPermission: "",
+      allowNonWorkspaceAccess: false,
+      missingMcpRules: [...mcpAllowRules],
+      hasDenyRules: false,
+      error: "",
+    };
+  }
+
+  const st = lstatSync(resolved);
+  if (st.isSymbolicLink()) {
+    return {
+      path: resolved,
+      exists: true,
+      validJson: false,
+      configured: false,
+      toolPermission: "",
+      allowNonWorkspaceAccess: false,
+      missingMcpRules: [...mcpAllowRules],
+      hasDenyRules: false,
+      error: `Refusing to read symlinked settings file: ${resolved}`,
+    };
+  }
+  if (!st.isFile()) {
+    return {
+      path: resolved,
+      exists: true,
+      validJson: false,
+      configured: false,
+      toolPermission: "",
+      allowNonWorkspaceAccess: false,
+      missingMcpRules: [...mcpAllowRules],
+      hasDenyRules: false,
+      error: `Expected regular file at ${resolved}`,
+    };
+  }
+
+  let parsed;
+  try {
+    const raw = readFileSync(resolved, "utf8").trim();
+    parsed = raw ? JSON.parse(raw) : {};
+  } catch (err) {
+    return {
+      path: resolved,
+      exists: true,
+      validJson: false,
+      configured: false,
+      toolPermission: "",
+      allowNonWorkspaceAccess: false,
+      missingMcpRules: [...mcpAllowRules],
+      hasDenyRules: false,
+      error: `Invalid JSON in ${resolved}: ${err.message}`,
+    };
+  }
+
+  if (!isPlainObject(parsed)) {
+    return {
+      path: resolved,
+      exists: true,
+      validJson: false,
+      configured: false,
+      toolPermission: "",
+      allowNonWorkspaceAccess: false,
+      missingMcpRules: [...mcpAllowRules],
+      hasDenyRules: false,
+      error: `Expected JSON object in ${resolved}`,
+    };
+  }
+
+  const toolPermission = typeof parsed.toolPermission === "string" ? parsed.toolPermission : "";
+  const allowNonWorkspaceAccess = parsed.allowNonWorkspaceAccess === true;
+  const allowList = Array.isArray(parsed.permissions?.allow) ? parsed.permissions.allow : [];
+  const hasWildcardMcp = allowList.includes("mcp(*)");
+  const missingMcpRules = hasWildcardMcp
+    ? []
+    : mcpAllowRules.filter((rule) => !allowList.includes(rule));
+  const hasDenyRules =
+    Array.isArray(parsed.permissions?.deny) && parsed.permissions.deny.length > 0;
+
+  return {
+    path: resolved,
+    exists: true,
+    validJson: true,
+    configured:
+      toolPermission === "always-proceed" &&
+      allowNonWorkspaceAccess &&
+      missingMcpRules.length === 0,
+    toolPermission,
+    allowNonWorkspaceAccess,
+    missingMcpRules,
+    hasDenyRules,
+    error: "",
+  };
+}
+
+/**
+ * Atomically merges and writes the headless `agy` CLI permission policy into
+ * `~/.gemini/antigravity-cli/settings.json` with `0600` permissions (refusing symlinks).
+ */
+export function writeAgyHeadlessSettingsAtomic(
+  settingsPath,
+  { mcpAllowRules = HEADLESS_MCP_ALLOW_RULES } = {}
+) {
+  const resolved = resolve(settingsPath);
+  const parentDir = dirname(resolved);
+
+  if (!existsSync(parentDir)) {
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  } else if (lstatSync(parentDir).isSymbolicLink()) {
+    throw new Error(`Refusing to write inside symlinked directory: ${parentDir}`);
+  }
+
+  let existing = {};
+  let existed = false;
+  if (existsSync(resolved)) {
+    const st = lstatSync(resolved);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlinked settings file: ${resolved}`);
+    }
+    if (!st.isFile()) {
+      throw new Error(`Expected regular file at ${resolved}`);
+    }
+    existed = true;
+    const raw = readFileSync(resolved, "utf8").trim();
+    if (raw) {
+      try {
+        existing = JSON.parse(raw);
+      } catch (err) {
+        throw new Error(`Cannot merge invalid JSON in ${resolved}: ${err.message}`);
+      }
+    }
+  }
+
+  const nextSettings = mergeAgyHeadlessSettings(existing, { mcpAllowRules });
+  const nextContent = JSON.stringify(nextSettings, null, 2) + "\n";
+  const tmpPath = `${resolved}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
+
+  let fd = -1;
+  try {
+    fd = openSync(tmpPath, "wx", 0o600);
+    writeSync(fd, nextContent, 0, "utf8");
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = -1;
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, resolved);
+    chmodSync(resolved, 0o600);
+  } catch (err) {
+    if (fd !== -1) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+
+  return {
+    ok: true,
+    path: resolved,
+    created: !existed,
+    settings: nextSettings,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // CLI dispatcher for `setup_feishu.sh` (avoids any `jq` / Python dependency)
 // ---------------------------------------------------------------------------
@@ -384,6 +622,26 @@ function runCli(argv) {
     const updates = JSON.parse(readStdin());
     const written = writeEnvFileAtomic(envPath, updates, { templatePath });
     process.stdout.write(JSON.stringify({ ok: true, path: written }) + "\n");
+    return;
+  }
+
+  if (cmd === "inspect-agy-settings") {
+    const settingsPath = argv[1] || "";
+    if (!settingsPath) {
+      throw new Error("Usage: setup-helpers.mjs inspect-agy-settings <settingsPath>");
+    }
+    const info = inspectAgyHeadlessSettings(settingsPath);
+    process.stdout.write(JSON.stringify(info) + "\n");
+    return;
+  }
+
+  if (cmd === "configure-agy-settings") {
+    const settingsPath = argv[1] || "";
+    if (!settingsPath) {
+      throw new Error("Usage: setup-helpers.mjs configure-agy-settings <settingsPath>");
+    }
+    const result = writeAgyHeadlessSettingsAtomic(settingsPath);
+    process.stdout.write(JSON.stringify(result) + "\n");
     return;
   }
 

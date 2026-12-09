@@ -5,7 +5,8 @@
 #   2. Logging in as Feishu user via `lark-cli auth login` when needed (QR code)
 #   3. Auto-fetching your `open_id` via `lark-cli contact +get-user --as user`
 #   4. Interactive Q&A for default cwd, allowed workspaces, group mode & streaming
-#   5. Safely writing ~/.config/feishu-bridge.env (0600) + running `doctor`
+#   5. Configuring headless `agy` CLI permissions (~/.gemini/antigravity-cli/settings.json)
+#   6. Safely writing ~/.config/feishu-bridge.env (0600) + running `doctor`
 set -euo pipefail
 
 SCRIPT_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,8 +31,10 @@ else
 fi
 
 ENV_FILE="${FEISHU_BRIDGE_ENV:-${HOME}/.config/feishu-bridge.env}"
+AGY_SETTINGS_FILE="${AGY_CLI_SETTINGS_FILE:-${HOME}/.gemini/antigravity-cli/settings.json}"
 NON_INTERACTIVE=0
 SKIP_START=0
+SKIP_AGY_PERMISSIONS=0
 
 usage() {
   cat <<'EOF'
@@ -42,13 +45,15 @@ One-step guided setup for all-in-1-swarm Feishu mobile control:
   2. Logs in with your Feishu user identity if `lark-cli whoami` is not user
   3. Auto-fetches your open_id via `lark-cli contact +get-user --as user`
   4. Asks for default workspace (cwd), allowed workspaces, group settings & verbosity
-  5. Writes ~/.config/feishu-bridge.env (mode 0600) and runs `all-in-1-swarm-feishu doctor`
+  5. Optionally configures headless `agy` CLI permissions (~/.gemini/antigravity-cli/settings.json)
+  6. Writes ~/.config/feishu-bridge.env (mode 0600) and runs `all-in-1-swarm-feishu doctor`
 
 Options:
-  --env <path>         Target env file (default: ~/.config/feishu-bridge.env)
-  --skip-start         Do not prompt to start `all-in-1-swarm-feishu start` at the end
-  --non-interactive    Accept auto-detected values & env/default settings without prompting
-  -h, --help           Show this help message
+  --env <path>             Target env file (default: ~/.config/feishu-bridge.env)
+  --skip-start             Do not prompt to start `all-in-1-swarm-feishu start` at the end
+  --skip-agy-permissions   Skip configuring ~/.gemini/antigravity-cli/settings.json
+  --non-interactive        Accept auto-detected values & env/default settings without prompting
+  -h, --help               Show this help message
 EOF
 }
 
@@ -68,6 +73,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-start)
       SKIP_START=1
+      shift
+      ;;
+    --skip-agy-permissions)
+      SKIP_AGY_PERMISSIONS=1
       shift
       ;;
     --non-interactive)
@@ -229,7 +238,7 @@ echo "lark-cli:    ${LARK_BIN}"
 # ---------------------------------------------------------------------------
 # Step 1: Verify or create Feishu/Lark bot via `lark-cli config init`
 # ---------------------------------------------------------------------------
-step "Step 1/5: Check Feishu/Lark Bot Configuration"
+step "Step 1/6: Check Feishu/Lark Bot Configuration"
 refresh_lark_auth
 
 if [[ "${LARK_HAS_APP}" != "true" || "${LARK_BOT_READY}" != "true" ]]; then
@@ -272,7 +281,7 @@ fi
 # ---------------------------------------------------------------------------
 # Step 2: Ensure Feishu User Identity (QR-code login if whoami != user)
 # ---------------------------------------------------------------------------
-step "Step 2/5: Check Feishu User Login (for auto-fetching your open_id)"
+step "Step 2/6: Check Feishu User Login (for auto-fetching your open_id)"
 if [[ "${LARK_WHOAMI_ID}" != "user" && "${LARK_USER_READY}" != "true" ]]; then
   warn "Current lark-cli identity is '${LARK_WHOAMI_ID:-bot}' (no user OAuth session yet)."
   echo "We will open a QR code login (\`lark-cli auth login --domain contact,im\`) so we can automatically read your open_id."
@@ -298,7 +307,7 @@ fi
 # ---------------------------------------------------------------------------
 # Step 3: Auto-fetch your open_id via `lark-cli contact +get-user --as user`
 # ---------------------------------------------------------------------------
-step "Step 3/5: Detect Your Feishu open_id"
+step "Step 3/6: Detect Your Feishu open_id"
 EXISTING_OPEN_IDS="$(read_existing_env FEISHU_ALLOWED_OPEN_IDS)"
 AUTO_OPEN_ID=""
 AUTO_USER_NAME=""
@@ -356,7 +365,7 @@ fi
 # ---------------------------------------------------------------------------
 # Step 4: Interactive Q&A for Default CWD & Important Settings
 # ---------------------------------------------------------------------------
-step "Step 4/5: Configure Workspace & Bridge Preferences"
+step "Step 4/6: Configure Workspace & Bridge Preferences"
 
 DEFAULT_CWD_INIT="$(read_existing_env FEISHU_DEFAULT_CWD)"
 if [[ -z "${DEFAULT_CWD_INIT}" ]]; then
@@ -506,9 +515,65 @@ if [[ "${NON_INTERACTIVE}" -eq 0 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Step 5: Write ~/.config/feishu-bridge.env (0600) + Verify with `doctor`
+# Step 5: Configure Headless `agy` CLI Permissions (~/.gemini/antigravity-cli/settings.json)
 # ---------------------------------------------------------------------------
-step "Step 5/5: Save Configuration & Run Health Check"
+step "Step 5/6: Configure Headless agy CLI Permissions"
+
+if [[ "${SKIP_AGY_PERMISSIONS}" -eq 1 ]]; then
+  warn "Skipped ${AGY_SETTINGS_FILE} (--skip-agy-permissions)."
+else
+  agy_perm_json="$("${NODE_BIN}" "${HELPER_SCRIPT}" inspect-agy-settings "${AGY_SETTINGS_FILE}" 2>/dev/null || true)"
+  agy_perm_valid="$(printf '%s' "${agy_perm_json}" | "${NODE_BIN}" "${HELPER_SCRIPT}" json-field validJson)"
+  agy_perm_configured="$(printf '%s' "${agy_perm_json}" | "${NODE_BIN}" "${HELPER_SCRIPT}" json-field configured)"
+  agy_perm_error="$(printf '%s' "${agy_perm_json}" | "${NODE_BIN}" "${HELPER_SCRIPT}" json-field error)"
+
+  if [[ "${agy_perm_valid}" != "true" ]]; then
+    warn "Cannot auto-configure ${AGY_SETTINGS_FILE}: ${agy_perm_error:-unable to inspect file}"
+    echo "  • Fix or inspect ${AGY_SETTINGS_FILE} manually so headless \`agy\` can call bridge MCP tools."
+  elif [[ "${agy_perm_configured}" == "true" ]]; then
+    ok "Headless agy CLI permissions already configured in ${AGY_SETTINGS_FILE}."
+  else
+    echo ""
+    echo "Why this is needed (benefit):"
+    echo "  • Feishu bridge runs standalone \`agy\` in headless (\`--print\`) mode, which CANNOT show"
+    echo "    interactive approval popups."
+    echo "  • Under \`agy\`'s default \`request-review\` policy, MCP tools (\`codex-bridge_codex\`,"
+    echo "    \`coding-bridge_models\`), non-sandbox commands (bridge CLIs, git, tests), and writes"
+    echo "    outside the repo (e.g. ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve) are"
+    echo "    auto-denied, stalling \`/all-in-1-swarm\` and \`/all-in-1-swarm-evolve\` tasks."
+    echo ""
+    echo "Policy to merge into ${AGY_SETTINGS_FILE}:"
+    echo "  • toolPermission: \"always-proceed\""
+    echo "  • allowNonWorkspaceAccess: true"
+    echo "  • permissions.allow: [\"mcp(codex-bridge_codex/*)\", \"mcp(coding-bridge_models/*)\"]"
+    echo "  • Preserves all existing settings and any \`permissions.deny\` / \`permissions.ask\` rules"
+    echo "    (does NOT enable \`--dangerously-skip-permissions\`)."
+    echo ""
+    echo "Security trade-off (risks to know):"
+    echo "  • Applies globally to the standalone \`agy\` CLI (not only Feishu sessions): commands,"
+    echo "    out-of-workspace file edits, and those two bridge MCP servers run without prompting"
+    echo "    unless explicitly blocked by \`permissions.deny\` or \`permissions.ask\`."
+    echo "  • Keep FEISHU_ALLOWED_OPEN_IDS restricted strictly to trusted accounts."
+    echo "  • If you choose 'n', ${AGY_SETTINGS_FILE} stays untouched — headless Feishu turns that"
+    echo "    call MCP tools or external commands will auto-deny until you add allow-rules manually"
+    echo "    or set FEISHU_AGY_DANGEROUSLY_SKIP_PERMISSIONS=true."
+    echo ""
+    if prompt_yn "Configure headless agy CLI permissions in ${AGY_SETTINGS_FILE}?" "y"; then
+      if "${NODE_BIN}" "${HELPER_SCRIPT}" configure-agy-settings "${AGY_SETTINGS_FILE}" >/dev/null; then
+        ok "Configured headless agy CLI permissions in ${AGY_SETTINGS_FILE} (mode 0600)."
+      else
+        warn "Failed to update ${AGY_SETTINGS_FILE}; configure it manually if headless turns hit permission denials."
+      fi
+    else
+      warn "Skipped ${AGY_SETTINGS_FILE}. Headless Feishu turns calling MCP tools or non-sandbox commands may auto-deny until permissions.allow is configured."
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Step 6: Write ~/.config/feishu-bridge.env (0600) + Verify with `doctor`
+# ---------------------------------------------------------------------------
+step "Step 6/6: Save Configuration & Run Health Check"
 
 UPDATES_JSON="$("${NODE_BIN}" -e '
   const payload = {
