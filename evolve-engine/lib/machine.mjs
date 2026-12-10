@@ -564,7 +564,9 @@ function credit(config, state, ticket, candidate, status = null) {
     if (researcher) researcher.reward = null;
     return;
   }
-  const amount = reward(candidate, ticket.parents.map(id => state.history[id]), baselineOf(state), config);
+  const scored = status === "ADMITTED" ? candidate :
+    (config.version === 2 && status === "INCOMPLETE" && !infraIncomplete ? evaluated : null);
+  const amount = reward(scored, ticket.parents.map(id => state.history[id]), baselineOf(state), config);
   const shares = assignCredit(amount, Boolean(researcher?.card));
   if (proposer && ["ok", "invalid"].includes(proposer.status)) proposer.reward = shares.proposer;
   if (researcher && ["ok", "invalid"].includes(researcher.status)) researcher.reward = shares.research;

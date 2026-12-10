@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { canonical, hash } from "../lib/canonical.mjs";
 import { apply, closeRound, defaultStateRoot, exportReport, openRun, resume, selectTicket, status, stop, submit, vote } from "../lib/machine.mjs";
-import { currentVotes } from "../lib/verify.mjs";
+import { currentVotes, signDispatch } from "../lib/verify.mjs";
 import { fixture, proposer, reviewer, unit, veto } from "./fixtures.mjs";
 
 const bin = fileURLToPath(new URL("../bin/all-in-1-swarm-evolve.mjs", import.meta.url));
@@ -657,4 +657,39 @@ test("v1 legacy run preserves v1 state/status semantics without silent migration
   assert.equal(report.ticketSummary[0].archiveContribution, "endpoint_gain");
   assert.equal(report.ticketSummary[0].admissionRoute, "scalar_gain");
   assert.equal(run.store.state().tickets[s0.ticket.id].intent, undefined, "report must derive v1 columns in memory only");
+});
+
+test("v2 credit() awards evaluated reward on non-infra INCOMPLETE (WALL_LIMIT/MONEY_LIMIT) instead of zeroing", t => {
+  const arm = proposer("reflective_diff", "openai", { maxMoney: 5, estimateMoney: 0 });
+  const revA = { ...reviewer("anthropic", 1), maxMoney: 5, estimateMoney: 0 };
+  const revB = { ...reviewer("xai", 2), maxMoney: 5, estimateMoney: 0 };
+  const run = fixture(t, {
+    arms: [arm],
+    reviewers: [revA, revB],
+    limits: { money: 25 },
+    profile: { slots: 1 },
+  });
+  const sel = run.select();
+  run.edit(sel, "score 80\nnote stable\n");
+  const cand = run.submit(sel);
+  assert.equal(cand.status, "VERIFYING");
+  const next = vote(run.store, run.ballot(run.verify(cand), "PASS"));
+  const v1 = run.verify(next);
+  // Set usage.money=20 so charging money=5 on seat 1 triggers MONEY_LIMIT after passing eval.
+  const statePath = run.store.file("state.json");
+  const rawState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  rawState.usage.money = 20;
+  fs.writeFileSync(statePath, canonical(rawState));
+  const payload = { ...v1.identity, receipt: v1.replay.receipt, verdict: "PASS", findings: [] };
+  const body = { operation: v1.replay.operation, principal: v1.replay.reviewer.principal, model: v1.replay.reviewer.model,
+    startMs: 100, endMs: 101, money: 5, status: "ok", response: run.ballot(v1, "PASS").dispatchReceipt.response };
+  const finished = vote(run.store, {
+    ...run.request(), ...payload,
+    dispatchReceipt: { ...body, mac: signDispatch(run.input.inputs.coordinatorKey, body) },
+  });
+  assert.equal(finished.status, "INCOMPLETE");
+  assert.equal(finished.reason, "MONEY_LIMIT");
+  const proposerDispatch = run.store.state().dispatches.find(d => d.ticket === sel.ticket.id && d.arm === sel.ticket.arm);
+  assert.ok(Number.isSafeInteger(proposerDispatch.reward) && proposerDispatch.reward > 0,
+    `Expected positive evaluated reward on post-eval MONEY_LIMIT, got ${proposerDispatch.reward}`);
 });

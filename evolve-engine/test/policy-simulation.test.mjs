@@ -70,7 +70,9 @@ function runSimulation({ version, mode = "evolve", seedTag, rounds = 10, slots =
       const incumbent = endpointIncumbent(archive, history, config);
       const streak = nonmaterialStreak();
       const forceExploit = version === 2 && (
-        (streak >= profile.stagnationExploitRounds && !roundTicketIds.some(tid => tickets[tid].intent === "exploit")) ||
+        (streak >= profile.stagnationExploitRounds && !roundTicketIds.some(tid =>
+          tickets[tid].parents[0] === incumbent.artifact &&
+          (tickets[tid].intent === "exploit" || tickets[tid].target === config.release.endpoint))) ||
         (mode === "optimize" && (ordinal % 4 !== 3))
       );
 
@@ -84,7 +86,7 @@ function runSimulation({ version, mode = "evolve", seedTag, rounds = 10, slots =
       });
       const { arm } = choice;
       const intent = version === 2
-        ? (choice.pair ? "combine" : (forceExploit || arm.role === "reflective_diff") ? "exploit" : "explore")
+        ? (choice.pair ? "combine" : arm.role === "reflective_diff" ? "exploit" : "explore")
         : null;
       const island = ordinal % islands;
       const parents = choice.pair ? choice.pair.parents :
