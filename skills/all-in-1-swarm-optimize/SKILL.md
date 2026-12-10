@@ -29,13 +29,14 @@ Follow the [evolution coordinator](../all-in-1-swarm-evolve/SKILL.md) with
 4. Report the chosen finalist and sealed release outcome. Apply only when
    requested and the selected run reaches `RELEASE_READY`.
 
-## Optimize priors
+## Optimize priors (`v2` defaults)
 
-- Default to 16 attempts and eight rounds, favoring localized reflective diffs.
-- Use two archive islands and two coverage bins, with migration every two rounds.
+- Default to 16 attempts and eight rounds, defaulting to bounded `endpointIncumbent` refinement (`exploit`, `incumbentAnchor: 0.50`) with an explicit exploration fraction (`exploreFraction: 0.25`).
+- Enforce localized parent-relative edit budgets on `exploit` tickets (`exploitMaxUnits: 2`, `exploitMaxPatchBytes: 8192`) pre-eval while preserving the cumulative baseline patch cap.
+- Use two archive islands and two `v2` behavioral cells, with migration every two rounds and cross-round `combine` eligible after `combineCooldown: 2` ordinary dispatches.
 - Sample up to eight reflection cases plus the fixed anchors.
-- Research starts disabled. The profile applies higher latency and cost penalties
-  and a three-round minimum and patience window for stagnation.
+- Research starts disabled. The profile applies higher latency and cost penalties, a three-round minimum and patience window for stagnation, and up to `maxEvalRetries: 1` bounded retry on transient `EVALUATOR_*` process failures.
+- Surface `endpointIncumbent`, `intent`, `selectedParent`, `endpointDelta`, `archiveContribution`, and `admissionRoute` from `report` in run summaries.
 
 `status`, `resume`, `stop`, and `apply` use the shared engine commands. Keep the
 selected repository and state directory, and pass `--run ID` when choosing among

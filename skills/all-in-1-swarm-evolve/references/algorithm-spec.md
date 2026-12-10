@@ -24,14 +24,15 @@ Every mutation requires a unique `requestId` in its JSON object. Retrying the sa
 | `status` | No input. Shows phase, current ticket, missing evidence, budget, disputed rules, and release bundle. |
 | `select` | No additional fields. Returns the active ticket or selects a funded ticket with a `workspaceSeed`, `brief`, and optional `researchTask`. `closeRound: true` indicates the round can be closed. |
 | `record-research` | `ticket`, `card`, `dispatchReceipt`. Settles an assigned research dispatch and returns the frozen `researchReceipt` and updated brief. |
-| `submit` | `ticket`, `workspace`, `hypothesis`, `researchReceipt` (or `null`), `dispatchReceipt`. Uses the assigned workspace and imports a scoped proposal. |
+| `submit` | `ticket`, `workspace`, `hypothesis`, `researchReceipt` (or `null`), `dispatchReceipt`. Uses the assigned workspace and imports a scoped proposal. Enforces `v2` parent-relative `editBudget` (`PARENT_UNIT_LIMIT`, `PARENT_DIFF_LIMIT`) pre-eval on `exploit` tickets. |
+| `retry-eval` | `ticket`. Bounded (`maxEvalRetries`, default `1`) `v2` retry of public evaluation for an `INCOMPLETE` `EVALUATOR_*` failure, reusing cached valid reflection receipts without re-charging the proposer. |
 | `verify-eval` | `ticket`, `bundle`, `planEpoch`, `seat`. Runs the public replay for the expected seat and returns its receipt, read-only evidence paths, brief, operation, and reviewer. |
 | `vote` | The replay identity above, `receipt`, `verdict`, `findings`, `dispatchReceipt`. Uses the latest replay response for that seat and retry. |
 | `close-round` | No additional fields. Closes resolved slots, updates archive and lessons, and finalizes a release if due. |
 | `resume` | `preflight` with fresh readiness. For `PAUSED_DEADLOCK`, add `adjudication` with `contract`, exact `rules` from `status.disputedRules`, and the user's nonblank `clarification`. Pending apply recovery can return an `APPLIED` result. |
 | `stop` | No additional fields. Pauses in `STOPPED`. A selected but unsubmitted ticket is cancelled. |
 | `apply` | `bundle` matching the `RELEASE_READY` finalist. Applies the journaled manifest to the frozen inventory. |
-| `report` | No input. Shows lineage, frontier, votes, replay receipts, and public release status. Hidden evidence is represented only by its outcome. |
+| `report` | No input. Shows lineage, frontier, `endpointIncumbent`, `ticketSummary` (`intent`, `selectedParent`, `endpointIncumbent`, `endpointDelta`, `archiveContribution`, `admissionRoute`), votes, replay receipts, and public release status. Derives new columns in memory for legacy `v1` runs without mutating state. Hidden evidence is represented only by its outcome. |
 | `materialize` | Optional `artifact`, `bundle`, or `snapshot` selector (at most one), and optional `destination`. Exports the baseline by default to a fresh temporary directory, outside the project and state paths. Uses no `requestId`. |
 
 ## Initialization contract
@@ -52,20 +53,31 @@ Use the passed interview records, repository evidence, and readiness from the cu
 
 Use engine `hash(domain, value)` from `canonical.mjs` for structured digests. Split inventory uses `hash("split-inventory", cases)`, and group membership uses `hash("split-groups", groups[split.id])`. Pass `hash("hidden", inputs.hidden)` as `hiddenPrivateRef` and `hash("release-plan", inputs.hidden)` as `hiddenPlanHash`. Executables and assets use `sha256(bytes)`. For rubric or new-file modes, follow their digest and parser contract fields in `contract.mjs`.
 
-Each adapter receives JSON on stdin with `version`, `purpose`, `split`, `cases`, `seed`, `block`, `panel`, `boundary`, `maxMemoryBytes`, `workspaces`, `assets`, and `rubric`. Standard output is evaluator JSON with finite numeric `combined_score`, boolean `correct`, and one boolean `checks` entry per invariant. Include `metrics` and `instance_scores` required by the declared coordinates, and optional `asi_trace` entries shaped as `{ unit, diagnosticCode, suggestedAction }` for public reflection. A rubric judging call returns `observations` and `ballots` as its result. An `isolated:<adapter>` wraps output as `{ boundary, result }` and owns enforcement of process isolation and resource limits. The evaluator must use this boundary for hidden release. `local-trusted` is available for a public-only verifier runner with `maxMemoryBytes: null`.
+Each adapter receives JSON on stdin with `version`, `purpose`, `split`, `cases`, `seed`, `block`, `panel`, `boundary`, `maxMemoryBytes`, `workspaces`, `assets`, and `rubric`. Standard output is evaluator JSON with finite numeric `combined_score`, boolean `correct`, and one boolean `checks` entry per invariant. Include `metrics` and `instance_scores` required by the declared coordinates, and optional `asi_trace` entries shaped as `{ unit, diagnosticCode, suggestedAction }` (with optional `caseId` and `judge` provenance in `v2`) for public reflection. A rubric judging call returns `observations` and `ballots` as its result. An `isolated:<adapter>` wraps output as `{ boundary, result }` and owns enforcement of process isolation and resource limits. The evaluator must use this boundary for hidden release. `local-trusted` is available for a public-only verifier runner with `maxMemoryBytes: null`.
+
+### `v2` Evaluator adapter contract checklist
+
+- **Split & stage independence:** Keep `reflection` (cheap minibatch screen) separate from `validation` (full public split) and `hidden` (sealed holdout). Never reuse a cached `reflection` artifact or generated rollout for `validation` or `replay`; distinguish audit-replay from fresh regeneration.
+- **Cache key coverage:** The engine's `v2` evaluation cache key binds `contractHash`, candidate `(artifact, snapshot)`, `purpose`, `split`, `cases`, `caseGroups`, `seed`, `block`, `panel`, `environment`, and `runner` (including `executableHash` and pinned `assets` digests). Only successful public `reflection` invocations are cached; failed or `validation`/`hidden` calls are never reused from reflection cache.
+- **Failure & stderr contract:** On non-zero exit or signal during public evaluation (`purpose !== "hidden"`), the engine persists deterministic, redacted, size-capped `{ stage, invocationId, exitCode, signal, stderrSnippet }` diagnostics, charges spend once per invocation, marks the ticket `INCOMPLETE` with `quality = null` (never `0` on bandit arms and never admittable), and permits up to `maxEvalRetries` (default `1`) bounded `retry-eval` calls under unique idempotent `requestId`s. Hidden failures never persist stderr or diagnostics.
+- **Rubric & protocol alignment:** Verify that any simulated user/interviewer instructions inside the evaluator adapter match the rubric and judge instructions so candidates are not penalized by contradictory harness prompts.
 
 ## Search profiles and evaluation fidelity
 
-| Prior | `evolve` | `optimize` |
-| --- | --- | --- |
-| Search goal | Explore diverse structural and Pareto improvements | Refine a working baseline with focused diffs |
-| Attempts / rounds | 32 / 16 | 16 / 8 |
-| Archive | Two islands, four coverage bins, migration every four rounds | Two islands, two bins, migration every two rounds |
-| Reflection batch | Four sampled cases plus anchors | Eight sampled cases plus anchors |
-| Operator bias | More structural rewrites and Pareto exploration, research enabled | More reflective diffs, research off by default, higher latency and cost penalties |
-| Stagnation | Four minimum rounds and four rounds of patience | Three minimum rounds and three rounds of patience |
+New runs default to `version: 2` (`config.version = 2`, `state.version = 2`). Legacy `version: 1` runs remain strictly pinned to `v1` config/state semantics and hashes (no silent migration).
 
-The engine selects parents with rank, score, coverage, and offspring weighting. A discounted bandit uses observed improvement, coverage, latency, and cost to select funded provider/model/role arms. `combine` is eligible when frozen lineage provides compatible disjoint changes across a common ancestor. Enforced scope, exact duplication, and structural novelty precede measurement. The candidate runs a guard on anchors, then a deterministic public reflection minibatch against its parent. An extra anchor-only observation can supply metrics for behavioral novelty. Full public validation follows promotion through this screen.
+| Prior (`v2` defaults) | `evolve` | `optimize` |
+| --- | --- | --- |
+| Search goal | Explore diverse structural/Pareto improvements with stagnation incumbent refinement | Refine the `endpointIncumbent` with localized diffs and explicit exploration fraction |
+| Attempts / rounds | 32 / 16 | 16 / 8 |
+| Archive | Two islands, four `v2` behavioral cells (edit locality × signed metric balance), migration every four rounds | Two islands, two `v2` behavioral cells, migration every two rounds |
+| Incumbent anchor & exploration | `incumbentAnchor: 0.30`; after 2 consecutive closed nonmaterial rounds (excluding repair-only rounds), reserves next ordinary slot for bounded `exploit` on `endpointIncumbent` | `incumbentAnchor: 0.50`; defaults to bounded `endpointIncumbent` refinement with explicit `exploreFraction: 0.25` |
+| Parent-relative `exploit` budget | `exploitMaxUnits: 2`, `exploitMaxPatchBytes: 8192` (pre-eval fail-closed; baseline `diffBytes <= 96000` still enforced) | `exploitMaxUnits: 2`, `exploitMaxPatchBytes: 8192` |
+| Reflection batch | Four sampled cases plus anchors | Eight sampled cases plus anchors |
+| Operator bias & `combine` | Cross-round `combine` eligible at `slots >= 1` with `combineCooldown: 2` fairness guard; research enabled | More reflective diffs, research off by default, higher latency and cost penalties |
+| Stagnation & retries | Four minimum rounds, four rounds patience, `maxEvalRetries: 1` | Three minimum rounds, three rounds patience, `maxEvalRetries: 1` |
+
+The engine selects parents with `v2` incumbent anchoring, rank, score, coverage, and `1 / (1 + offspring)` decay so weaker specialists cannot systematically out-draw the best `endpointIncumbent`. Ticket `intent` (`exploit`, `explore`, or `combine`) is frozen deterministically from state at selection. When all Pareto coordinate gaps tie at `0`, `pareto_explore` falls back to any declared floor deficit or `config.release.endpoint` instead of the lexicographically first metric. A discounted bandit uses observed improvement (excluding `null`-quality infra failures), coverage, latency, and cost to select funded provider/model/role arms. `combine` is eligible across completed rounds (including at `slots = 1`) whenever a common-ancestor disjoint frontier pair exists and `combineCooldown` ordinary dispatches have elapsed. Enforced scope, parent-relative `exploit` budgets, exact duplication, and structural novelty precede measurement. Lessons attribute gains to a single unit only when exactly one parent-relative unit changed, marking multi-unit gains as `joint`. The candidate runs a guard on anchors, then a deterministic public reflection minibatch against its parent. An extra anchor-only observation can supply metrics for behavioral novelty. Full public validation follows promotion through this screen.
 
 | Evaluation tier | Measurement and replay |
 | --- | --- |

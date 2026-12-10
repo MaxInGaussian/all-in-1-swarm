@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { admit, admissionRoute, cell, commonAncestor, distill, eligiblePairs, emptyArchive, finalist, frontier,
-  parentProbabilities, progress, rebuild, scratchpad } from "../lib/archive.mjs";
+import { admit, admissionRoute, cell, classifyAdmissionRoute, commonAncestor, distill, eligiblePairs, emptyArchive,
+  endpointIncumbent, finalist, frontier, isAdmittable, parentProbabilities, paretoTarget, progress, rebuild,
+  scratchpad } from "../lib/archive.mjs";
 import { assignCredit, chooseOperators, indices, reward } from "../lib/bandit.mjs";
 import { SCALE, canonical, fixed, fromQ, toQ } from "../lib/canonical.mjs";
 import { familyOf, modeDefaults, normalizeArm } from "../lib/contract.mjs";
@@ -237,4 +238,140 @@ test("reflective lessons coalesce evidence, prioritize vetoes, and enforce both 
   const focused = scratchpad(lessons, ["alpha"]);
   assert.equal(focused[0].unit, "alpha");
   assert.ok(Buffer.byteLength(canonical(focused)) <= 1536);
+});
+
+test("v2 parentProbabilities anchors the endpoint incumbent above weaker specialists while preserving offspring decay", () => {
+  const coords = [
+    { id: "total", source: "combined" },
+    { id: "m1", source: "metric" },
+    { id: "m2", source: "metric" },
+    { id: "m3", source: "metric" },
+    { id: "m4", source: "metric" },
+  ];
+  const config = {
+    version: 2,
+    scope: [{ id: "u1" }, { id: "u2" }, { id: "u3" }, { id: "u4" }],
+    evaluation: { coords },
+    release: { endpoint: "total", floors: {} },
+    profile: { ...modeDefaults("evolve", 2).profile, islands: 1 },
+  };
+  const make = (artifact, total, m1, m2, m3, m4, extra = {}) => ({
+    artifact, scalar: total, vector: { total, m1, m2, m3, m4 }, changedBytes: 100, units: ["u1"], parents: ["base"],
+    island: 0, ...extra,
+  });
+  const base = make("base", 722500, 700000, 700000, 700000, 700000, { parents: [], units: [] });
+  const r2 = make("r2", 752500, 760000, 740000, 740000, 750000);
+  const r3 = make("r3", 760000, 750000, 780000, 760000, 750000);
+  const r6 = make("r6", 747500, 710000, 720000, 790000, 720000);
+  const r7 = make("r7", 752500, 720000, 730000, 750000, 810000);
+  const history = { base, r2, r3, r6, r7 };
+  const archive = emptyArchive("base", config);
+  for (const row of [r2, r3, r6, r7]) admit(archive, history, config, row);
+  assert.equal(endpointIncumbent(archive, history, config).artifact, "r3");
+
+  archive.offspring.r3 = 3;
+  archive.offspring.r2 = 2;
+  archive.offspring.r7 = 0;
+  const probs = parentProbabilities(archive, history, config, 0);
+  assert.equal(toQ(Object.values(probs).reduce((a, b) => a + b, 0n)), 1000000);
+  assert.ok(probs.r3 > probs.r7, `Expected incumbent r3 (${toQ(probs.r3)}) > weaker specialist r7 (${toQ(probs.r7)})`);
+  assert.ok(probs.r3 > probs.r2);
+  assert.ok(probs.r3 > probs.r6);
+
+  archive.offspring.r3 = 12;
+  const decayed = parentProbabilities(archive, history, config, 0);
+  assert.ok(decayed.r3 < probs.r3, "Offspring decay must still reduce incumbent draw share as offspring grow");
+  assert.ok(decayed.r3 > decayed.r6, "Incumbent anchor keeps r3 ahead of much weaker specialist r6");
+});
+
+test("v2 paretoTarget falls back from tied-0 gaps to declared floor deficit or endpoint instead of lexicographic first", () => {
+  const coords = [
+    { id: "a_lex_first", source: "metric", hardFloor: null },
+    { id: "z_endpoint", source: "combined", hardFloor: null },
+    { id: "m_floored", source: "metric", hardFloor: 600000 },
+  ];
+  const base = { artifact: "base", scalar: 750000, vector: { a_lex_first: 800000, z_endpoint: 750000, m_floored: 700000 },
+    changedBytes: 0, units: [], parents: [], island: 0 };
+  const history = { base };
+  const archive = { baseline: "base", admitted: ["base"], front: ["base"] };
+
+  const v1Config = { version: 1, evaluation: { coords }, release: { endpoint: "z_endpoint", floors: {} } };
+  assert.equal(paretoTarget(archive, history, v1Config, base), "a_lex_first");
+
+  const v2Config = { version: 2, evaluation: { coords }, release: { endpoint: "z_endpoint", floors: {} } };
+  assert.equal(paretoTarget(archive, history, v2Config, base), "z_endpoint");
+
+  const deficient = { ...base, artifact: "def", vector: { a_lex_first: 800000, z_endpoint: 750000, m_floored: 500000 } };
+  assert.equal(paretoTarget({ baseline: "def", admitted: ["def"], front: ["def"] }, { def: deficient }, v2Config, deficient), "m_floored");
+});
+
+test("v2 chooseOperators enables cross-round combine at slots=1 with cooldown fairness guard and forceExploit", () => {
+  const diff = proposer("reflective_diff", "openai");
+  const rewrite = proposer("structural_rewrite", "openai", { model: "openai-rewrite" });
+  const combine = proposer("combine", "combiner");
+  const research = proposer("research", "search");
+  const arms = [diff, rewrite, combine, research];
+  const dispatches = [
+    { arm: rewrite.id, ticket: "t0", ordinal: 0, status: "ok", reward: 0, ms: 10, money: 0 },
+    { arm: diff.id, ticket: "t1", ordinal: 1, status: "ok", reward: 0, ms: 10, money: 0 },
+  ];
+  const tickets = { t0: { round: 0 }, t1: { round: 1 } };
+  const pair = { parents: ["a", "b"] };
+  const profile = modeDefaults("evolve", 2).profile;
+  const choose = options => chooseOperators({
+    arms, historicalArms: arms, dispatches, tickets, rounds: [], ordinal: 2, round: 2,
+    profile, pair, affordable: () => true, version: 2, ...options,
+  });
+
+  // Cross-round combine is eligible in round 2 even with zero dispatches in round 2 (slots=1)!
+  const selected = choose();
+  assert.equal(selected.arm, combine);
+  assert.equal(selected.pair, pair);
+
+  // Immediately after combine, fairness cooldown blocks back-to-back combines so ordinary arms are not starved.
+  const afterCombine = [...dispatches, { arm: combine.id, ticket: "t2", ordinal: 2, status: "ok", reward: 1000000, ms: 10, money: 0 }];
+  assert.notEqual(choose({ dispatches: afterCombine, tickets: { ...tickets, t2: { round: 2 } }, ordinal: 3, round: 3 }).arm, combine);
+
+  // forceExploit prioritizes reflective_diff and skips combine/research.
+  const forced = choose({ forceExploit: true });
+  assert.equal(forced.arm, diff);
+  assert.equal(forced.pair, null);
+  assert.equal(forced.research, null);
+});
+
+test("v2 behavioral cells spread localized vs broad edits and opposing metric trade-offs instead of collapsing to 3:0", () => {
+  const config = {
+    version: 2,
+    scope: [{ id: "u1" }, { id: "u2" }, { id: "u3" }, { id: "u4" }, { id: "u5" }, { id: "u6" }],
+    evaluation: {
+      coords: [
+        { id: "total", source: "combined" },
+        { id: "outline", source: "metric" },
+        { id: "prose", source: "metric" },
+      ],
+    },
+    profile: modeDefaults("evolve", 2).profile,
+  };
+  const base = { artifact: "b", scalar: 720000, vector: { total: 720000, outline: 720000, prose: 720000 }, units: [], changedBytes: 0 };
+  const outlineFocused = { artifact: "c1", scalar: 745000, vector: { total: 745000, outline: 790000, prose: 700000 },
+    units: ["u1", "u2", "u3", "u4", "u5"], parentUnits: ["u1"], parentPatchBytes: 400, changedBytes: 5000 };
+  const proseFocused = { artifact: "c2", scalar: 745000, vector: { total: 745000, outline: 700000, prose: 790000 },
+    units: ["u1", "u2", "u3", "u4", "u5"], parentUnits: ["u1", "u2"], parentPatchBytes: 3000, changedBytes: 5000 };
+  const broadBalanced = { artifact: "c3", scalar: 760000, vector: { total: 760000, outline: 760000, prose: 760000 },
+    units: ["u1", "u2", "u3", "u4", "u5", "u6"], parentUnits: ["u1", "u2", "u3", "u4", "u5", "u6"], parentPatchBytes: 20000, changedBytes: 20000 };
+  const cells = new Set([cell(outlineFocused, base, config), cell(proseFocused, base, config), cell(broadBalanced, base, config)]);
+  assert.equal(cells.size, 3, `Expected 3 distinct v2 cells, got ${[...cells].join(", ")}`);
+});
+
+test("null/NaN scalar candidates are fail-closed non-admittable across archive and bandit", () => {
+  const { archive, config, history, a } = landscape();
+  const broken = { artifact: "broken", scalar: null, vector: {}, changedBytes: 4, units: ["a"], parents: ["a"], island: 0 };
+  const nanCandidate = { artifact: "nan", scalar: Number.NaN, vector: { score: Number.NaN, quality: 200000 }, changedBytes: 4, units: ["a"], parents: ["a"], island: 0 };
+  assert.equal(isAdmittable(broken, config), false);
+  assert.equal(isAdmittable(nanCandidate, config), false);
+  assert.equal(admissionRoute(archive, history, config, broken, a), false);
+  assert.equal(classifyAdmissionRoute(archive, history, config, broken, a), "none");
+  assert.throws(() => admit(archive, history, config, broken), { code: "NON_ADMITTABLE_CANDIDATE" });
+  assert.equal(reward(broken, [a], history.base, config), 0);
+  assert.equal(reward(nanCandidate, [a], history.base, config), 0);
 });

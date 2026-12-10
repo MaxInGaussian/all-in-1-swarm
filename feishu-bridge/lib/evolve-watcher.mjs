@@ -356,8 +356,8 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
     typeof config !== "object" ||
     !state ||
     typeof state !== "object" ||
-    config.version !== 1 ||
-    state.version !== 1 ||
+    ![1, 2].includes(config.version) ||
+    state.version !== config.version ||
     config.runId !== runId ||
     config.repo !== loc.realRepo ||
     !VALID_EVOLVE_MODES.has(config.mode) ||

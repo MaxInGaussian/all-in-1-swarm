@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { canonical, hash } from "../lib/canonical.mjs";
 import { apply, closeRound, defaultStateRoot, exportReport, openRun, resume, selectTicket, status, stop, submit, vote } from "../lib/machine.mjs";
 import { currentVotes } from "../lib/verify.mjs";
-import { fixture, reviewer, veto } from "./fixtures.mjs";
+import { fixture, proposer, reviewer, unit, veto } from "./fixtures.mjs";
 
 const bin = fileURLToPath(new URL("../bin/all-in-1-swarm-evolve.mjs", import.meta.url));
 const engine = new URL("../lib/machine.mjs", import.meta.url).href;
@@ -426,4 +426,214 @@ test("engine enforces Feishu apply-block, digest-binding, and no-apply-recovery 
     if (prevApproved === undefined) delete process.env.EVOLVE_FEISHU_APPROVED_BUNDLE;
     else process.env.EVOLVE_FEISHU_APPROVED_BUNDLE = prevApproved;
   }
+});
+
+test("v2 enforces parent-relative edit budget pre-eval while allowing parent-small / baseline-large children", t => {
+  const rewrite = proposer("structural_rewrite", "openai", { model: "openai-rewrite" });
+  const diff = proposer("reflective_diff", "openai", { model: "openai-diff" });
+  const run = fixture(t, {
+    arms: [rewrite, diff],
+    extraFiles: { "gamma.txt": "gamma 1\n" },
+    extraUnits: [unit("gamma", "gamma.txt")],
+    profile: { slots: 1, exploitMaxUnits: 2, exploitMaxPatchBytes: 8192 },
+  });
+
+  // Round 0: structural_rewrite (explore) creates a >10KB baseline-relative admitted parent.
+  const s0 = run.select();
+  assert.equal(s0.brief.intent, "explore");
+  assert.equal(s0.brief.editBudget, null);
+  const largePayload = "score 55\n" + "line-padding-content-0123456789\n".repeat(350); // ~11KB vs baseline
+  run.edit(s0, largePayload);
+  const c0 = passPanel(run, run.submit(s0));
+  run.close();
+
+  // Round 1: reflective_diff (exploit) with >8192B parent-relative patch fails PRE-EVAL (0 evaluator calls).
+  const s1 = run.select();
+  assert.equal(s1.brief.intent, "exploit");
+  assert.deepEqual(s1.brief.editBudget, { maxUnits: 2, maxPatchBytes: 8192 });
+  const callsBeforeOversize = run.calls().length;
+  run.edit(s1, "score 70\n" + "completely-rewritten-oversize-body-abcdefghij\n".repeat(250));
+  const rejectedDiff = run.submit(s1);
+  assert.equal(rejectedDiff.status, "REJECTED");
+  assert.equal(rejectedDiff.reason, "PARENT_DIFF_LIMIT");
+  assert.equal(run.calls().length, callsBeforeOversize, "Oversized parent-relative exploit diff must fail before evaluator spend");
+  run.close();
+
+  // Round 2: another exploit ticket touching 3 units (> exploitMaxUnits=2) fails pre-eval with PARENT_UNIT_LIMIT.
+  // Force exploit via reflective_diff-only run to test PARENT_UNIT_LIMIT & parent-small/baseline-large pass cleanly.
+  const run2 = fixture(t, {
+    arms: [diff],
+    extraFiles: { "gamma.txt": "gamma 1\n" },
+    extraUnits: [unit("gamma", "gamma.txt")],
+    profile: { slots: 1, exploitMaxUnits: 2, exploitMaxPatchBytes: 8192 },
+  });
+  const a0 = run2.select();
+  const callsBeforeUnits = run2.calls().length;
+  run2.edit(a0, "score 40\nnote a\n", "quality 30\nnote b\n");
+  fs.writeFileSync(path.join(a0.workspaceSeed, "gamma.txt"), "gamma 2\n");
+  const rejectedUnits = run2.submit(a0);
+  assert.equal(rejectedUnits.status, "REJECTED");
+  assert.equal(rejectedUnits.reason, "PARENT_UNIT_LIMIT");
+  assert.equal(run2.calls().length, callsBeforeUnits);
+  run2.close();
+
+  // Parent-small / baseline-large child: make 2 small steps (~5KB each from baseline -> ~10KB cumulative, each <=8192B parent-relative).
+  const run3 = fixture(t, { arms: [diff], profile: { slots: 1, islands: 1, exploitMaxUnits: 2, exploitMaxPatchBytes: 8192 } });
+  const b0 = run3.select();
+  const step1Body = "score 45\n" + "step1-block-0123456789abcdef\n".repeat(180); // ~5.2KB
+  run3.edit(b0, step1Body);
+  const p1 = passPanel(run3, run3.submit(b0));
+  run3.close();
+
+  const b1 = run3.select();
+  assert.equal(b1.brief.parentId, p1.artifact);
+  // Add ~5KB on top of step1Body -> ~10.4KB cumulative baseline diff (>8192B), but ~5.2KB parent-relative diff (<=8192B)!
+  const step2Body = step1Body.replace("score 45", "score 70") + "step2-block-0123456789abcdef\n".repeat(170);
+  run3.edit(b1, step2Body);
+  const p2 = passPanel(run3, run3.submit(b1));
+  const c2 = run3.store.state().history[p2.artifact];
+  assert.ok(c2.changedBytes > 8192, `Expected baseline-relative changedBytes > 8192, got ${c2.changedBytes}`);
+  assert.ok(c2.parentPatchBytes <= 8192, `Expected parent-relative patchBytes <= 8192, got ${c2.parentPatchBytes}`);
+  assert.deepEqual(c2.parentUnits, ["alpha"]);
+  run3.close();
+
+  // Next selection on bloated parent (>8192 baseline diff) flags distillRecommended + parentComparison + deduplicated ASI!
+  const b2 = run3.select();
+  assert.equal(b2.brief.distillRecommended, true);
+  assert.ok(typeof b2.brief.distillGuidance === "string" && b2.brief.distillGuidance.length > 0);
+  assert.equal(b2.brief.parentComparison.parent, p2.artifact);
+  assert.equal(b2.brief.parentComparison.endpointDelta, 250000);
+  assert.equal(b2.brief.publicEvidence[0].evidence.length, 1, "Repeated reflection ASI traces must be deduplicated");
+});
+
+test("v2 2 consecutive closed nonmaterial rounds trigger bounded endpoint-incumbent exploit refinement at slots=1", t => {
+  const diff = proposer("reflective_diff", "openai", { model: "openai-diff" });
+  const pareto = proposer("pareto_explore", "openai", { model: "openai-pareto" });
+  const rewrite = proposer("structural_rewrite", "openai", { model: "openai-rewrite" });
+  const run = fixture(t, {
+    arms: [pareto, rewrite, diff],
+    profile: { slots: 1, islands: 1, minRounds: 6, patience: 6, stagnationExploitRounds: 2 },
+  });
+
+  // R0: material improvement -> incumbent peaks at score 75.
+  const s0 = run.select();
+  run.edit(s0, "score 75\nnote stable\n");
+  const champion = passPanel(run, run.submit(s0));
+  run.close();
+
+  // R1: nonmaterial (guard fail).
+  const s1 = run.select();
+  run.edit(s1, "score 60\nguard-fail\n");
+  assert.equal(run.submit(s1).status, "REJECTED");
+  run.close();
+
+  // R2: nonmaterial (guard fail).
+  const s2 = run.select();
+  run.edit(s2, "score 62\nguard-fail\n");
+  assert.equal(run.submit(s2).status, "REJECTED");
+  run.close();
+
+  // R3: after 2 closed nonmaterial rounds, v2 MUST reserve this slot for bounded exploit on endpointIncumbent (champion)!
+  const s3 = run.select();
+  assert.equal(s3.brief.intent, "exploit");
+  assert.equal(s3.brief.arm.role, "reflective_diff");
+  assert.deepEqual(s3.ticket.parents, [champion.artifact]);
+  assert.equal(s3.ticket.target, "score");
+  assert.deepEqual(s3.ticket.editBudget, { maxUnits: 2, maxPatchBytes: 8192 });
+  assert.equal(s3.researchTask, null);
+});
+
+test("v2 cross-round combine works at slots=1 and multi-unit lessons are marked joint", t => {
+  const diff = proposer("reflective_diff", "openai", { model: "openai-diff" });
+  const combine = proposer("combine", "combiner", { model: "combiner-model" });
+  const run = fixture(t, {
+    arms: [diff, combine],
+    profile: { slots: 1, islands: 1, combineCooldown: 2, rolePriors: {
+      reflective_diff: 450000, structural_rewrite: 450000, pareto_explore: 450000, research: 200000, combine: 900000,
+    } },
+  });
+
+  // R0: improve alpha only (score=60, quality=20).
+  const s0 = run.select();
+  run.edit(s0, "score 60\nnote stable\n");
+  const cAlpha = passPanel(run, run.submit(s0));
+  run.close();
+
+  // R1: improve beta only from baseline (score=20, quality=80) — wait, force parent=baseline via direct edit or separate branch:
+  // Admit a sibling on beta by selecting and editing beta while keeping alpha at baseline? Wait: if parent is cAlpha, editing beta creates descendant.
+  // So let's use 2 islands so island 1 starts at baseline!
+  const run2 = fixture(t, {
+    arms: [diff, combine],
+    profile: { slots: 1, islands: 2, migration: 4, combineCooldown: 2, rolePriors: {
+      reflective_diff: 450000, structural_rewrite: 450000, pareto_explore: 450000, research: 200000, combine: 900000,
+    } },
+  });
+  // R0 (island 0, parent=baseline): improve alpha -> (60, 20)
+  const r0 = run2.select();
+  run2.edit(r0, "score 60\nnote stable\n");
+  const aBranch = passPanel(run2, run2.submit(r0));
+  run2.close();
+  // R1 (island 1, parent=baseline): improve beta -> (20, 80)
+  const r1 = run2.select();
+  assert.deepEqual(r1.ticket.parents, [run2.store.state().archive.baseline]);
+  run2.edit(r1, undefined, "quality 80\nnote stable\n");
+  const bBranch = passPanel(run2, run2.submit(r1));
+  run2.close();
+
+  // R2 (slots=1!): cross-round disjoint pair (aBranch, bBranch) exists -> combine is selected!
+  const r2 = run2.select();
+  assert.equal(r2.brief.arm.role, "combine");
+  assert.equal(r2.brief.intent, "combine");
+  assert.equal(r2.ticket.ancestor, run2.store.state().archive.baseline);
+  assert.deepEqual([...r2.ticket.parents].sort(), [aBranch.artifact, bBranch.artifact].sort());
+  // Combined workspace has both alpha=60 and beta=80; tweak slightly to avoid ANCESTOR_NO_OP and admit.
+  run2.edit(r2, "score 65\nnote combined\n", "quality 85\nnote combined\n");
+  passPanel(run2, run2.submit(r2));
+  run2.close();
+
+  const report = exportReport(run2.store);
+  const jointLesson = report.lessons.find(item => item.kind === "gain" && item.unit === "joint");
+  assert.ok(jointLesson, "Multi-unit combined gain must be attributed to 'joint' instead of units[0]");
+  assert.equal(jointLesson.attribution, "joint");
+  const singleLesson = report.lessons.find(item => item.kind === "gain" && item.unit === "alpha");
+  assert.ok(singleLesson);
+  assert.equal(singleLesson.attribution, "single");
+});
+
+test("v1 legacy run preserves v1 state/status semantics without silent migration while report derives new columns", t => {
+  const run = fixture(t, { version: 1, profile: { slots: 1 } });
+  assert.equal(run.store.config().version, 1);
+  assert.equal(run.store.state().version, 1);
+  assert.equal(Object.hasOwn(run.store.config().profile, "exploitMaxUnits"), false);
+
+  const s0 = run.select();
+  assert.equal(Object.hasOwn(s0.ticket, "intent"), false, "v1 ticket must not add v2 fields");
+  assert.equal(Object.hasOwn(s0.brief, "editBudget"), false, "v1 brief must not add v2 fields");
+  // Even a >8192B edit is accepted under v1 (no silent v2 parent-relative cap applied to v1 runs).
+  run.edit(s0, "score 60\n" + "legacy-v1-body-0123456789\n".repeat(360));
+  const c0 = passPanel(run, run.submit(s0));
+  run.close();
+
+  const stateSnapshotBeforeResume = canonical(run.store.state());
+  assert.equal(run.store.state().version, 1);
+  const st = status(run.store);
+  assert.equal(st.best, 600000);
+  assert.equal(Object.hasOwn(st, "endpointIncumbent"), false, "v1 status shape remains unchanged");
+
+  // Resume keeps v1 version and contract untouched.
+  const resumed = resume(run.store, { ...run.request(), preflight: run.preflight });
+  assert.equal(resumed.phase, "ACTIVE");
+  assert.equal(run.store.state().version, 1);
+  assert.notEqual(canonical(run.store.state()), stateSnapshotBeforeResume); // rev/readiness incremented cleanly
+
+  // Report derives new provenance columns in memory for v1 without mutating state.
+  const report = exportReport(run.store);
+  assert.equal(report.endpointIncumbent.artifact, c0.artifact);
+  assert.equal(report.ticketSummary.length, 1);
+  assert.equal(report.ticketSummary[0].intent, "exploit");
+  assert.equal(report.ticketSummary[0].selectedParent, report.baseline.artifact);
+  assert.equal(report.ticketSummary[0].endpointDelta, 400000);
+  assert.equal(report.ticketSummary[0].archiveContribution, "endpoint_gain");
+  assert.equal(report.ticketSummary[0].admissionRoute, "scalar_gain");
+  assert.equal(run.store.state().tickets[s0.ticket.id].intent, undefined, "report must derive v1 columns in memory only");
 });

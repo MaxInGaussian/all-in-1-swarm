@@ -22,25 +22,30 @@ In every external prompt, forbid web search inside Codex or `coding-bridge`. If 
 
 ## Heterogeneous proposers
 
-Use one role variant per engine ticket. Give the worker `brief.parents`, `brief.scope`, public diagnostics, and a scoped hypothesis. For a repair, include `brief.repair.findings` and `brief.repair.bundle`. The assigned workspace is seeded from the parent or approved union, so the repair must reimplement the intended change and address the hard findings.
+Use one role variant per engine ticket. Give the worker `brief.parentId`, `brief.intent`, `brief.editBudget`, `brief.protectedMetrics`, `brief.endpointIncumbent`, `brief.parentComparison`, `brief.scope`, deduplicated `brief.publicEvidence`, `brief.lessons`, and any `brief.distillGuidance`. For a repair, include `brief.repair.findings` and `brief.repair.bundle`. The assigned workspace is seeded from the selected parent or approved union, so every hypothesis must state the exact `parentId` it builds on (never claim another artifact as parent), and a repair must reimplement the intended change while addressing the hard findings.
 
 ```text
 You are proposer {principal} using {provider}/{model} for ticket {ticket}.
 Your write root is {workspaceSeed}. Use it as cwd for every tool call.
-Goal and target coordinate: {goal}, {target}.
+Goal, intent, and target coordinate: {goal}, intent={intent}, target={target}.
+Exact parentId and endpointIncumbent: parent={parentId}, incumbent={endpointIncumbent}.
+Protected sibling metric(s) (avoid regressing): {protectedMetrics}.
+Parent-relative edit budget: {editBudget} (and cumulative baseline patch <= 96,000 UTF-8 bytes).
 Parents and scope: {parents}, {scope}. Respect these invariants: {invariants}.
-Public evidence and lessons: {publicEvidence}, {lessons}.
+Compact parent comparison (largest gain/loss): {parentComparison}.
+Deduplicated public evidence and lessons: {publicEvidence}, {lessons}.
+Anti-bloat distill guidance (if flagged): {distillGuidance}.
 Assigned role: {role-specific instruction below}.
 Research hypothesis or hard repair findings, if supplied: {researchOrRepair}.
-Edit only the assigned units. Preserve protected bytes and the pinned evaluator.
-Return the workspace path, one falsifiable hypothesis, and verification notes.
-Keep the patch within the configured limit of 96,000 UTF-8 bytes or less.
+Edit only the assigned units. For exploit tickets, make localized parent-relative diffs within editBudget (oversized or multi-unit rewrites are rejected pre-eval as PARENT_UNIT_LIMIT / PARENT_DIFF_LIMIT).
+Preserve protected bytes and the pinned evaluator.
+Return the workspace path, one falsifiable hypothesis naming parent={parentId}, intended units, target metric, and protected metric, plus verification notes.
 Use any supplied frozen research receipt when reporting the result.
 ```
 
-- **`reflective_diff`** — Use one public failure or ASI trace to make a localized, testable change.
-- **`structural_rewrite`** — Explore a different structure inside the allowed units. Explain how it preserves the frozen interfaces and what the evaluator should observe.
-- **`pareto_explore`** — Target the selected weak coordinate and name the trade-off most likely to affect another coordinate or floor.
+- **`reflective_diff`** (`exploit`) — Use one public failure, ASI trace, or `parentComparison` regression to make a localized, testable change within `editBudget` (default <= 2 units and <= 8,192 parent-relative patch bytes). When `distillRecommended` is true, consolidate or prune bloated text/code rather than appending more clauses.
+- **`structural_rewrite`** (`explore`) — Explore a different structure inside the allowed units. Explain how it preserves the frozen interfaces, protects sibling metrics, and what the evaluator should observe.
+- **`pareto_explore`** (`explore`) — Target the selected weak coordinate (or endpoint/floor fallback when gaps tie at 0) and name the trade-off most likely to affect another coordinate or floor.
 
 ## Native `@web-researcher`
 

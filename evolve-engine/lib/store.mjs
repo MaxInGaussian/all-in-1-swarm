@@ -265,7 +265,8 @@ export class Store {
   }
 
   verifyState(config, state) {
-    requireThat(state.version === 1 && state.config === config.contractHash, "STATE_DRIFT", undefined, 3);
+    requireThat([1, 2].includes(state.version) && state.version === config.version && state.config === config.contractHash,
+      "STATE_DRIFT", undefined, 3);
     for (const candidate of Object.values(state.history)) {
       for (const entry of this.snapshot(candidate.snapshot)) this.blob(entry[3]);
       if (candidate.bundle) this.bundle(candidate.bundle);

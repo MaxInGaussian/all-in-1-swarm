@@ -17,7 +17,7 @@ function estimate(arm, history, ordinal, profile) {
     observations += weight;
     time += weight * BigInt(dispatch.ms);
     money += weight * BigInt(dispatch.money);
-    if (dispatch.reward !== null) {
+    if (dispatch.reward !== null && Number.isSafeInteger(dispatch.reward)) {
       count += weight;
       quality += mul(weight, fromQ(dispatch.reward));
     }
@@ -45,7 +45,8 @@ export function indices(pool, history, ordinal, profile) {
 
 export const ordinaryRole = role => !["research", "combine"].includes(role);
 
-export function chooseOperators({ arms, historicalArms, dispatches, tickets, rounds, ordinal, round, profile, pair, affordable }) {
+export function chooseOperators({ arms, historicalArms, dispatches, tickets, rounds, ordinal, round, profile, pair, affordable,
+  version = 1, forceExploit = false }) {
   const ordinary = arms.filter(arm => ordinaryRole(arm.role) && affordable([arm]));
   const armMap = new Map(historicalArms.map(arm => [arm.id, arm]));
   const previous = dispatches.filter(d => ordinaryRole(armMap.get(d.arm)?.role) && armMap.has(d.arm) &&
@@ -61,14 +62,24 @@ export function chooseOperators({ arms, historicalArms, dispatches, tickets, rou
     allowed = absent.length ? absent : others;
   }
   if (!allowed.length) return null;
-  const lastMerge = dispatches.findLast(d => armMap.get(d.arm)?.role === "combine");
-  const sinceMerge = previous.filter(d => !lastMerge || d.ordinal > lastMerge.ordinal).length;
-  const merge = pair && sinceMerge >= 2 && previous.some(d => tickets[d.ticket]?.round === round)
-    ? arms.filter(arm => arm.role === "combine" && affordable([arm])) : [];
   const scorer = pool => {
     const scores = indices(pool, dispatches, ordinal, profile);
     return { scores, best: choices => [...choices].sort((a, b) => scores[b.id] - scores[a.id] || compare(a.id, b.id))[0] };
   };
+  if (version === 2 && forceExploit) {
+    const reflective = allowed.filter(arm => arm.role === "reflective_diff");
+    const exploitPool = reflective.length ? reflective : allowed;
+    const chosen = scorer(exploitPool).best(exploitPool);
+    return { arm: chosen, research: null, pair: null };
+  }
+  const lastMerge = dispatches.findLast(d => armMap.get(d.arm)?.role === "combine");
+  const sinceMerge = previous.filter(d => !lastMerge || d.ordinal > lastMerge.ordinal).length;
+  const mergeEligible = version === 2
+    ? Boolean(pair && previous.length >= (profile.combineCooldown ?? 2) &&
+      sinceMerge >= (profile.combineCooldown ?? 2) &&
+      !dispatches.some(d => tickets[d.ticket]?.round === round && armMap.get(d.arm)?.role === "combine"))
+    : Boolean(pair && sinceMerge >= 2 && previous.some(d => tickets[d.ticket]?.round === round));
+  const merge = mergeEligible ? arms.filter(arm => arm.role === "combine" && affordable([arm])) : [];
   const comparison = scorer([...allowed, ...merge]);
   const ordinaryArm = comparison.best(allowed);
   const mergeArm = comparison.best(merge);
@@ -81,7 +92,9 @@ export function chooseOperators({ arms, historicalArms, dispatches, tickets, rou
   if (!research.length) return { arm: ordinaryArm, research: null, pair: null };
   const researchComparison = scorer([...allowed, ...research]);
   const researcher = researchComparison.best(research);
-  const stagnated = rounds.length >= 2 && rounds.slice(-2).every(item => !item.material);
+  const stagnationResearchWindow = version === 2 ? (profile.stagnationExploitRounds ?? 2) + 1 : 2;
+  const stagnated = rounds.length >= stagnationResearchWindow &&
+    rounds.slice(-stagnationResearchWindow).every(item => !item.material);
   const noveltyFailures = last.length === 3 && last.every(d =>
     ["STRUCTURAL_DUPLICATE", "BEHAVIORAL_DUPLICATE", "EXACT_DUPLICATE"].includes(tickets[d.ticket]?.reason));
   return { arm: ordinaryArm, pair: null, research: stagnated || noveltyFailures ||
@@ -89,7 +102,7 @@ export function chooseOperators({ arms, historicalArms, dispatches, tickets, rou
 }
 
 export function reward(child, parents, baseline, config) {
-  if (!child) return 0;
+  if (!child || !Number.isSafeInteger(child.scalar) || !child.vector) return 0;
   const weights = coordinateWeights(config.evaluation.coords);
   const ceiling = envelope(parents, baseline, config.evaluation.coords);
   const scalar = combinedId(config);

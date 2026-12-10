@@ -65,26 +65,35 @@ export function ambiguity(interview) {
       { dimension: nextDimension, item: nextItem, prerequisite: null } };
 }
 
-export function modeDefaults(mode) {
+export function modeDefaults(mode, version = 2) {
   requireThat(["evolve", "optimize"].includes(mode), "INVALID_MODE");
+  requireThat([1, 2].includes(version), "INVALID_VERSION");
   const discovery = mode === "evolve";
   const pick = (a, b) => discovery ? a : b;
-  return {
-    attempts: pick(32, 16), rounds: pick(16, 8),
-    profile: {
-      islands: 2, bins: pick(4, 2), slots: 2, migration: pick(4, 2),
-      rankAlpha: pick(700000, 1500000), sigmoidLambda: pick(4000000, 8000000),
-      uniform: pick(120000, 60000), coverage: pick(450000, 200000),
-      structMin: pick(120000, 50000), behaviorMin: pick(40000, 20000), batch: pick(4, 8),
-      coordGain: pick(10000, 5000), rewardCoverage: pick(450000, 150000),
-      discount: pick(940000, 880000), ucb: pick(300000, 180000),
-      rolePriors: record(ROLES.map((role, i) => [role,
-        pick([450000, 550000, 600000, 450000, 500000], [700000, 250000, 350000, 200000, 450000])[i]])),
-      research: discovery, latencyPenalty: pick(80000, 150000), costPenalty: pick(100000, 150000),
-      latencyScaleMs: 60000, moneyScale: 1000000, patience: pick(4, 3), minRounds: pick(4, 3),
-      scoreProgress: pick(5000, 2000), hvProgress: pick(5000, 2000),
-    },
+  const v1Profile = {
+    islands: 2, bins: pick(4, 2), slots: 2, migration: pick(4, 2),
+    rankAlpha: pick(700000, 1500000), sigmoidLambda: pick(4000000, 8000000),
+    uniform: pick(120000, 60000), coverage: pick(450000, 200000),
+    structMin: pick(120000, 50000), behaviorMin: pick(40000, 20000), batch: pick(4, 8),
+    coordGain: pick(10000, 5000), rewardCoverage: pick(450000, 150000),
+    discount: pick(940000, 880000), ucb: pick(300000, 180000),
+    rolePriors: record(ROLES.map((role, i) => [role,
+      pick([450000, 550000, 600000, 450000, 500000], [700000, 250000, 350000, 200000, 450000])[i]])),
+    research: discovery, latencyPenalty: pick(80000, 150000), costPenalty: pick(100000, 150000),
+    latencyScaleMs: 60000, moneyScale: 1000000, patience: pick(4, 3), minRounds: pick(4, 3),
+    scoreProgress: pick(5000, 2000), hvProgress: pick(5000, 2000),
   };
+  const profile = version === 2 ? {
+    ...v1Profile,
+    exploitMaxUnits: 2,
+    exploitMaxPatchBytes: 8192,
+    stagnationExploitRounds: 2,
+    exploreFraction: pick(600000, 250000),
+    incumbentAnchor: pick(300000, 500000),
+    combineCooldown: 2,
+    maxEvalRetries: 1,
+  } : v1Profile;
+  return { attempts: pick(32, 16), rounds: pick(16, 8), profile };
 }
 
 export function budget(value) {
@@ -100,15 +109,25 @@ export function budgetAdd(a, b) {
 export const budgetSub = (a, b) => budgetAdd(a, record(BUDGET_KEYS.map(key => [key, -(b[key] ?? 0)])));
 export const fits = (need, have) => BUDGET_KEYS.every(key => BigInt(need[key] ?? 0) <= BigInt(have[key] ?? 0));
 
-function profile(value) {
-  fields(value, { islands: positive, bins: positive, slots: positive, migration: positive,
+function profile(value, version = 1) {
+  const baseSchema = {
+    islands: positive, bins: positive, slots: positive, migration: positive,
     rankAlpha: isNatural, sigmoidLambda: isNatural, uniform: q, coverage: q, structMin: q, behaviorMin: q,
     batch: isNatural, coordGain: value => q(value) && value > 0, rewardCoverage: q, discount: q, ucb: q,
     rolePriors: map(q), research: bool, latencyPenalty: q, costPenalty: q, latencyScaleMs: positive,
-    moneyScale: positive, patience: positive, minRounds: positive, scoreProgress: q, hvProgress: q });
+    moneyScale: positive, patience: positive, minRounds: positive, scoreProgress: q, hvProgress: q,
+  };
+  const v2Schema = version === 2 ? {
+    exploitMaxUnits: positive, exploitMaxPatchBytes: positive, stagnationExploitRounds: positive,
+    exploreFraction: q, incumbentAnchor: q, combineCooldown: positive, maxEvalRetries: isNatural,
+  } : {};
+  fields(value, { ...baseSchema, ...v2Schema });
   shape(value.rolePriors, ROLES.join(" "));
   requireThat(value.uniform > 0 && value.discount > 0 && value.islands <= 40 && value.bins <= 40 &&
     value.rankAlpha <= 10 * MILLION && value.sigmoidLambda <= 40 * MILLION, "INVALID_PROFILE");
+  if (version === 2) {
+    requireThat(value.exploitMaxPatchBytes <= 96000 && value.maxEvalRetries <= 3, "INVALID_PROFILE");
+  }
 }
 export function coordinate(value) {
   fields(value, { id: isId, source: member(["combined", "metric", "instance"]), field: str,
@@ -205,7 +224,7 @@ function validateUnit(value) {
 }
 
 export function validateConfig(config) {
-  fields(config, { version: member([1]), runId: isId, repo: str, repoHash: isHash,
+  fields(config, { version: member([1, 2]), runId: isId, repo: str, repoHash: isHash,
     mode: member(["evolve", "optimize"]), seed: isHash, goal: str, baseline: isHash,
     inventory: array(str), environment: isHash, interview: array(isRecord), scope: array(isRecord),
     evaluation: isRecord, release: isRecord, limits: isRecord, profile: isRecord,
@@ -227,7 +246,7 @@ export function validateConfig(config) {
   fields(config.limits, { attempts: positive, rounds: positive, evalCalls: positive, dispatches: isNatural,
     money: isNatural, activeMs: positive, currency: isId, diffBytes: positive, hiddenReserve: isRecord });
   budget(config.limits.hiddenReserve);
-  profile(config.profile);
+  profile(config.profile, config.version);
   config.initialArms.forEach(normalizeArm);
   const { limits, evaluation: eva } = config;
   const needed = { evalCalls: hiddenCalls(eva), activeMs: product(hiddenCalls(eva), eva.runner.timeoutMs) };
@@ -247,9 +266,11 @@ export function product(a, b) {
 }
 
 export function crystallize(input, { repo, baseline, ready, runId }) {
-  const defaults = modeDefaults(input.mode);
+  const version = input.version ?? 2;
+  requireThat([1, 2].includes(version), "INVALID_VERSION");
+  const defaults = modeDefaults(input.mode, version);
   const body = {
-    version: 1, repo, repoHash: hash("repo", repo), baseline, runId: runId ?? input.runId ?? randomBytes(16).toString("hex"),
+    version, repo, repoHash: hash("repo", repo), baseline, runId: runId ?? input.runId ?? randomBytes(16).toString("hex"),
     mode: input.mode, seed: input.seed ?? randomBytes(32).toString("hex"), goal: input.goal,
     inventory: inventoryPaths(input.inventory), environment: input.environment,
     interview: [...input.interview].sort((a, b) => dim.indexOf(a.dimension) - dim.indexOf(b.dimension) || a.item - b.item),

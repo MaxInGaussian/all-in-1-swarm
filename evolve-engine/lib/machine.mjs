@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import {
-  EngineError, canonical, compare, hash, isHash, isId, isNatural, isRecord, parseJSON, record,
+  EngineError, SCALE, canonical, compare, fromQ, hash, isHash, isId, isNatural, isRecord, parseJSON, record,
   requireThat, sorted, weightedDraw,
 } from "./canonical.mjs";
 import {
@@ -16,8 +16,8 @@ import {
 import { inspectChanges, mergeFile, optionalFiles, unitContents } from "./scope.mjs";
 import { fingerprints, preNovelty, smallEdit } from "./novelty.mjs";
 import {
-  admit, admissionRoute, distill, eligiblePairs, emptyArchive, envelope, finalist, parentProbabilities,
-  progress, rebuild, scratchpad,
+  admit, admissionRoute, classifyAdmissionRoute, distill, eligiblePairs, emptyArchive, endpointIncumbent,
+  envelope, finalist, parentProbabilities, paretoTarget, progress, rebuild, scratchpad,
 } from "./archive.mjs";
 import { assignCredit, chooseOperators, reward } from "./bandit.mjs";
 import {
@@ -94,7 +94,7 @@ function candidateRecord(artifact, snapshot, ticket = null, units = [], changedB
 }
 
 function initialState(config, ready, baseline) {
-  return { version: 1, config: config.contractHash, rev: 0, phase: "ACTIVE", reason: null,
+  return { version: config.version, config: config.contractHash, rev: 0, phase: "ACTIVE", reason: null,
     round: 0, nextAttempt: 0, readyEpoch: ready.epoch, readiness: [ready], activeTicket: null,
     tickets: record(), history: record([[baseline.artifact, baseline]]), archive: emptyArchive(baseline.artifact, config),
     dispatches: [], ledger: [], replays: [], lessons: [], rounds: [], usage: zeroBudget(),
@@ -307,6 +307,83 @@ function dispatch(state, ticket, arm) {
   return item;
 }
 
+function nonmaterialRoundStreak(state) {
+  let streak = 0;
+  for (let i = state.rounds.length - 1; i >= 0; i--) {
+    const round = state.rounds[i];
+    if (round.material) break;
+    const hasNonRepair = (round.tickets ?? []).some(id => !state.tickets[id]?.repairOf);
+    if (!hasNonRepair) continue;
+    streak++;
+  }
+  return streak;
+}
+
+function compactPublicEvidence(store, parents) {
+  return parents.map(parent => {
+    if (!parent.eval) return { artifact: parent.artifact, evidence: [] };
+    const value = store.readReceipt(parent.eval);
+    const dedup = new Map();
+    for (const id of (value.receipts ?? [])) {
+      const observation = store.readReceipt(id);
+      for (const item of (observation.results ?? []).flatMap(row => row.asi ?? [])) {
+        const key = canonical([item.unit, item.diagnosticCode, item.suggestedAction, item.caseId ?? null, item.judge ?? null]);
+        const existing = dedup.get(key);
+        if (existing) {
+          existing.count++;
+          if (!existing.receipts.includes(id)) existing.receipts.push(id);
+        } else {
+          dedup.set(key, {
+            artifact: parent.artifact,
+            unit: item.unit,
+            diagnosticCode: item.diagnosticCode,
+            suggestedAction: item.suggestedAction,
+            ...(item.caseId !== undefined ? { caseId: item.caseId } : {}),
+            ...(item.judge !== undefined ? { judge: item.judge } : {}),
+            receipts: [id],
+            count: 1,
+          });
+        }
+      }
+    }
+    const evidence = [...dedup.values()].slice(0, 12).map(entry => ({
+      ...entry, receipts: entry.receipts.slice(-3),
+    }));
+    return { artifact: parent.artifact, evidence };
+  });
+}
+
+function buildParentComparison(state, config, parent) {
+  if (!parent || parent.artifact === state.archive.baseline) return null;
+  const baseline = baselineOf(state);
+  const referenceId = parent.parents?.[0] ?? state.archive.baseline;
+  const reference = state.history[referenceId] ?? baseline;
+  if (!reference?.vector || !parent.vector) return null;
+  const endpoint = config.release.endpoint;
+  const deltas = config.evaluation.coords
+    .filter(coord => Number.isSafeInteger(parent.vector[coord.id]) && Number.isSafeInteger(reference.vector[coord.id]))
+    .map(coord => ({ id: coord.id, delta: parent.vector[coord.id] - reference.vector[coord.id] }));
+  const gains = deltas.filter(item => item.delta > 0).sort((a, b) => b.delta - a.delta || compare(a.id, b.id));
+  const losses = deltas.filter(item => item.delta < 0).sort((a, b) => a.delta - b.delta || compare(a.id, b.id));
+  return {
+    parent: parent.artifact,
+    comparedTo: reference.artifact,
+    endpointDelta: Number.isSafeInteger(parent.vector[endpoint]) && Number.isSafeInteger(reference.vector[endpoint])
+      ? parent.vector[endpoint] - reference.vector[endpoint] : null,
+    largestGain: gains[0] ?? null,
+    largestLoss: losses[0] ?? null,
+    parentUnits: parent.parentUnits ?? parent.units,
+    parentPatchBytes: parent.parentPatchBytes ?? parent.changedBytes,
+  };
+}
+
+function protectedMetricsFor(config, parent, target) {
+  return sorted(config.evaluation.coords
+    .filter(coord => coord.id !== target && (coord.source === "metric" || coord.hardFloor !== null ||
+      Object.hasOwn(config.release.floors, coord.id)))
+    .map(coord => coord.id));
+}
+
 function proposalBrief(store, config, state, ticket) {
   const { snapshot, permitted } = startingPoint(store, config, state, ticket);
   const arm = ticketArm(state, ticket);
@@ -314,19 +391,41 @@ function proposalBrief(store, config, state, ticket) {
   const prior = state.dispatches.find(item => item.id === ticket.researchDispatch);
   const proposer = state.dispatches.find(item => item.ticket === ticket.id && item.arm === ticket.arm);
   const parents = ticket.parents.map(id => state.history[id]);
-  const focus = permitted ?? sorted(new Set(parents.flatMap(parent => parent.units)));
+  const primary = primaryOf(state, ticket);
+  const focus = permitted ?? sorted(new Set(parents.flatMap(parent =>
+    config.version === 2 ? (parent.parentUnits ?? parent.units) : parent.units)));
+  const isV2 = config.version === 2;
+  const incumbent = isV2 ? endpointIncumbent(state.archive, state.history, config) : null;
+  const distillRecommended = isV2 && ticket.intent === "exploit" &&
+    primary.changedBytes > config.profile.exploitMaxPatchBytes;
   return {
     ticket: { ...ticket },
     workspaceSeed: store.workspace(ticket.id, snapshot),
     brief: { goal: config.goal, arm, operation: proposer.id, target: ticket.target, parents: ticket.parents,
       ancestor: ticket.ancestor, startingSnapshot: snapshot, scope: config.scope.filter(unit => !permitted || permitted.includes(unit.id)),
       invariants: config.evaluation.invariants, lessons: scratchpad(state.lessons, focus),
-      publicEvidence: parents.map(parent => parent.eval ? { artifact: parent.artifact,
+      publicEvidence: isV2 ? compactPublicEvidence(store, parents) : parents.map(parent => parent.eval ? { artifact: parent.artifact,
         evidence: publicContext(store, parent.eval) } : { artifact: parent.artifact, evidence: [] }),
       repair: repair ? { artifact: repair.artifact, bundle: repair.bundle,
         findings: state.ledger.filter(vote => vote.bundle === repair.bundle && vote.verdict === "VETO")
           .flatMap(vote => vote.findings.filter(item => item.kind === "hard")) } : null,
-      research: prior?.card ? store.json(prior.card) : null },
+      research: prior?.card ? store.json(prior.card) : null,
+      ...(isV2 ? {
+        parentId: primary.artifact,
+        intent: ticket.intent,
+        editBudget: ticket.editBudget,
+        protectedMetrics: ticket.protectedCoords ?? [],
+        endpointIncumbent: {
+          artifact: incumbent.artifact,
+          scalar: incumbent.scalar,
+          endpointScore: incumbent.vector[config.release.endpoint],
+        },
+        parentComparison: buildParentComparison(state, config, primary),
+        distillRecommended,
+        distillGuidance: distillRecommended
+          ? "Parent has accumulated a large cumulative diff vs baseline; prefer consolidating or pruning redundant text/code within your parent-relative edit budget while preserving protected metrics."
+          : null,
+      } : {}) },
     researchTask: prior?.status === "pending" ? { operation: prior.id,
       arm: state.readiness.find(x => x.epoch === prior.epoch).arms.find(x => x.id === prior.arm),
       bottleneck: ticket.target } : null,
@@ -365,11 +464,29 @@ function selectTransition(store, config, state, tx) {
     }
   }
   const repairing = Boolean(choice);
+  const isV2 = config.version === 2;
+  const incumbent = isV2 ? endpointIncumbent(state.archive, state.history, config) : null;
+  let forceExploit = false;
+  if (!choice && isV2) {
+    const streak = nonmaterialRoundStreak(state);
+    const alreadyExploitedIncumbent = current.some(ticket =>
+      !ticket.repairOf && ticket.intent === "exploit" && ticket.parents[0] === incumbent.artifact);
+    const stagnationExploit = streak >= config.profile.stagnationExploitRounds && !alreadyExploitedIncumbent;
+    if (stagnationExploit) {
+      forceExploit = true;
+    } else if (config.mode === "optimize") {
+      const upcomingId = hash("ticket", [config.contractHash, state.nextAttempt]);
+      const exploreFrac = fromQ(config.profile.exploreFraction);
+      const draw = exploreFrac === 0n ? "exploit" : exploreFrac >= SCALE ? "explore" :
+        weightedDraw({ explore: exploreFrac, exploit: SCALE - exploreFrac }, config.seed, upcomingId, "intent");
+      forceExploit = draw === "exploit";
+    }
+  }
   if (!choice) {
     const historicalArms = state.readiness.flatMap(ready => ready.arms);
     choice = chooseOperators({ arms, historicalArms, dispatches: state.dispatches, tickets: state.tickets,
       rounds: state.rounds, ordinal: state.nextAttempt, round: state.round, profile: config.profile,
-      pair: bestPair(store, config, state), affordable });
+      pair: bestPair(store, config, state), affordable, version: config.version, forceExploit });
   }
   if (!choice) return { phase: state.phase, reason: arms.some(arm => !["research", "combine"].includes(arm.role))
     ? "UNFUNDED_PATH" : "NO_READY_PROPOSER", closeRound: arms.some(arm => !["research", "combine"].includes(arm.role)) };
@@ -379,19 +496,28 @@ function selectTransition(store, config, state, tx) {
   const ordinal = state.nextAttempt++;
   const id = hash("ticket", [config.contractHash, ordinal]);
   const island = repairing ? pending.island : ordinal % config.profile.islands;
+  const intent = isV2
+    ? (repairing ? pending.intent : pair ? "combine" : (forceExploit || arm.role === "reflective_diff") ? "exploit" : "explore")
+    : null;
   const parents = repairing ? pending.parents : pair?.parents ??
-    [weightedDraw(parentProbabilities(state.archive, state.history, config, island), config.seed, id, "parent")];
+    (isV2 && forceExploit ? [incumbent.artifact] :
+      [weightedDraw(parentProbabilities(state.archive, state.history, config, island), config.seed, id, "parent")]);
   const parent = state.history[parents[0]];
-  const target = repairing ? pending.target : arm.role === "pareto_explore" ?
-    [...config.evaluation.coords].sort((a, b) => {
-      const gap = id => Math.max(...state.archive.admitted.map(key => state.history[key].vector[id])) - parent.vector[id];
-      return gap(b.id) - gap(a.id) || compare(a.id, b.id);
-    })[0].id : combinedId(config);
+  const target = repairing ? pending.target : isV2 && forceExploit ? config.release.endpoint :
+    arm.role === "pareto_explore" ? paretoTarget(state.archive, state.history, config, parent) : combinedId(config);
   const ticket = { id, ordinal, round: state.round, island, root: repairing ? pending.root : id,
     repairOf: repairing ? pending.artifact : null, parents, ancestor: repairing ? pending.ancestor : pair?.ancestor ?? null,
     arm: arm.id, researchDispatch: null, status: "SELECTED", hypothesis: "", target, artifact: null,
     bundle: null, planEpoch: state.readyEpoch, tier: plan.tier, panel: plan.panel.map(x => x.principal),
-    reservation: zeroBudget(), reason: null };
+    reservation: zeroBudget(), reason: null,
+    ...(isV2 ? {
+      intent,
+      editBudget: repairing ? pending.editBudget : intent === "exploit"
+        ? { maxUnits: config.profile.exploitMaxUnits, maxPatchBytes: config.profile.exploitMaxPatchBytes } : null,
+      endpointIncumbent: incumbent.artifact,
+      protectedCoords: repairing ? (pending.protectedCoords ?? []) : protectedMetricsFor(config, parent, target),
+      evalRetries: 0,
+    } : {}) };
   track(state, ticket, plan.need);
   if (repairing) {
     state.repairUsed.push(ticket.root);
@@ -420,24 +546,29 @@ function settle(tx, state, ticket, item, arm, receipt, response) {
   tx.charge({ dispatches: 1, money: item.money, activeMs: item.ms });
 }
 
-function credit(config, state, ticket, candidate) {
+function credit(config, state, ticket, candidate, status = null) {
   const proposer = state.dispatches.find(d => d.ticket === ticket.id && d.arm === ticket.arm);
   const researcher = state.dispatches.find(d => d.id === ticket.researchDispatch);
+  if (config.version === 2 && status === "INCOMPLETE") {
+    if (proposer) proposer.reward = null;
+    if (researcher) researcher.reward = null;
+    return;
+  }
   const amount = reward(candidate, ticket.parents.map(id => state.history[id]), baselineOf(state), config);
   const shares = assignCredit(amount, Boolean(researcher?.card));
   if (proposer && ["ok", "invalid"].includes(proposer.status)) proposer.reward = shares.proposer;
   if (researcher && ["ok", "invalid"].includes(researcher.status)) researcher.reward = shares.research;
 }
 
-function finish(config, state, tx, ticket, status, reason, candidate = null) {
+function finish(config, state, tx, ticket, status, reason, candidate = null, extra = {}) {
   release(tx, ticket);
   ticket.status = status;
   ticket.reason = reason;
   if (candidate) candidate.status = status;
-  credit(config, state, ticket, status === "ADMITTED" ? candidate : null);
+  credit(config, state, ticket, status === "ADMITTED" ? candidate : null, status);
   state.activeTicket = null;
   if (state.phase === "WAITING_VERIFIER") state.phase = "ACTIVE";
-  return ticketResult(ticket);
+  return ticketResult(ticket, extra);
 }
 
 function ticketResult(ticket, extra = {}) {
@@ -488,8 +619,17 @@ function candidateGuard(store, config, state, ticket, workspace) {
     ? "REPAIR_IDENTICAL" : "ANCESTOR_NO_OP" };
   try {
     const opts = { newModes: store.inputs().newModes };
-    inspectChanges(config.scope, store.snapshot(start.snapshot), imported.entries, id => store.blob(id),
-      { ...opts, permitted: start.permitted, patch: false });
+    const parentInspection = inspectChanges(config.scope, store.snapshot(start.snapshot), imported.entries, id => store.blob(id),
+      { ...opts, permitted: start.permitted, patch: config.version === 2 });
+    if (config.version === 2) {
+      candidate.parentUnits = parentInspection.units;
+      candidate.parentChangedBytes = parentInspection.changedBytes;
+      candidate.parentPatchBytes = Buffer.byteLength(parentInspection.patch ?? "");
+      if (ticket.editBudget) {
+        requireThat(candidate.parentUnits.length <= ticket.editBudget.maxUnits, "PARENT_UNIT_LIMIT");
+        requireThat(candidate.parentPatchBytes <= ticket.editBudget.maxPatchBytes, "PARENT_DIFF_LIMIT");
+      }
+    }
     const inspection = inspectChanges(config.scope, store.snapshot(config.baseline), imported.entries, id => store.blob(id), opts);
     candidate.units = inspection.units;
     candidate.changedBytes = inspection.changedBytes;
@@ -569,13 +709,21 @@ export function submit(store, input) {
     const context = evaluationContext(store, config, store.inputs(), tx, ticket.id);
     const { evaluation, asi } = evaluateCandidate(context, candidate, parent, control, ticket, novelty, small);
     release(tx, ticket, publicNeed(config));
-    if (evaluation.decision === "PASS" && !admissionRoute(state.archive, state.history, config, candidateWith(candidate, evaluation), parent)) {
+    const route = evaluation.decision === "PASS"
+      ? classifyAdmissionRoute(state.archive, state.history, config, candidateWith(candidate, evaluation), parent)
+      : "none";
+    if (evaluation.decision === "PASS" && route === "none") {
       evaluation.decision = "NO_ADMISSION_ROUTE";
+    }
+    if (config.version === 2) {
+      candidate.admissionRoute = evaluation.decision === "PASS" ? route : "none";
+      candidate.evalFailure = evaluation.failure ?? null;
     }
     saveEvaluation(store, candidate, evaluation);
     if (evaluation.decision !== "PASS") {
       const incomplete = /^(EVALUATOR_|RUNNER_|INTERRUPTED|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(evaluation.decision);
-      return finish(config, state, tx, ticket, incomplete ? "INCOMPLETE" : "REJECTED", evaluation.decision, candidate);
+      const extra = config.version === 2 && evaluation.failure ? { failure: evaluation.failure } : {};
+      return finish(config, state, tx, ticket, incomplete ? "INCOMPLETE" : "REJECTED", evaluation.decision, candidate, extra);
     }
     ticket.bundle = published(store, config, state, ticket, candidate, evaluation, inspection, asi);
     candidate.bundle = ticket.bundle;
@@ -586,6 +734,71 @@ export function submit(store, input) {
       ticket.reason = "WAITING_VERIFIER";
     }
     return ticketResult(ticket, { seat: ticket.panel.length ? 0 : null });
+  });
+}
+
+export function retryEval(store, input) {
+  return store.mutate(requestId(input), ["retry-eval", input], (config, state, tx) => {
+    requireThat(config.version === 2, "RETRY_UNSUPPORTED_VERSION", undefined, 3);
+    requireThat(state.phase === "ACTIVE" && !state.activeTicket, "RUN_NOT_ACTIVE", state.phase, 3);
+    const ticket = state.tickets[input.ticket];
+    requireThat(ticket && ticket.status === "INCOMPLETE" && /^EVALUATOR_/.test(ticket.reason ?? ""),
+      "UNEXPECTED_TICKET", undefined, 3);
+    const retries = ticket.evalRetries ?? 0;
+    requireThat(retries < config.profile.maxEvalRetries, "EVAL_RETRY_EXHAUSTED", undefined, 3);
+    const candidate = state.history[ticket.artifact];
+    requireThat(candidate && !candidate.bundle, "UNEXPECTED_TICKET", undefined, 3);
+    const arm = ticketArm(state, ticket);
+    const plan = fundedPlan(config, state, arm, available(config, state), publicNeed(config));
+    requireThat(plan !== null, "UNFUNDED_PATH", undefined, 5);
+    ticket.evalRetries = retries + 1;
+    ticket.planEpoch = state.readyEpoch;
+    ticket.tier = plan.tier;
+    ticket.panel = plan.panel.map(item => item.principal);
+    ticket.reason = null;
+    ticket.status = "EVALUATING";
+    candidate.status = "PENDING";
+    state.activeTicket = ticket.id;
+    track(state, ticket, plan.need);
+    const start = startingPoint(store, config, state, ticket);
+    const baselineUnits = unitMap(store, config, config.baseline);
+    const units = unitMap(store, config, candidate.snapshot);
+    const starting = unitMap(store, config, start.snapshot);
+    const changed = [...units].filter(([id, bytes]) => !starting.get(id).equals(bytes)).map(([id]) => id);
+    const small = smallEdit(units, starting, changed);
+    const previous = historySorted(state)
+      .filter(item => item.artifact !== candidate.artifact && (item.scalar !== null || Object.keys(item.anchor).length))
+      .map(item => ({ artifact: item.artifact, anchor: item.anchor, fingerprint: fingerprints(unitMap(store, config, item.snapshot), baselineUnits) }));
+    const novelty = preNovelty(fingerprints(units, baselineUnits), previous, config.profile, ticket.ordinal, small);
+    const parent = primaryOf(state, ticket);
+    const control = [baselineOf(state), ...ticket.parents.map(id => state.history[id])]
+      .sort((a, b) => b.vector[ticket.target] - a.vector[ticket.target] || compare(a.artifact, b.artifact))[0];
+    const inspection = inspectChanges(config.scope, store.snapshot(config.baseline), store.snapshot(candidate.snapshot),
+      id => store.blob(id), { newModes: store.inputs().newModes });
+    const context = evaluationContext(store, config, store.inputs(), tx, ticket.id);
+    const { evaluation, asi } = evaluateCandidate(context, candidate, parent, control, ticket, novelty, small, `retry-${ticket.evalRetries}`);
+    release(tx, ticket, publicNeed(config));
+    const route = evaluation.decision === "PASS"
+      ? classifyAdmissionRoute(state.archive, state.history, config, candidateWith(candidate, evaluation), parent)
+      : "none";
+    if (evaluation.decision === "PASS" && route === "none") evaluation.decision = "NO_ADMISSION_ROUTE";
+    candidate.admissionRoute = evaluation.decision === "PASS" ? route : "none";
+    candidate.evalFailure = evaluation.failure ?? null;
+    saveEvaluation(store, candidate, evaluation);
+    if (evaluation.decision !== "PASS") {
+      const incomplete = /^(EVALUATOR_|RUNNER_|INTERRUPTED|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(evaluation.decision);
+      const extra = { evalRetries: ticket.evalRetries, ...(evaluation.failure ? { failure: evaluation.failure } : {}) };
+      return finish(config, state, tx, ticket, incomplete ? "INCOMPLETE" : "REJECTED", evaluation.decision, candidate, extra);
+    }
+    ticket.bundle = published(store, config, state, ticket, candidate, evaluation, inspection, asi);
+    candidate.bundle = ticket.bundle;
+    ticket.status = "VERIFYING";
+    candidate.status = "VERIFYING";
+    if (!ticket.panel.length) {
+      state.phase = "WAITING_VERIFIER";
+      ticket.reason = "WAITING_VERIFIER";
+    }
+    return ticketResult(ticket, { seat: ticket.panel.length ? 0 : null, evalRetries: ticket.evalRetries });
   });
 }
 
@@ -706,19 +919,27 @@ export function vote(store, input) {
 
 function lessonsFrom(store, config, state) {
   const events = [];
+  const isV2 = config.version === 2;
   for (const ticket of Object.values(state.tickets).sort((a, b) => a.ordinal - b.ordinal)) {
     const child = state.history[ticket.artifact];
     if (!child || child.ticket !== ticket.id || !child.eval) continue;
-    const unit = child.units[0] ?? config.scope[0].id;
+    const editedUnits = isV2 ? (child.parentUnits ?? child.units) : child.units;
+    const unit = isV2
+      ? (editedUnits.length === 1 ? editedUnits[0] : "joint")
+      : (child.units[0] ?? config.scope[0].id);
+    const attribution = isV2 ? (editedUnits.length === 1 ? "single" : "joint") : undefined;
     for (const item of publicContext(store, child.eval)) {
       if (!config.scope.some(x => x.id === item.unit)) continue;
       events.push({ kind: "failure", unit: item.unit, signal: item.diagnosticCode, action: item.suggestedAction,
-        evidence: child.eval, round: child.round, impact: 0 });
+        evidence: child.eval, round: child.round, impact: 0, ...(isV2 ? { attribution: "single" } : {}) });
     }
     for (const vote of state.ledger.filter(item => item.ticket === ticket.id && item.verdict === "VETO")) {
       for (const finding of vote.findings.filter(item => item.kind === "hard")) {
-        events.push({ kind: "veto", unit: finding.unit ?? unit, signal: finding.rule, action: finding.remedy,
-          evidence: vote.receipt, round: child.round, impact: 1000000 });
+        const findingUnit = finding.unit ?? unit;
+        const findingAttr = isV2 ? (finding.unit ? "single" : attribution) : undefined;
+        events.push({ kind: "veto", unit: findingUnit, signal: finding.rule, action: finding.remedy,
+          evidence: vote.receipt, round: child.round, impact: 1000000,
+          ...(findingAttr !== undefined ? { attribution: findingAttr } : {}) });
       }
     }
     if (ticket.status !== "ADMITTED") continue;
@@ -726,10 +947,11 @@ function lessonsFrom(store, config, state) {
     const [signal, impact] = Object.entries(child.vector).map(([id, q]) => [id, q - ceiling[id]])
       .sort((a, b) => b[1] - a[1] || compare(a[0], b[0]))[0];
     if (impact <= 0) continue;
-    events.push({ kind: "gain", unit, signal, action: ticket.hypothesis, evidence: child.eval, round: child.round, impact });
+    events.push({ kind: "gain", unit, signal, action: ticket.hypothesis, evidence: child.eval, round: child.round, impact,
+      ...(attribution !== undefined ? { attribution } : {}) });
     const card = state.dispatches.find(item => item.id === ticket.researchDispatch)?.card;
     if (card) events.push({ kind: "research", unit, signal, action: store.json(card).hypothesis,
-      evidence: card, round: child.round, impact });
+      evidence: card, round: child.round, impact, ...(attribution !== undefined ? { attribution } : {}) });
   }
   return distill(events);
 }
@@ -954,9 +1176,70 @@ export function exportReport(store) {
     entry.activeMs += dispatch.ms;
     byProvider[arm.provider] = entry;
   }
+  const endpoint = config.release.endpoint;
+  const currentIncumbent = endpointIncumbent(archive, state.history, config);
+  let runningIncumbent = baselineOf(state);
+  const orderedTickets = Object.values(state.tickets).sort((a, b) => a.ordinal - b.ordinal);
+  const enrichedTickets = [];
+  const ticketSummary = [];
+  for (const ticket of orderedTickets) {
+    const arm = ticketArm(state, ticket);
+    const intent = ticket.intent ?? (ticket.ancestor ? "combine" : arm?.role === "reflective_diff" ? "exploit" : "explore");
+    const selectedParent = ticket.parents.length ? primaryOf(state, ticket).artifact : null;
+    const incumbentId = ticket.endpointIncumbent ?? runningIncumbent.artifact;
+    const candidate = ticket.artifact ? state.history[ticket.artifact] : null;
+    const parent = selectedParent ? state.history[selectedParent] : null;
+    const endpointDelta = candidate?.vector && Number.isSafeInteger(candidate.vector[endpoint]) &&
+      parent?.vector && Number.isSafeInteger(parent.vector[endpoint])
+      ? candidate.vector[endpoint] - parent.vector[endpoint] : null;
+    const route = candidate?.admissionRoute ?? (
+      ticket.status === "ADMITTED"
+        ? (endpointDelta !== null && endpointDelta > 0 ? "scalar_gain" : "pareto_frontier")
+        : ["REJECTED", "INCOMPLETE", "CANCELLED"].includes(ticket.status) ? "none" : "unknown"
+    );
+    let archiveContribution = "none";
+    if (ticket.status === "ADMITTED" && candidate?.vector && Number.isSafeInteger(candidate.vector[endpoint])) {
+      if (candidate.vector[endpoint] > runningIncumbent.vector[endpoint]) {
+        archiveContribution = "endpoint_gain";
+        runningIncumbent = candidate;
+      } else if (route === "cell_new" || route === "cell_better") {
+        archiveContribution = "cell_improvement";
+      } else {
+        archiveContribution = "pareto_specialist";
+      }
+    }
+    const derived = {
+      intent,
+      selectedParent,
+      endpointIncumbent: incumbentId,
+      endpointDelta,
+      archiveContribution,
+      admissionRoute: route,
+    };
+    enrichedTickets.push({ ...ticket, ...derived });
+    ticketSummary.push({
+      ticket: ticket.id,
+      ordinal: ticket.ordinal,
+      round: ticket.round,
+      status: ticket.status,
+      reason: ticket.reason,
+      arm: ticket.arm,
+      ...derived,
+      parentUnits: candidate?.parentUnits ?? null,
+      parentPatchBytes: candidate?.parentPatchBytes ?? null,
+      evalRetries: ticket.evalRetries ?? 0,
+      evalFailure: candidate?.evalFailure ?? null,
+    });
+  }
   return { ...statusOf(config, state), profile: config.profile, baseline: baselineOf(state),
+    endpointIncumbent: {
+      artifact: currentIncumbent.artifact,
+      scalar: currentIncumbent.scalar,
+      endpointScore: currentIncumbent.vector[endpoint],
+    },
     finalist: state.history[state.finalist] ?? null, frontier: archive.front.map(id => state.history[id]),
-    islands: archive.islands, lineage: historySorted(state), rounds: state.rounds, tickets: Object.values(state.tickets),
+    islands: archive.islands, lineage: historySorted(state), rounds: state.rounds,
+    tickets: enrichedTickets, ticketSummary,
     votes: state.ledger, replays: state.replays, lessons: state.lessons, dispatches: state.dispatches, byProvider,
     repairs: state.repairUsed, applied: state.applied,
     hidden: state.hiddenReceipt ? { passed: store.readReceipt(state.hiddenReceipt, true).passed } : null };

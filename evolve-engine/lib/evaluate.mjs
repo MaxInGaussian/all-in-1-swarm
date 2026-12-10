@@ -79,10 +79,43 @@ function rawNumber(value) {
   return value;
 }
 
-function safeASI(value) {
+export function redactStderr(raw, maxBytes = 2048) {
+  const text = typeof raw === "string" ? raw : new TextDecoder("utf-8", { fatal: false }).decode(raw ?? Buffer.alloc(0));
+  const cleaned = text
+    .replace(/\r\n/g, "\n")
+    .replace(/(?:\/private)?\/(?:tmp|var\/folders\/[^\s/]+\/[^\s/]+\/T)\/swarm-eval-[A-Za-z0-9_-]+/g, "<eval-tmp>")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [REDACTED]")
+    .replace(/(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|authorization|coordinatorKey)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1[REDACTED]")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|xai-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, "[REDACTED]")
+    .trim();
+  if (Buffer.byteLength(cleaned) <= maxBytes) return cleaned;
+  const suffix = "...";
+  const limit = Math.max(0, maxBytes - Buffer.byteLength(suffix));
+  let bytes = 0;
+  let out = "";
+  for (const ch of cleaned) {
+    const len = Buffer.byteLength(ch);
+    if (bytes + len > limit) break;
+    bytes += len;
+    out += ch;
+  }
+  return out + suffix;
+}
+
+function safeASI(value, version = 1) {
   if (value === undefined) return [];
   requireThat(Array.isArray(value), "INVALID_ASI");
   return value.map(item => {
+    if (version === 2) {
+      requireThat(isRecord(item), "INVALID_ASI");
+      const allowed = new Set(["unit", "diagnosticCode", "suggestedAction", "caseId", "judge"]);
+      requireThat(Object.keys(item).every(key => allowed.has(key)) &&
+        ["unit", "diagnosticCode", "suggestedAction"].every(key => owns(item, key)), "INVALID_ASI");
+      requireThat(isId(item.unit) && isId(item.diagnosticCode) && typeof item.suggestedAction === "string" &&
+        (item.caseId === undefined || typeof item.caseId === "string") &&
+        (item.judge === undefined || typeof item.judge === "string"), "INVALID_ASI");
+      return item;
+    }
     shape(item, "unit diagnosticCode suggestedAction", "INVALID_ASI");
     requireThat(isId(item.unit) && isId(item.diagnosticCode) && typeof item.suggestedAction === "string", "INVALID_ASI");
     return item;
@@ -122,7 +155,7 @@ export function observations(config, output, purpose, cases) {
     }
   }
   return { correct: output.correct && Object.values(checks).every(Boolean), checks,
-    vector, instances, asi: purpose === "hidden" ? [] : safeASI(output.asi_trace) };
+    vector, instances, asi: purpose === "hidden" ? [] : safeASI(output.asi_trace, config.version) };
 }
 
 function checkedFile(file, digest) {
@@ -166,6 +199,18 @@ function runProcess(store, config, inputs, runner, invocation) {
     if (child.error || child.status !== 0) {
       const code = child.error?.code === "ETIMEDOUT" ? "EVALUATOR_TIMEOUT" :
         child.error?.code === "ENOBUFS" ? "EVALUATOR_OUTPUT_LIMIT" : "EVALUATOR_PROCESS_FAILURE";
+      if (config.version === 2 && purpose !== "hidden") {
+        const stderrSnippet = redactStderr(child.stderr, 2048);
+        const failure = {
+          stage: purpose,
+          invocationId: invocation.invocationId ?? null,
+          exitCode: typeof child.status === "number" ? child.status : null,
+          signal: typeof child.signal === "string" ? child.signal : null,
+          stderrSnippet,
+        };
+        const log = child.stderr?.length ? store.put(Buffer.from(redactStderr(child.stderr, 8192))) : null;
+        return { error: code, failure, log };
+      }
       return { error: code };
     }
     let output = parseJSON(child.stdout, { decimals: true });
@@ -206,7 +251,8 @@ export function evaluationContext(store, config, inputs, tx, ticket = null) {
       slot = "", fresh = false }) {
       const isPrivate = purpose === "hidden";
       const descriptor = { candidates: candidates.map(({ artifact, snapshot }) => ({ artifact, snapshot })),
-        purpose, split, cases, seed, block, panel, environment: config.environment, runner };
+        purpose, split, cases, seed, block, panel, environment: config.environment, runner,
+        ...(config.version === 2 ? { caseGroups: cases.map(id => inputs.groups?.[split]?.[id] ?? null) } : {}) };
       const key = hash("evaluation-cache", [config.contractHash, descriptor]);
       const cache = store.file("transactions", `cache-${key}.json`);
       const reusable = !fresh && !panel && !isPrivate && purpose === "reflection";
@@ -219,7 +265,7 @@ export function evaluationContext(store, config, inputs, tx, ticket = null) {
       const need = { evalCalls: 1, activeMs: runner.timeoutMs };
       const { result, receipt } = tx.run(id, need, ticket, isPrivate, () => {
         const start = performance.now();
-        const output = runProcess(store, config, inputs, runner, descriptor);
+        const output = runProcess(store, config, inputs, runner, { ...descriptor, invocationId: id });
         return { result: { ...output, plan: key }, actual: { evalCalls: 1,
           activeMs: Math.min(runner.timeoutMs, Math.ceil(performance.now() - start)) } };
       });
@@ -251,30 +297,31 @@ function resultFor(ctx, candidate, extra = {}) {
     decision: "INCOMPLETE", ...extra };
 }
 
-function screen(ctx, candidate, cases, seed) {
+function screen(ctx, candidate, cases, seed, extra = {}) {
   const reflection = ctx.config.evaluation.reflection;
-  return ctx.invoke([candidate], options(ctx, "reflection", reflection, cases, seed));
+  return ctx.invoke([candidate], options(ctx, "reflection", reflection, cases, seed, extra));
 }
 
-function anchor(ctx, candidate, observation, cases, seed, receipts) {
+function anchor(ctx, candidate, observation, cases, seed, receipts, slot = "") {
   const { anchors, coords } = ctx.config.evaluation;
   if (anchors.every(id => owns(observation.instances, id)) || cases.length === anchors.length) {
     return anchorVector(observation, anchors, coords);
   }
   if (!coords.some(coord => coord.source === "metric")) return {};
-  const attempt = screen(ctx, candidate, anchors, seed);
+  const attempt = screen(ctx, candidate, anchors, seed, slot ? { slot } : {});
   receipts.push(attempt.receipt);
   return attempt.results?.[0].correct ? anchorVector(attempt.results[0], anchors, coords) : {};
 }
 
 function pairPanel(ctx, left, right, plan, reversed, receipts) {
   const first = reversed && right ? [right, left] : right ? [left, right] : [left];
-  const a = ctx.invoke(first, { ...plan, panel: true, slot: "order-0" });
+  const slotPrefix = plan.slot ? `${plan.slot}-` : "";
+  const a = ctx.invoke(first, { ...plan, panel: true, slot: `${slotPrefix}order-0` });
   receipts.push(a.receipt);
-  if (a.error || !a.ballots) return { error: a.error ?? "PUBLIC_INVARIANT_FAILED" };
-  const b = ctx.invoke([...first].reverse(), { ...plan, panel: true, slot: "order-1" });
+  if (a.error || !a.ballots) return { error: a.error ?? "PUBLIC_INVARIANT_FAILED", ...(a.failure ? { failure: a.failure } : {}) };
+  const b = ctx.invoke([...first].reverse(), { ...plan, panel: true, slot: `${slotPrefix}order-1` });
   receipts.push(b.receipt);
-  if (b.error || !b.ballots) return { error: b.error ?? "PUBLIC_INVARIANT_FAILED" };
+  if (b.error || !b.ballots) return { error: b.error ?? "PUBLIC_INVARIANT_FAILED", ...(b.failure ? { failure: b.failure } : {}) };
   const { rubric } = ctx.config.evaluation;
   const reparse = ballots => parseJSON(canonical(ballots), { decimals: true });
   const { scores } = rubricBallots(rubric, ctx.inputs.rubric, [reparse(a.ballots), reparse(b.ballots)], first.length);
@@ -299,12 +346,15 @@ function trial(ctx, candidate, control, plan, reversed, receipts) {
   });
   if (reversed && control) outcomes.reverse();
   const [a, b] = outcomes;
-  if (a.error || b?.error) return { error: a.error ?? b.error };
+  if (a.error || b?.error) {
+    const failure = a.failure ?? b?.failure;
+    return { error: a.error ?? b.error, ...(failure ? { failure } : {}) };
+  }
   return { candidate: a.results[0], control: b?.results[0] ?? null, candidateReceipt: a.receipt,
     controlReceipt: b?.receipt ?? null };
 }
 
-function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, paired, releaseFloors = {} }) {
+function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, paired, releaseFloors = {}, slot = "" }) {
   const { config } = ctx;
   const e = config.evaluation;
   const receipts = [];
@@ -318,9 +368,14 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
     const seed = paired ? hash("trial-seed", [config.seed, purpose, ticket, block]) :
       hash("public-seed", [config.seed, purpose]);
     const reversed = paired && (parseInt(hash("trial-order", [config.seed, ticket, block]).at(-1), 16) & 1) === 1;
-    const plan = options(ctx, purpose, split, split.cases, seed, { block, fresh: paired });
+    const plan = options(ctx, purpose, split, split.cases, seed, { block, fresh: paired, ...(slot ? { slot } : {}) });
     const outcome = trial(ctx, candidate, control, plan, reversed, receipts);
-    if (outcome.error) return { decision: outcome.error, receipts, trials, checks, asi: observations.flatMap(x => x.asi) };
+    if (outcome.error) {
+      return {
+        decision: outcome.error, receipts, trials, checks, asi: observations.flatMap(x => x.asi),
+        ...(outcome.failure ? { failure: outcome.failure } : {}),
+      };
+    }
     const a = outcome.candidate;
     const b = outcome.control;
     const score = a.vector[endpoint];
@@ -364,29 +419,34 @@ export function evaluateBaseline(ctx, candidate) {
     receipts: [receipt, ...full.receipts] });
 }
 
-export function evaluateCandidate(ctx, candidate, parent, control, ticket, novelty, small) {
+export function evaluateCandidate(ctx, candidate, parent, control, ticket, novelty, small, retrySlot = "") {
   const { config } = ctx;
   const e = config.evaluation;
   const seed = hash("screen-seed", [config.seed, ticket.round]);
   const cases = reflectionCases(config, ticket.round);
   const receipts = [];
-  const guard = ctx.invoke([candidate], options(ctx, "guard", e.reflection, e.anchors, seed));
+  const slotOpt = retrySlot ? { slot: retrySlot } : {};
+  const guard = ctx.invoke([candidate], options(ctx, "guard", e.reflection, e.anchors, seed, slotOpt));
   receipts.push(guard.receipt);
   let asi = guard.results?.[0].asi ?? [];
   const fail = (decision, fields = {}) => ({ evaluation: resultFor(ctx, candidate, {
     decision, receipts, ...fields,
   }), asi });
-  if (guard.error || !guard.results[0].correct) return fail(guard.error ?? "GUARD_INVARIANT_FAILED");
-  const reference = screen(ctx, parent, cases, seed);
+  if (guard.error || !guard.results[0].correct) {
+    return fail(guard.error ?? "GUARD_INVARIANT_FAILED", guard.failure ? { failure: guard.failure } : {});
+  }
+  const reference = screen(ctx, parent, cases, seed, slotOpt);
   receipts.push(reference.receipt);
-  if (reference.error || !reference.results[0].correct) return fail(reference.error ?? "PARENT_SCREEN_FAILED");
-  const tested = screen(ctx, candidate, cases, seed);
+  if (reference.error || !reference.results[0].correct) {
+    return fail(reference.error ?? "PARENT_SCREEN_FAILED", reference.failure ? { failure: reference.failure } : {});
+  }
+  const tested = screen(ctx, candidate, cases, seed, slotOpt);
   receipts.push(tested.receipt);
-  if (tested.error) return fail(tested.error);
+  if (tested.error) return fail(tested.error, tested.failure ? { failure: tested.failure } : {});
   const observation = tested.results[0];
   asi = [...asi, ...observation.asi];
   if (!observation.correct) return fail("MINIBATCH_INCORRECT");
-  const anchorScores = anchor(ctx, candidate, observation, cases, seed, receipts);
+  const anchorScores = anchor(ctx, candidate, observation, cases, seed, receipts, retrySlot);
   const fields = { anchor: anchorScores, correct: true, checks: observation.checks };
   if (!postNovelty(anchorScores, novelty.close, config.profile.behaviorMin, small)) return fail("BEHAVIORAL_DUPLICATE", fields);
   const previous = reference.results[0];
@@ -395,7 +455,7 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
   if (!improved && !small && ticket.ordinal % 4 !== 0) return fail("MINIBATCH_NO_GAIN", fields);
   const paired = statistical(e);
   const { asi: fullASI, ...full } = confirm(ctx, candidate, paired ? control : e.rubric ? parent : null, {
-    ticket: ticket.id, purpose: "validation", split: e.validation, endpoint: ticket.target, paired,
+    ticket: ticket.id, purpose: "validation", split: e.validation, endpoint: ticket.target, paired, slot: retrySlot,
   });
   return { evaluation: resultFor(ctx, candidate, { ...full, anchor: anchorScores, endpoint: ticket.target,
     control: (paired ? control : e.rubric ? parent : null)?.artifact ?? null, receipts: [...receipts, ...full.receipts] }),

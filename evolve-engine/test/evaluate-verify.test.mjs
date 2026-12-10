@@ -3,8 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { canonical, parseJSON } from "../lib/canonical.mjs";
-import { observations, reflectionCases, rubricBallots, signTest, verifyBundleSnapshot } from "../lib/evaluate.mjs";
-import { status, vote } from "../lib/machine.mjs";
+import { observations, redactStderr, reflectionCases, rubricBallots, signTest, verifyBundleSnapshot } from "../lib/evaluate.mjs";
+import { retryEval, status, submit, vote } from "../lib/machine.mjs";
 import { authenticateDispatch, currentVotes, expectedSeat, panelBudget, researchCard, reviewBrief, selectPanel,
   splitRound, validateVote } from "../lib/verify.mjs";
 import { fixture, proposer, reviewer, veto } from "./fixtures.mjs";
@@ -235,4 +235,118 @@ test("native research cards require a pinned HTTP source, locator, bounded text,
   assert.equal(researchCard({ ...card, source: "https://user@example.invalid/spec" }), null);
   assert.equal(researchCard({ ...card, hypothesis: "漢".repeat(1400) }), null);
   assert.equal(researchCard({ ...card, extra: "field" }), null);
+});
+
+test("v2 EVALUATOR_PROCESS_FAILURE persists redacted capped diagnostics, charges once, sets quality=null, and supports bounded idempotent retry-eval", t => {
+  const run = fixture(t);
+  const selection = run.select();
+  run.edit(selection, "score 65\nnote stable\n");
+  const longStderr = "Judge 4 (GLM) failed: Bearer tok_supersecret999 api_key=sk-abcdef1234567890 " + "x".repeat(4000);
+  run.setEvalFailure({ purpose: "validation", exitCode: 3, remaining: 1, stderr: longStderr });
+
+  const submission = run.submission(selection);
+  const failed = submit(run.store, submission);
+  assert.equal(failed.status, "INCOMPLETE");
+  assert.equal(failed.reason, "EVALUATOR_PROCESS_FAILURE");
+  assert.equal(failed.failure.stage, "validation");
+  assert.equal(failed.failure.exitCode, 3);
+  assert.equal(failed.failure.signal, null);
+  assert.match(failed.failure.invocationId, /^[a-f0-9]{64}$/);
+  assert.ok(Buffer.byteLength(failed.failure.stderrSnippet) <= 2048);
+  assert.equal(failed.failure.stderrSnippet.includes("tok_supersecret999"), false);
+  assert.equal(failed.failure.stderrSnippet.includes("sk-abcdef1234567890"), false);
+  assert.ok(failed.failure.stderrSnippet.includes("[REDACTED]"));
+
+  const stateAfterFail = run.store.state();
+  const candidate = stateAfterFail.history[failed.artifact];
+  assert.equal(candidate.scalar, null);
+  assert.deepEqual({ ...candidate.vector }, {});
+  assert.equal(candidate.evalFailure.exitCode, 3);
+  assert.equal(stateAfterFail.archive.admitted.includes(failed.artifact), false);
+  const proposerDispatch = stateAfterFail.dispatches.find(d => d.ticket === failed.ticket && d.arm === selection.ticket.arm);
+  assert.equal(proposerDispatch.reward, null, "Evaluator process failure must record quality=null, never 0");
+
+  // Idempotent replay of the exact same submit requestId must NOT double-charge or re-run evaluator.
+  const evalCallsAfterFail = stateAfterFail.usage.evalCalls;
+  const dispatchesAfterFail = stateAfterFail.usage.dispatches;
+  const replayed = submit(run.store, submission);
+  assert.equal(canonical(replayed), canonical(failed));
+  assert.equal(run.store.state().usage.evalCalls, evalCallsAfterFail);
+  assert.equal(run.store.state().usage.dispatches, dispatchesAfterFail);
+
+  // Bounded retry-eval reuses cached reflection receipts without re-charging proposer and recovers cleanly.
+  const retryReq = { ...run.request(), ticket: failed.ticket };
+  const callsBeforeRetry = run.calls().length;
+  const retried = retryEval(run.store, retryReq);
+  assert.equal(retried.status, "VERIFYING");
+  assert.equal(retried.evalRetries, 1);
+  assert.equal(run.store.state().usage.dispatches, dispatchesAfterFail, "retry-eval must not double-charge proposer dispatch");
+  const retryCalls = run.calls().slice(callsBeforeRetry);
+  assert.equal(retryCalls.filter(call => call.purpose === "reflection").length, 0, "valid reflection cache should be reused on retry");
+  assert.equal(retryCalls.filter(call => call.purpose === "validation").length, 1);
+
+  // Idempotent replay of retry-eval with same requestId does not double-charge.
+  const evalCallsAfterRetry = run.store.state().usage.evalCalls;
+  assert.equal(canonical(retryEval(run.store, retryReq)), canonical(retried));
+  assert.equal(run.store.state().usage.evalCalls, evalCallsAfterRetry);
+
+  // Verify panel admission succeeds after recovery and settles positive reward.
+  let current = retried;
+  for (let seat = 0; seat < retried.panel.length; seat++) {
+    const v = run.verify(current);
+    current = run.vote(v, "PASS");
+  }
+  assert.equal(current.status, "ADMITTED");
+  const finalDispatch = run.store.state().dispatches.find(d => d.ticket === failed.ticket && d.arm === selection.ticket.arm);
+  assert.ok(finalDispatch.reward > 0);
+});
+
+test("v2 retry-eval enforces maxEvalRetries bound and hidden failure never leaks stderr", t => {
+  const run = fixture(t, { publicTarget: 600000 });
+  const selection = run.select();
+  run.edit(selection, "score 65\nnote stable\n");
+  run.setEvalFailure({ purpose: "validation", exitCode: 1, stderr: "persistent crash secret=topsecret123" });
+  const failed = run.submit(selection);
+  assert.equal(failed.status, "INCOMPLETE");
+  const firstRetry = retryEval(run.store, { ...run.request(), ticket: failed.ticket });
+  assert.equal(firstRetry.status, "INCOMPLETE");
+  assert.equal(firstRetry.evalRetries, 1);
+  assert.throws(() => retryEval(run.store, { ...run.request(), ticket: failed.ticket }), { code: "EVAL_RETRY_EXHAUSTED" });
+
+  // Clear failure, admit a fresh candidate in round 1, then fail hidden evaluation and verify no stderr leaks.
+  run.setEvalFailure(null);
+  run.close();
+  const s2 = run.select();
+  run.edit(s2, "score 70\nnote stable\n");
+  let ticket = run.submit(s2);
+  for (let seat = 0; seat < ticket.panel.length; seat++) ticket = run.vote(run.verify(ticket), "PASS");
+  assert.equal(ticket.status, "ADMITTED");
+  run.setEvalFailure({ purpose: "hidden", exitCode: 9, stderr: "SEALED_SECRET_LEAK" });
+  const closed = run.close();
+  assert.equal(closed.phase, "NO_RELEASE");
+  const hiddenReceipt = run.store.readReceipt(run.store.state().hiddenReceipt, true);
+  assert.equal(JSON.stringify(hiddenReceipt).includes("SEALED_SECRET_LEAK"), false);
+  assert.equal(hiddenReceipt.evaluation.failure, undefined);
+});
+
+test("v2 reflection and validation cache keys are strictly separated and redactStderr handles multibyte UTF-8 safely", t => {
+  const run = fixture(t);
+  const s1 = run.select();
+  run.edit(s1, "score 60\nnote stable\n");
+  const submitted = run.submit(s1);
+  assert.equal(submitted.status, "VERIFYING");
+  const evalCalls = run.calls();
+  assert.ok(evalCalls.some(c => c.purpose === "reflection"));
+  assert.ok(evalCalls.some(c => c.purpose === "validation"));
+  const cacheFiles = fs.readdirSync(run.store.file("transactions")).filter(name => name.startsWith("cache-"));
+  assert.ok(cacheFiles.length >= 1);
+  for (const file of cacheFiles) {
+    const receiptId = JSON.parse(fs.readFileSync(run.store.file("transactions", file), "utf8"));
+    const receipt = run.store.readReceipt(receiptId);
+    assert.ok(receipt.plan, "Cached entry must be a reflection plan");
+  }
+  const redacted = redactStderr("Error at /tmp/swarm-eval-abc123/0 Bearer mytoken12345 " + "漢".repeat(1000), 120);
+  assert.ok(Buffer.byteLength(redacted) <= 120);
+  assert.equal(redacted.includes("mytoken12345"), false);
+  assert.ok(redacted.includes("<eval-tmp>"));
 });

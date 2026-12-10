@@ -1,7 +1,12 @@
-import { SCALE, canonical, compare, div, divide, exp, fromQ, hash, ln, mul, record, sorted, toQ } from "./canonical.mjs";
+import { MILLION, SCALE, canonical, clamp, compare, div, divide, exp, fromQ, hash, ln, mul, record, requireThat, sorted, toQ } from "./canonical.mjs";
 import { combinedId, coordinateWeights } from "./contract.mjs";
 
 export const eliteOrder = (a, b) => b.scalar - a.scalar || a.changedBytes - b.changedBytes || compare(a.artifact, b.artifact);
+
+export function isAdmittable(candidate, config) {
+  if (!candidate || !Number.isSafeInteger(candidate.scalar) || !candidate.vector) return false;
+  return config.evaluation.coords.every(({ id }) => Number.isSafeInteger(candidate.vector[id]));
+}
 
 export function dominates(a, b, ids) {
   return ids.every(id => a[id] >= b[id]) && ids.some(id => a[id] > b[id]);
@@ -23,6 +28,44 @@ export function frontier(candidates, ids) {
 
 export function cell(candidate, baseline, config) {
   const { bins } = config.profile;
+  if (config.version === 2) {
+    const edited = candidate.parentUnits ?? candidate.units ?? [];
+    const patchSize = candidate.parentPatchBytes ?? candidate.changedBytes ?? 0;
+    const maxUnits = Math.max(1, config.profile.exploitMaxUnits ?? 2);
+    let localityBin = 0;
+    if (edited.length > 0) {
+      if (bins <= 2) {
+        localityBin = edited.length <= maxUnits ? 0 : bins - 1;
+      } else if (edited.length === 1 && patchSize <= 1024) {
+        localityBin = 0;
+      } else if (edited.length <= maxUnits) {
+        localityBin = 1;
+      } else if (edited.length <= Math.max(maxUnits + 1, Math.ceil(config.scope.length / 2))) {
+        localityBin = Math.min(bins - 1, 2);
+      } else {
+        localityBin = bins - 1;
+      }
+    }
+    const metrics = config.evaluation.coords.filter(coord => coord.source === "metric")
+      .sort((a, b) => compare(a.id, b.id));
+    let profileBin;
+    if (metrics.length >= 2) {
+      const even = metrics.filter((_, i) => i % 2 === 0);
+      const odd = metrics.filter((_, i) => i % 2 === 1);
+      const avgDelta = group => group.reduce((sum, coord) =>
+        sum + (candidate.vector[coord.id] - baseline.vector[coord.id]), 0) / group.length;
+      const balance = Math.round(avgDelta(even) - avgDelta(odd));
+      const shifted = clamp(balance + 100000, 0, 199999);
+      profileBin = Math.min(bins - 1, Math.floor(shifted * bins / 200000));
+    } else {
+      const delta = metrics.length === 1
+        ? candidate.vector[metrics[0].id] - baseline.vector[metrics[0].id]
+        : candidate.scalar - baseline.scalar;
+      const shifted = clamp(delta + 50000, 0, 199999);
+      profileBin = Math.min(bins - 1, Math.floor(shifted * bins / 200000));
+    }
+    return `${localityBin}:${profileBin}`;
+  }
   const axis = (numerator, denominator) => Math.min(bins - 1,
     Number(BigInt(bins) * BigInt(numerator) / BigInt(denominator)));
   const metrics = config.evaluation.coords.filter(coord => coord.source === "metric");
@@ -67,6 +110,7 @@ export function rebuild(archive, history, config, migrate = false) {
 }
 
 export function admit(archive, history, config, candidate) {
+  requireThat(isAdmittable(candidate, config), "NON_ADMITTABLE_CANDIDATE", undefined, 3);
   if (!archive.admitted.includes(candidate.artifact)) {
     archive.admitted.push(candidate.artifact);
     archive.islands[candidate.island].residents.push(candidate.artifact);
@@ -74,11 +118,56 @@ export function admit(archive, history, config, candidate) {
   return rebuild(archive, history, config);
 }
 
-export function admissionRoute(archive, history, config, candidate, parent) {
+export function classifyAdmissionRoute(archive, history, config, candidate, parent) {
+  if (!isAdmittable(candidate, config)) return "none";
+  if (parent && Number.isSafeInteger(parent.scalar) && candidate.scalar > parent.scalar) return "scalar_gain";
   const incumbent = archive.islands[candidate.island].cells[cell(candidate, history[archive.baseline], config)];
-  return candidate.scalar > parent.scalar || !incumbent || eliteOrder(candidate, history[incumbent]) < 0 ||
-    frontier([...archive.admitted.map(id => history[id]), candidate], config.evaluation.coords.map(x => x.id))
-      .front.includes(candidate.artifact);
+  if (!incumbent) return "cell_new";
+  if (eliteOrder(candidate, history[incumbent]) < 0) return "cell_better";
+  if (frontier([...archive.admitted.map(id => history[id]), candidate], config.evaluation.coords.map(x => x.id))
+    .front.includes(candidate.artifact)) return "pareto_frontier";
+  return "none";
+}
+
+export function admissionRoute(archive, history, config, candidate, parent) {
+  return classifyAdmissionRoute(archive, history, config, candidate, parent) !== "none";
+}
+
+export function endpointIncumbent(archive, history, config) {
+  const endpoint = config.release?.endpoint ?? combinedId(config);
+  const scalarId = combinedId(config);
+  const ids = archive.front.length ? archive.front : [archive.baseline];
+  const candidates = ids.map(id => history[id]).filter(item => isAdmittable(item, config));
+  if (!candidates.length) return history[archive.baseline];
+  const scalarFloor = endpoint === scalarId ? 0 : (config.release?.floors?.[scalarId] ?? 0);
+  const eligible = candidates.filter(item => item.scalar >= scalarFloor);
+  const pool = eligible.length ? eligible : candidates;
+  return [...pool].sort((a, b) =>
+    (b.vector[endpoint] - a.vector[endpoint]) || eliteOrder(a, b))[0];
+}
+
+export function paretoTarget(archive, history, config, parent) {
+  const coords = config.evaluation.coords;
+  const maxAdmitted = id => Math.max(...archive.admitted.map(key => history[key].vector[id]));
+  const gap = id => maxAdmitted(id) - parent.vector[id];
+  if (config.version !== 2) {
+    return [...coords].sort((a, b) => gap(b.id) - gap(a.id) || compare(a.id, b.id))[0].id;
+  }
+  const positive = coords.filter(coord => gap(coord.id) > 0);
+  if (positive.length) {
+    return [...positive].sort((a, b) =>
+      gap(b.id) - gap(a.id) || (MILLION - parent.vector[b.id]) - (MILLION - parent.vector[a.id]) ||
+      compare(a.id, b.id))[0].id;
+  }
+  const floorDeficit = coord => Math.max(coord.hardFloor ?? 0, config.release?.floors?.[coord.id] ?? 0) - parent.vector[coord.id];
+  const deficits = coords.filter(coord => floorDeficit(coord) > 0);
+  if (deficits.length) {
+    return [...deficits].sort((a, b) => floorDeficit(b) - floorDeficit(a) || compare(a.id, b.id))[0].id;
+  }
+  const endpoint = config.release?.endpoint ?? combinedId(config);
+  if ((parent.vector[endpoint] ?? 0) < MILLION) return endpoint;
+  return [...coords].sort((a, b) =>
+    (MILLION - parent.vector[b.id]) - (MILLION - parent.vector[a.id]) || compare(a.id, b.id))[0].id;
 }
 
 function normalizeWeights(values) {
@@ -102,13 +191,21 @@ export function parentProbabilities(archive, history, config, islandId) {
   const sigmoid = normalizeWeights(pool.map((x, i) =>
     div(discount[i], SCALE + exp(-mul(fromQ(profile.sigmoidLambda), fromQ(x.scalar) - median)))));
   const weights = coordinateWeights(config.evaluation.coords);
+  const endpoint = config.release?.endpoint ?? combinedId(config);
+  const islandBest = config.version === 2
+    ? [...pool].sort((a, b) => (b.vector[endpoint] - a.vector[endpoint]) || eliteOrder(a, b))[0]
+    : null;
+  const anchor = config.version === 2 ? fromQ(profile.incumbentAnchor ?? 300000) : 0n;
   return record(pool.map((x, i) => {
     const coverage = Object.entries(island.winners).reduce((sum, [id, winners]) =>
       sum + (winners.includes(x.artifact) ? divide(weights[id], BigInt(winners.length)) : 0n), 0n);
     const mixture = mul(SCALE - fromQ(profile.coverage), divide(rank[i] + sigmoid[i], 2n)) +
       mul(fromQ(profile.coverage), coverage);
+    const anchored = config.version === 2
+      ? (x.artifact === islandBest.artifact ? anchor : 0n) + mul(SCALE - anchor, mixture)
+      : mixture;
     return [x.artifact, divide(fromQ(profile.uniform), BigInt(pool.length)) +
-      mul(SCALE - fromQ(profile.uniform), mixture)];
+      mul(SCALE - fromQ(profile.uniform), anchored)];
   }));
 }
 
@@ -222,15 +319,19 @@ function actionText(text) {
 /** Rebuild from the durable evidence ledger so eviction never resets lifetime support. */
 export function distill(events) {
   const index = new Map();
-  for (const { kind, unit, signal, action: raw, evidence, round, impact } of events) {
+  for (const { kind, unit, signal, action: raw, evidence, round, impact, attribution } of events) {
     if (!Object.hasOwn(priority, kind) || typeof raw !== "string" || !raw.trim()) continue;
     const action = actionText(raw);
     const key = hash("lesson", [kind, unit, signal, action]);
-    const item = index.get(key) ?? { key, kind, unit, signal, action, ids: new Set(), lastRound: 0, impact: 0 };
+    const item = index.get(key) ?? {
+      key, kind, unit, signal, action, ids: new Set(), lastRound: 0, impact: 0,
+      ...(attribution !== undefined ? { attribution } : {}),
+    };
     item.ids.delete(evidence);
     item.ids.add(evidence);
     item.lastRound = Math.max(item.lastRound, round);
     item.impact = Math.max(item.impact, impact);
+    if (attribution !== undefined) item.attribution = attribution;
     index.set(key, item);
   }
   const lessons = [...index.values()].map(({ ids, ...item }) => ({

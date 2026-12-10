@@ -384,6 +384,31 @@ test("EvolveWatcher enforces public-only reads, real manifest verification, syml
     const symlinkRead = readEvolveRunPublic(evolveStateDir, repo, runId);
     assert.equal(symlinkRead.ok, false);
     assert.match(symlinkRead.integrityError, /symlink|non-regular/i);
+
+    // 7. v2 runs are accepted cleanly while config/state version mismatches fail closed
+    const v2RunId = "evo-v2-compat-01";
+    const { runDir: v2Dir } = writeMockEvolveRun({
+      evolveStateDir,
+      repo,
+      runId: v2RunId,
+      phase: "ACTIVE",
+      rev: 1,
+      history: JSON.parse(JSON.stringify(hist)),
+      tickets: {},
+      rounds: [],
+    });
+    const cfgV2 = JSON.parse(readFileSync(join(v2Dir, "config.json"), "utf8"));
+    const stV2 = JSON.parse(readFileSync(join(v2Dir, "state.json"), "utf8"));
+    cfgV2.version = 2;
+    stV2.version = 2;
+    writeFileSync(join(v2Dir, "config.json"), canonicalJson(cfgV2), "utf8");
+    writeFileSync(join(v2Dir, "state.json"), canonicalJson(stV2), "utf8");
+    const v2Read = readEvolveRunPublic(evolveStateDir, repo, v2RunId);
+    assert.equal(v2Read.ok, true);
+    stV2.version = 1;
+    writeFileSync(join(v2Dir, "state.json"), canonicalJson(stV2), "utf8");
+    const mismatchRead = readEvolveRunPublic(evolveStateDir, repo, v2RunId);
+    assert.equal(mismatchRead.ok, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

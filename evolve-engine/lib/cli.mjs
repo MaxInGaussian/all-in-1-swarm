@@ -4,12 +4,12 @@ import path from "node:path";
 import { EngineError, canonical, isHash, isRecord, parseJSON, requireThat } from "./canonical.mjs";
 import { ambiguity } from "./contract.mjs";
 import {
-  apply, closeRound, exportReport, init, openRun, resume, selectTicket, status, stop, submit, verifyEval, vote,
+  apply, closeRound, exportReport, init, openRun, resume, retryEval, selectTicket, status, stop, submit, verifyEval, vote,
 } from "./machine.mjs";
 import { materialize, outsideRepo } from "./snapshot.mjs";
 
 const transitions = new Map(Object.entries({
-  select: selectTicket, submit, "verify-eval": verifyEval, vote, "close-round": closeRound, resume, stop, apply,
+  select: selectTicket, submit, "retry-eval": retryEval, "verify-eval": verifyEval, vote, "close-round": closeRound, resume, stop, apply,
   "record-research": (store, input) => {
     requireThat(Object.hasOwn(input, "card"), "MISSING_RESEARCH_CARD");
     return submit(store, input);
@@ -26,6 +26,7 @@ Commands
   select           Select the next ticket and seed its workspace
   record-research  Record a signed research card for a selected ticket
   submit           Import a proposal and run public evaluation
+  retry-eval       Retry public evaluation once after a v2 evaluator process failure
   verify-eval      Replay evaluation for a verifier seat
   vote             Record a signed verifier verdict
   close-round      Close the round and finalize a release if due

@@ -30,12 +30,24 @@ export function reviewer(family, estimateMs, native = false, principal = `${fami
     transport: native ? "native" : "coding-bridge", native, estimateMs, estimateMoney: 0, maxMs: 100, maxMoney: 0 };
 }
 
-const runnerSource = (log, variant) => `
+const runnerSource = (log, variant, failMarker) => `
 import fs from "node:fs";
 import path from "node:path";
 const request = JSON.parse(fs.readFileSync(0, "utf8"));
 const { purpose, cases, block, panel, workspaces } = request;
 const read = (root, file) => fs.readFileSync(path.join(root, file), "utf8");
+const failMarkerPath = ${JSON.stringify(failMarker)};
+if (failMarkerPath && fs.existsSync(failMarkerPath)) {
+  const rule = JSON.parse(fs.readFileSync(failMarkerPath, "utf8"));
+  if (!rule.purpose || rule.purpose === purpose) {
+    if (rule.remaining !== undefined) {
+      if (rule.remaining > 1) fs.writeFileSync(failMarkerPath, JSON.stringify({ ...rule, remaining: rule.remaining - 1 }));
+      else fs.unlinkSync(failMarkerPath);
+    }
+    process.stderr.write(rule.stderr ?? "Judge failure: Authorization: Bearer secret_tok_12345 api_key=sk-testsecret987654321 at " + workspaces[0] + "\\n");
+    process.exit(rule.exitCode ?? 2);
+  }
+}
 const rows = workspaces.map(root => {
   const alpha = read(root, "alpha.txt");
   const beta = read(root, "beta.txt");
@@ -63,19 +75,23 @@ process.stdout.write(JSON.stringify({ boundary: request.boundary, result }));
 
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
-export function fixture(t, { mode = "evolve", tier = "deterministic", pairedSuccesses = null,
+export function fixture(t, { mode = "evolve", version, tier = "deterministic", pairedSuccesses = null,
   arms = [proposer()], reviewers = [reviewer("anthropic", 1), reviewer("xai", 2)], profile = {},
-  limits = {}, publicTarget = null, start = true } = {}) {
+  limits = {}, publicTarget = null, extraFiles = {}, extraUnits = [], start = true } = {}) {
   const root = temp(t);
   const repo = path.join(root, "repo");
   fs.mkdirSync(repo);
   fs.writeFileSync(path.join(repo, "alpha.txt"), "score 20\nnote stable\n");
   fs.writeFileSync(path.join(repo, "beta.txt"), "quality 20\nnote stable\n");
+  for (const [name, content] of Object.entries(extraFiles)) {
+    fs.writeFileSync(path.join(repo, name), content);
+  }
 
   const log = path.join(root, "calls.jsonl");
+  const failMarker = path.join(root, "eval-fail.json");
   const script = path.join(root, "evaluate.mjs");
   const launcher = path.join(root, "runner");
-  fs.writeFileSync(script, runnerSource(log, pairedSuccesses));
+  fs.writeFileSync(script, runnerSource(log, pairedSuccesses, failMarker));
   fs.writeFileSync(launcher, `#!/bin/sh\nexec ${quote(process.execPath)} "$@"\n`, { mode: 0o700 });
   const asset = sha256(fs.readFileSync(script));
   const runner = { argv: [launcher, script], executableHash: sha256(fs.readFileSync(launcher)),
@@ -95,9 +111,10 @@ export function fixture(t, { mode = "evolve", tier = "deterministic", pairedSucc
     coordinatorKey: hash("fixture", "coordinator") };
   const options = { repo, stateDir: path.join(root, "state"), run: "fixture" };
   const input = { requestId: "init", preflight, inputs, config: {
-    mode, goal: "Raise score and preserve quality", inventory: ["beta.txt", "alpha.txt"],
+    ...(version !== undefined ? { version } : {}),
+    mode, goal: "Raise score and preserve quality", inventory: ["beta.txt", "alpha.txt", ...Object.keys(extraFiles)],
     environment: hash("environment", "fixture"), interview: answers(), seed: hash("seed", "fixture"),
-    scope: [unit("alpha", "alpha.txt"), unit("beta", "beta.txt")],
+    scope: [unit("alpha", "alpha.txt"), unit("beta", "beta.txt"), ...extraUnits],
     evaluation: { tier, runner, verifierRunner: runner, aggregation: hash("aggregation", "fixture"),
       reflection, validation, anchors: ["anchor"], hiddenPrivateRef: hash("hidden", hidden),
       coords: [
@@ -125,8 +142,12 @@ export function fixture(t, { mode = "evolve", tier = "deterministic", pairedSucc
     return { ...body, mac: signDispatch(inputs.coordinatorKey, body) };
   }
   return {
-    root, repo, options, input, preflight, store, result, request, signed,
-    calls: () => fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)),
+    root, repo, options, input, preflight, store, result, request, signed, failMarker,
+    setEvalFailure(rule) {
+      if (rule === null) fs.rmSync(failMarker, { force: true });
+      else fs.writeFileSync(failMarker, JSON.stringify(rule));
+    },
+    calls: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [],
     select: () => machine.selectTicket(store, request()),
     close: () => machine.closeRound(store, request()),
     edit(selection, alpha, beta) {
