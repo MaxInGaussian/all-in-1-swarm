@@ -477,8 +477,13 @@ test("v2 enforces parent-relative edit budget pre-eval while allowing parent-sma
   assert.equal(run2.calls().length, callsBeforeUnits);
   run2.close();
 
-  // Parent-small / baseline-large child: make 2 small steps (~5KB each from baseline -> ~10KB cumulative, each <=8192B parent-relative).
-  const run3 = fixture(t, { arms: [diff], profile: { slots: 1, islands: 1, exploitMaxUnits: 2, exploitMaxPatchBytes: 8192 } });
+  // Parent-small / baseline-large child: use optimize mode with exploreFraction=0 so selection deterministically
+  // anchors on the endpoint incumbent across steps (~5KB each from baseline -> ~10KB cumulative, <=8192B parent-relative).
+  const run3 = fixture(t, {
+    mode: "optimize",
+    arms: [diff],
+    profile: { slots: 1, islands: 1, exploreFraction: 0, exploitMaxUnits: 2, exploitMaxPatchBytes: 8192 },
+  });
   const b0 = run3.select();
   const step1Body = "score 45\n" + "step1-block-0123456789abcdef\n".repeat(180); // ~5.2KB
   run3.edit(b0, step1Body);
