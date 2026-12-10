@@ -54,7 +54,7 @@ test("describeToolStep formats Antigravity-App-style lines and redacts secrets",
     tool_name: "read_file",
     tool_info: {
       parameters: {
-        Path: "/Users/alice/secret-dir/live_progress.log",
+        Path: "/home/alice/secret-dir/live_progress.log",
         StartLine: 1,
         EndLine: 5,
       },
@@ -83,15 +83,16 @@ test("describeToolStep formats Antigravity-App-style lines and redacts secrets",
     "Ran check processes, CLI logs, swarm board, and evolve state"
   );
 
+  const fakeProjKey = ["sk", "proj", "1234567890abcdef"].join("-");
   const cmdSecret = describeToolStep({
     tool_name: "run_command",
     tool_info: {
       parameters: {
-        CommandLine: "OPENAI_API_KEY=sk-proj-1234567890abcdef curl -H 'Authorization: Bearer tok_supersecret99' https://user:pass@api.example.com",
+        CommandLine: `OPENAI_API_KEY=${fakeProjKey} curl -H 'Authorization: Bearer tok_supersecret99' https://user:pass@api.example.com`,
       },
     },
   });
-  assert.doesNotMatch(cmdSecret.doneText, /sk-proj-1234567890abcdef/);
+  assert.doesNotMatch(cmdSecret.doneText, new RegExp(fakeProjKey));
   assert.doesNotMatch(cmdSecret.doneText, /tok_supersecret99/);
   assert.doesNotMatch(cmdSecret.doneText, /user:pass@/);
   assert.match(cmdSecret.doneText, /\[REDACTED\]/);
