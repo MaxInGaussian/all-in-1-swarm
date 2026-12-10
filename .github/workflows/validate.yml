@@ -387,6 +387,163 @@ jobs:
               assert status["providers"]["cursor-oauth"]["anthropic_check"]["status"] == "disabled"
           PY
 
+      - name: Test Devin OAuth dispatch
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          from tempfile import TemporaryDirectory
+
+          script = "plugins/coding-bridge/scripts/coding-mcp-server.mjs"
+          with TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              devin = root / "devin"
+              devin.write_text("""#!/usr/bin/env python3
+          import json, os, sys
+          assert all(name not in os.environ for name in ('DEVIN_API_KEY', 'DEVIN_ORG_ID', 'DEVIN_PERMISSION_MODE', 'WINDSURF_API_KEY', 'CODEIUM_API_KEY'))
+          args = sys.argv[1:]
+          entry = {'args': args}
+          if '--prompt-file' in args:
+              entry['prompt'] = open(args[args.index('--prompt-file') + 1]).read()
+          with open(os.environ['DEVIN_TEST_LOG'], 'a') as out:
+              out.write(json.dumps(entry) + '\\n')
+          if args == ['--version']:
+              print('devin 3000.17.16 (test)')
+          elif args == ['auth', 'status']:
+              if os.environ.get('DEVIN_TEST_LOGGED_OUT'):
+                  print('Not logged in. Run `devin auth login`.')
+                  sys.exit(1)
+              elif os.environ.get('DEVIN_TEST_UNKNOWN_STATUS'):
+                  print('Usage: unrelated status')
+              else:
+                  print('Logged in (via Devin).\\n\\nUser:\\n  Name:              Dev\\n  Email:             dev@example.com\\n\\nAccount:\\n  Tier:              Devin Max\\n  Plan:              Max')
+          elif args == ['models']:
+              print('Available models (2 families)\\n\\nSWE-2.1 (swe-2.1)\\n  swe-2-1-low  SWE-2.1 Low  [262K context, Free]\\n\\nSWE-2 (swe-2)\\n  swe-2-high  SWE-2 High  [262K context, Free]')
+          elif os.environ.get('DEVIN_TEST_UNTRUSTED') and '--respect-workspace-trust' not in args:
+              print('Error: Refusing to run in an untrusted workspace: ' + os.getcwd())
+              sys.exit(1)
+          elif os.environ.get('DEVIN_TEST_MENTION'):
+              print('Note: the Devin CLI may say untrusted workspace when a directory is not trusted.')
+          elif os.environ.get('DEVIN_TEST_ERROR'):
+              sys.stderr.write('warning: boom\\n')
+              sys.exit(2)
+          else:
+              session = args[args.index('--resume') + 1] if '--resume' in args else 'devin-sess'
+              with open(args[args.index('--export') + 1], 'w') as f:
+                  if os.environ.get('DEVIN_TEST_NOEXPORT'):
+                      f.write('not json')
+                  else:
+                      json.dump({'session_id': session, 'agent': {'model_name': 'Test Model'},
+                             'final_metrics': {'total_prompt_tokens': 10, 'total_completion_tokens': 2, 'total_cached_tokens': 1, 'total_steps': 3}}, f)
+              sys.stderr.write('warning: rejected a tool call that requires confirmation.\\n')
+              print('OK')
+          """)
+              devin.chmod(0o755)
+              config = root / "bridge.env"
+              config.write_text("DEVIN_OAUTH_MODEL=swe-2-1-low\nDEVIN_API_KEY=ignored\nDEVIN_MODEL=ignored\n")
+              env = dict(os.environ, HOME=tmp, DEVIN_BIN=str(devin), CODING_BRIDGE_ENV=str(config),
+                         CLAUDE_BIN="/nonexistent", GROK_BIN="/nonexistent", CURSOR_BIN="/nonexistent",
+                         DEVIN_TEST_LOG=str(root / "log"), DEVIN_API_KEY="test", DEVIN_ORG_ID="org",
+                         DEVIN_PERMISSION_MODE="dangerous", WINDSURF_API_KEY="test", CODEIUM_API_KEY="test")
+              def call(name, args, extra=None):
+                  result = subprocess.run(["node", script, "--cli", name, "--args", json.dumps(args)],
+                                          env=dict(env, **(extra or {})), capture_output=True, text=True, timeout=30)
+                  return result.returncode, json.loads(result.stdout)
+              def last():
+                  return json.loads((root / "log").read_text().splitlines()[-1])
+              def flag(args, name):
+                  return args[args.index(name) + 1]
+
+              code, status = call("status", {"verify_new": False})
+              assert code == 0, status
+              assert "devin-oauth" in status["ready_providers"]
+              assert status["devin_bin"] == str(devin) and status["devin_version"] == "devin 3000.17.16 (test)"
+              assert "devin" not in status["custom_providers_discovered"]
+              assert "devin-cli" not in status["custom_providers_discovered"]
+              dprov = status["providers"]["devin-oauth"]
+              assert dprov["suggested_worker_name"] == "devin-oauth-worker"
+              assert dprov["oauth_status"]["email"] == "dev@example.com" and dprov["oauth_status"]["tier"] == "Devin Max"
+              assert dprov["available_models"] == ["swe-2.1", "swe-2"]
+
+              code, result = call("run", {"provider": "devin", "cwd": tmp, "prompt": "hello devin", "effort": "high"})
+              assert code == 0 and result["provider"] == "devin-oauth" and result["session_id"] == "devin-sess", result
+              assert result["final_message"] == "OK" and result["usage"]["prompt_tokens"] == 10 and result["usage"]["steps"] == 3
+              assert result["effort"] is None and "effort_note" in result and result["warnings"]
+              entry = last()
+              args = entry["args"]
+              assert args[0] == "-p" and flag(args, "--permission-mode") == "dangerous" and flag(args, "--model") == "swe-2-1-low"
+              assert "--resume" not in args and "--respect-workspace-trust" not in args
+              assert entry["prompt"].startswith("Constraint: do not use web search") and entry["prompt"].endswith("hello devin")
+              assert not Path(flag(args, "--prompt-file")).exists() and not Path(flag(args, "--export")).exists()
+
+              code, result = call("run", {"provider": "devin-oauth", "cwd": tmp, "prompt": "search ok", "allow_web_search": True})
+              assert code == 0 and last()["prompt"] == "search ok"
+
+              code, result = call("run", {"provider": "devin-cli", "cwd": tmp, "prompt": "hi", "ephemeral": True})
+              assert code == 1 and "ephemeral" in result["error"]
+
+              code, result = call("reply", {"provider": "devin", "cwd": tmp, "prompt": "follow up", "session_id": "prior-sess", "model": "swe-2-high", "mode": "accept-edits"})
+              args = last()["args"]
+              assert code == 0 and result["session_id"] == "prior-sess"
+              assert flag(args, "--resume") == "prior-sess" and flag(args, "--model") == "swe-2-high" and flag(args, "--permission-mode") == "accept-edits"
+
+              subprocess.run(['git', 'init', '-q', tmp], check=True)
+              (root / 'reviewed.txt').write_text('devin staged review content\n')
+              subprocess.run(['git', '-C', tmp, 'add', 'reviewed.txt'], check=True)
+              code, result = call("review", {"provider": "devin-oauth", "cwd": tmp})
+              entry = last()
+              assert code == 0 and flag(entry["args"], "--permission-mode") == "normal"
+              assert 'devin staged review content' in entry["prompt"] and not entry["prompt"].startswith("Constraint:")
+
+              (root / 'reviewed.txt').write_text('多字节内容\n' * 15000)
+              subprocess.run(['git', '-C', tmp, 'add', 'reviewed.txt'], check=True)
+              code, result = call("review", {"provider": "devin-oauth", "cwd": tmp})
+              assert code == 0 and '[Git output truncated;' in last()["prompt"]
+
+              code, result = call("run", {"provider": "devin-oauth", "cwd": tmp, "prompt": "x"}, {"DEVIN_TEST_ERROR": "1"})
+              assert code == 1 and result["errors"] and "boom" in result["errors"][0], result
+
+              code, result = call("run", {"provider": "devin-oauth", "cwd": tmp, "prompt": "x"}, {"DEVIN_TEST_UNTRUSTED": "1"})
+              assert code == 1 and "untrusted workspace" in result["errors"][0], result
+              assert "DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST" in result["errors"][0]
+              config.write_text(config.read_text() + "DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false\n")
+              code, result = call("run", {"provider": "devin-oauth", "cwd": tmp, "prompt": "x"}, {"DEVIN_TEST_UNTRUSTED": "1"})
+              args = last()["args"]
+              assert code == 0 and ["--respect-workspace-trust", "false"] == args[args.index("--respect-workspace-trust"):args.index("--respect-workspace-trust") + 2]
+
+              code, result = call("run", {"provider": "devin-oauth", "cwd": tmp, "prompt": "x"}, {"DEVIN_TEST_MENTION": "1"})
+              assert code == 0 and result["ok"] is True and "untrusted workspace" in result["final_message"], result
+              code, result = call("run", {"provider": "devin-oauth", "cwd": tmp, "prompt": "x"}, {"DEVIN_TEST_NOEXPORT": "1"})
+              assert code == 0 and result["session_id"] is None and any("session id" in w for w in result["warnings"]), result
+
+              code, status = call("status", {"verify_new": False}, {"DEVIN_TEST_LOGGED_OUT": "1"})
+              assert status["providers"]["devin-oauth"]["oauth_status"]["status"] == "not_logged_in"
+              assert "devin-oauth" not in status["ready_providers"]
+              code, status = call("status", {"verify_new": False}, {"DEVIN_TEST_UNKNOWN_STATUS": "1"})
+              assert status["providers"]["devin-oauth"]["oauth_status"]["status"] == "check_failed"
+              assert "devin-oauth" not in status["ready_providers"]
+              code, status = call("status", {"verify_new": False}, {"DEVIN_BIN": "/nonexistent"})
+              assert status["devin_bin"] is None and status["devin_version"] is None
+              assert status["providers"]["devin-oauth"]["oauth_status"]["status"] == "not_installed"
+
+              # Auto-discovery falls back to ~/.local/bin/devin when DEVIN_BIN is unset
+              (root / ".local/bin").mkdir(parents=True)
+              fallback = root / ".local/bin/devin"
+              fallback.write_text(devin.read_text())
+              fallback.chmod(0o755)
+              discovery_env = dict(env)
+              del discovery_env["DEVIN_BIN"]
+              discovered = subprocess.run(["node", script, "--cli", "status", "--args", '{"verify_new":false}'],
+                                          env=discovery_env, capture_output=True, text=True, timeout=30)
+              assert json.loads(discovered.stdout)["devin_bin"] == str(fallback)
+
+              config.write_text("DEVIN_OAUTH_ENABLED=false\n")
+              code, status = call("status", {"verify_new": False})
+              assert status["providers"]["devin-oauth"]["anthropic_check"]["status"] == "disabled"
+          PY
+
       - name: Smoke test piped installer
         run: |
           set -o pipefail

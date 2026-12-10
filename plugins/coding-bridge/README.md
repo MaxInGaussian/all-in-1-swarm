@@ -1,6 +1,6 @@
 # Coding Bridge for Antigravity
 
-Bridges native Claude, Grok, and Cursor Agent CLI OAuth, Anthropic-compatible APIs, and custom endpoints into Antigravity and `/swarm` via a zero-dependency local MCP server. API providers use isolated Claude subprocesses; OAuth providers use their respective official CLI login.
+Bridges native Claude, Grok, Cursor Agent CLI, and Devin CLI OAuth, Anthropic-compatible APIs, and custom endpoints into Antigravity and `/swarm` via a zero-dependency local MCP server. API providers use isolated Claude subprocesses; OAuth providers use their respective official CLI login.
 
 ## Setup (Hot-Reloaded, Zero Restart)
 Edit `~/.config/coding-bridge.env` (mode `0600`) and fill in any providers you want to enable. See `../../coding-bridge.env.example` for Global, Mainland China, and custom provider examples.
@@ -21,8 +21,18 @@ The hot-reloaded env file accepts `CURSOR_OAUTH_ENABLED=false` to opt out, `CURS
 
 Cursor edit mode runs with `--workspace <cwd> --trust --force`; `accept-edits` adds `--sandbox enabled`; `readonly` and `review` run with `--workspace <cwd> --trust --mode plan` (with the bridge supplying the requested Git diff inline for reviews). Prompts are sent via `stdin` to avoid OS `argv` length limits. Sessions resume via `--resume <session_id>`; `ephemeral: true` is unsupported and rejected.
 
+## Devin CLI OAuth
+
+Install the official `devin` CLI (Cognition's Devin CLI) and run `devin auth login` (or start `devin` interactively once). `devin-oauth` is enabled automatically when the `devin` binary is found (`~/.local/bin/devin`, `PATH`, or `DEVIN_BIN`; the installers pin the detected path) and `devin auth status` reports `Logged in`. The aliases `devin` and `devin-cli` select this provider (worker `@devin-oauth-worker`). It is best at agentic coding with SWE-family and frontier model families, repo-scale refactors, and independent review. No API key is used.
+
+The hot-reloaded env file accepts `DEVIN_OAUTH_ENABLED=false` to opt out, `DEVIN_OAUTH_MODEL` (a model family or variant slug such as `swe-2-1-high`), `DEVIN_OAUTH_ROLE`, and `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false` (explicit opt-in only; see below). `coding_bridge_status` surfaces `devin_bin`, `devin_version`, `oauth_status` (email/tier/plan), and `available_models` (families from `devin models`). Reasoning effort is encoded in the model slug, so the generic `effort` argument is ignored (the result carries an `effort_note`). Devin subprocesses clear `DEVIN_API_KEY`, `DEVIN_ORG_ID`, `DEVIN_PERMISSION_MODE`, `WINDSURF_API_KEY`, and `CODEIUM_API_KEY` so credentials always come from `devin auth login`.
+
+The bridge runs `devin -p --prompt-file <0600 tmpfile> --permission-mode <MODE> --export <tmpfile>` with the target directory as cwd (the prompt goes through a temp file that is deleted afterwards, so large diffs never hit `argv` limits). `edit` maps to `dangerous` (auto-approves all tools; use only in isolated `workspace: "share"` copies), `accept-edits` to `accept-edits`, and `readonly`/`review` to `normal` (in non-interactive mode, tool calls that need confirmation — writes, shell, web — are auto-rejected; reads are allowed). Reviews get the requested Git diff inline (untracked file contents are not included). `devin` has no web-search-disable flag, so non-readonly runs receive a "do not use web search/fetch" instruction unless `allow_web_search: true`. The `session_id` and usage come from the exported ATIF JSON; `coding_agent_reply` resumes with `--resume`. `ephemeral: true` is unsupported and rejected.
+
+`devin -p` refuses untrusted directories (for example fresh swarm worktrees) and the bridge returns a clear error. Run `devin` interactively in that directory once to trust it, or explicitly opt in with `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false`.
+
 ## Tools Provided
-- `coding_bridge_status` — Auto-discover built-in and custom providers, inspect Claude/Grok/Cursor OAuth status and Cursor `available_models`, run first-time Anthropic `/v1/messages` handshake verification (cached by config fingerprint), and inspect `default_model` / `default_effort`
+- `coding_bridge_status` — Auto-discover built-in and custom providers, inspect Claude/Grok/Cursor/Devin OAuth status and Cursor/Devin `available_models`, run first-time Anthropic `/v1/messages` handshake verification (cached by config fingerprint), and inspect `default_model` / `default_effort`
 - `coding_agent_run` — Run a task on any configured provider (returns `session_id`)
 - `coding_agent_reply` — Resume an existing `session_id` for multi-turn fixes
 - `coding_agent_review` — Strict read-only cross-model code review for Swarm `@verifier`

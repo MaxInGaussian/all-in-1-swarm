@@ -4,7 +4,7 @@
 
 <div align="center">
   <h1>🐝 all-in-1-swarm</h1>
-  <p><strong>One slash command turns Antigravity's native <code>/swarm</code> into a multi-model engineering team using your existing subscriptions — OpenAI Codex, Claude Max, Grok (xAI/SuperGrok), Cursor Agent CLI, GLM, MiniMax, DeepSeek, Kimi, Qwen, MiMo, Hy4, OpenRouter &amp; custom providers. Zero OAuth proxies, zero npm dependencies.</strong></p>
+  <p><strong>One slash command turns Antigravity's native <code>/swarm</code> into a multi-model engineering team using your existing subscriptions — OpenAI Codex, Claude Max, Grok (xAI/SuperGrok), Cursor Agent CLI, Devin CLI, GLM, MiniMax, DeepSeek, Kimi, Qwen, MiMo, Hy4, OpenRouter &amp; custom providers. Zero OAuth proxies, zero npm dependencies.</strong></p>
 </div>
 
 <p align="center">
@@ -37,7 +37,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 .\install.ps1 -AddToPath
 ```
 
-1. **Sign in via official CLIs** — `codex login` for ChatGPT Plus/Pro, `claude login` for Claude Pro/Max, `grok login` for Grok on your xAI/SuperGrok subscription (install the official `grok` CLI first — `curl -fsSL https://x.ai/cli/install.sh | bash` or `npm install -g @xai-official/grok`; use `grok login --device-auth` on headless machines), and `cursor-agent login` for the official Cursor Agent CLI (`cursor-agent` / `agent`) — and/or add API keys in `~/.config/coding-bridge.env` (`chmod 600`).
+1. **Sign in via official CLIs** — `codex login` for ChatGPT Plus/Pro, `claude login` for Claude Pro/Max, `grok login` for Grok on your xAI/SuperGrok subscription (install the official `grok` CLI first — `curl -fsSL https://x.ai/cli/install.sh | bash` or `npm install -g @xai-official/grok`; use `grok login --device-auth` on headless machines), `cursor-agent login` for the official Cursor Agent CLI (`cursor-agent` / `agent`), and `devin auth login` for Cognition's official Devin CLI (`devin`) — and/or add API keys in `~/.config/coding-bridge.env` (`chmod 600`).
 2. **Restart/reload Antigravity** so the plugins and Swarm skills are discovered.
 3. **Invoke the swarm:**
 
@@ -52,13 +52,13 @@ Prefer explicit assignment? Name the bees:
 ```
 
 The installer copies both bridge plugins into `~/.gemini/config/plugins/`, pins absolute binary
-paths for `node` / `codex` / `claude` (and `grok` / `cursor-agent` when detected), writes the
+paths for `node` / `codex` / `claude` (and `grok` / `cursor-agent` / `devin` when detected), writes the
 `~/.local/bin/{codex-bridge,coding-bridge}` and `~/.local/bin/all-in-1-swarm-evolve` CLI shims, installs the evolution engine, symlinks the three Swarm skills,
 and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credentials you already have.
 
 ### What you get on the first run
 
-- **A genuinely heterogeneous team** — Codex, Claude, Grok (xAI/SuperGrok OAuth), Cursor Agent CLI (multi-model under one Cursor subscription), GLM, MiniMax, DeepSeek, Kimi, Qwen, MiMo, Hy4, OpenRouter, native Gemini, plus any custom gateway you add later.
+- **A genuinely heterogeneous team** — Codex, Claude, Grok (xAI/SuperGrok OAuth), Cursor Agent CLI (multi-model under one Cursor subscription), Devin CLI (SWE-family + frontier models under one Devin subscription), GLM, MiniMax, DeepSeek, Kimi, Qwen, MiMo, Hy4, OpenRouter, native Gemini, plus any custom gateway you add later.
 - **True parallelism** — every coding bee edits its own isolated `workspace: "share"` copy and reports over the live Swarm Message Board.
 - **Adversarial verification** — a *different model family* audits the diff and runs the real test suite before anything lands.
 - **Specialized routing** — web search stays on Antigravity's native Google Search; raster images go to Codex `image_gen`.
@@ -92,9 +92,9 @@ Both skills use the zero-dependency `all-in-1-swarm-evolve` CLI on Node 20 or la
 
 | Capability | Native `/swarm` | **`all-in-1-swarm`** |
 | :--- | :--- | :--- |
-| **Model Diversity** | Gemini family only | **14 built-in external providers (`codex` + 13 `coding-bridge` built-ins) + native Gemini + unlimited custom `<PREFIX>_*`** |
-| **Subscription Reuse** | Antigravity quota only | Reuses existing **ChatGPT Plus/Pro, Claude Pro/Max, Grok (xAI/SuperGrok), Cursor Agent CLI, & CN/Global Coding Plans** |
-| **Auth & Official CLI Safety** | N/A | Invokes official local `codex`, `claude`, `grok` (`grok-build`), and `cursor-agent` (`agent`) CLIs directly — **no third-party OAuth reverse proxies, no token scraping** |
+| **Model Diversity** | Gemini family only | **15 built-in external providers (`codex` + 14 `coding-bridge` built-ins) + native Gemini + unlimited custom `<PREFIX>_*`** |
+| **Subscription Reuse** | Antigravity quota only | Reuses existing **ChatGPT Plus/Pro, Claude Pro/Max, Grok (xAI/SuperGrok), Cursor Agent CLI, Devin CLI, & CN/Global Coding Plans** |
+| **Auth & Official CLI Safety** | N/A | Invokes official local `codex`, `claude`, `grok` (`grok-build`), `cursor-agent` (`agent`), and `devin` CLIs directly — **no third-party OAuth reverse proxies, no token scraping** |
 | **Cross-Model Review** | Same model family reviews itself | **True cross-family adversarial `@verifier` fix loops** on real diffs + real test suites |
 | **Specialized Routing** | One model for everything | Web search pinned to **Antigravity native Google Search**; raster image gen prioritized to **Codex `image_gen`** |
 | **Swarm Child-Worker MCP** | MCP blocked inside child workers | **Dual-mode MCP + `~/.local/bin/{codex-bridge,coding-bridge}` CLI shims** sidestep child-worker MCP restrictions transparently |
@@ -109,7 +109,7 @@ to a single model family.
 
 <p align="center"><img src="assets/banner.png" alt="all-in-1-swarm Q-style multi-model swarm banner" width="840"></p>
 
-**14 built-in external providers** — `codex` (ChatGPT OAuth) + **13 `coding-bridge` built-in
+**15 built-in external providers** — `codex` (ChatGPT OAuth) + **14 `coding-bridge` built-in
 providers** — plus native Gemini & Google Search, plus unlimited custom `<PREFIX>_*` endpoints:
 
 | Provider | Auth | Default model | Best at |
@@ -118,6 +118,7 @@ providers** — plus native Gemini & Google Search, plus unlimited custom `<PREF
 | `claude-oauth` | Claude Pro/Max | CLI default | Long-context architecture & audits |
 | `grok-oauth` | xAI/SuperGrok OAuth (`grok login`) | CLI default *(or `GROK_OAUTH_MODEL`)* | Architecture, code & debug with fast reasoning — no API-key billing |
 | `cursor-oauth` | Cursor OAuth (`cursor-agent login`) | CLI default *(or `CURSOR_OAUTH_MODEL` / per-call slug)* | Multi-model coding & cross-model review under a single Cursor subscription |
+| `devin-oauth` | Devin OAuth (`devin auth login`) | CLI default *(or `DEVIN_OAUTH_MODEL`)* | Agentic coding with SWE-family + frontier models, repo-scale refactors & independent review under one Devin subscription |
 | `anthropic` | API key | `claude-opus-5-5` | Hard reasoning, spec writing |
 | `xai` | API key (`XAI_API_KEY`, pay-as-you-go) | `grok-4.7` | Fast iteration, broad coverage |
 | `glm` | API key | `glm-5.4` | CN/Global coding-plan workhorse |
@@ -133,7 +134,7 @@ providers** — plus native Gemini & Google Search, plus unlimited custom `<PREF
 Everything is exposed as `@<provider>-worker` bees. API providers are hot-reloaded from
 `~/.config/coding-bridge.env` and verified once per credential fingerprint via a cached
 `POST <BASE_URL>/v1/messages` probe; the OAuth providers are detected from their official CLI sessions
-(`claude auth status` for `claude-oauth`, `grok models` for `grok-oauth`, `cursor-agent status` for `cursor-oauth`) and never need an API key.
+(`claude auth status` for `claude-oauth`, `grok models` for `grok-oauth`, `cursor-agent status` for `cursor-oauth`, `devin auth status` for `devin-oauth`) and never need an API key.
 
 ## Real workflows to try
 
@@ -155,7 +156,7 @@ bees from the verified provider list based on capability, context size, and curr
 ---
 
 <details>
-<summary><strong>All 14 Built-In Providers, Default Models &amp; Global/China Endpoints</strong></summary>
+<summary><strong>All 15 Built-In Providers, Default Models &amp; Global/China Endpoints</strong></summary>
 
 <br>
 
@@ -165,6 +166,7 @@ bees from the verified provider list based on capability, context size, and curr
 | **`claude-oauth`** *(claude)* | Native `claude login` | Claude CLI default *(or `CLAUDE_OAUTH_MODEL`)* | First-party Anthropic | — |
 | **`grok-oauth`** *(grok-build, xai-oauth)* | Native `grok login` (xAI/SuperGrok subscription) | `grok` CLI default *(or `GROK_OAUTH_MODEL`)* | Local `grok` (`grok-build`) CLI | — |
 | **`cursor-oauth`** *(cursor, cursor-agent, cursor-cli)* | Native `cursor-agent login` (Cursor subscription) | Cursor CLI default *(or `CURSOR_OAUTH_MODEL`)* | Local `cursor-agent` (`agent`) CLI | — |
+| **`devin-oauth`** *(devin, devin-cli)* | Native `devin auth login` (Devin subscription) | Devin CLI default *(or `DEVIN_OAUTH_MODEL`)* | Local `devin` CLI | — |
 | **`anthropic`** *(claude-api)* | `api_key` (`--bare`) | `claude-opus-5-5` | `https://api.anthropic.com` | — |
 | **`xai`** *(grok)* | `api_key` (`--bare`, `XAI_API_KEY` pay-as-you-go) | `grok-4.7` | `https://api.x.ai` | — |
 | **`glm`** *(zai, zhipu)* | `api_key` (`--bare`) | `glm-5.4` | `https://api.z.ai/api/anthropic` | CN `https://open.bigmodel.cn/api/anthropic` |
@@ -181,6 +183,7 @@ bees from the verified provider list based on capability, context size, and curr
 - **`claude-oauth`** is enabled automatically whenever `claude auth status` reports `loggedIn: true`. It coexists cleanly with the `anthropic` API-key provider in the same swarm. Set `CLAUDE_OAUTH_ENABLED=false` to opt out.
 - **`grok-oauth`** (aliases `grok-build`, `xai-oauth`; worker `@grok-oauth-worker`) uses your **xAI/SuperGrok subscription** through the official `grok` (`grok-build`) CLI — no API key and no API-key billing. It is enabled automatically as soon as the `grok` binary is found (`~/.grok/bin/grok`, `~/.local/bin/grok`, or `PATH`; override with `GROK_BIN` in the bridge's server environment — `install.sh` pins the detected path) and `grok models` succeeds (run with `XAI_API_KEY` unset). Install with `curl -fsSL https://x.ai/cli/install.sh | bash` or `npm install -g @xai-official/grok`, then authenticate with `grok login` (or `grok login --device-auth` on headless machines); `grok logout` clears the session. Hot-reloaded knobs: `GROK_OAUTH_ENABLED=false` to opt out, `GROK_OAUTH_MODEL` (e.g. `grok-4.6`; otherwise the CLI default applies), `GROK_OAUTH_MODEL_EFFORT` / `GROK_OAUTH_EFFORT` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), and `GROK_OAUTH_ROLE`. The bridge strips `XAI_API_KEY` / `GROK_API_KEY` from every `grok-oauth` subprocess so it always uses `~/.grok/auth.json`, and the `grok` alias still points at the `xai` API-key provider — so **`grok-oauth` (subscription OAuth) and `xai` (`XAI_API_KEY` pay-as-you-go) can be configured and used side by side**.
 - **`cursor-oauth`** (aliases `cursor`, `cursor-agent`, `cursor-cli`; worker `@cursor-oauth-worker`) uses your **Cursor subscription** through the official `cursor-agent` (`agent`) CLI — exposing multiple frontier model families (Claude, GPT, Grok, Kimi, GLM, DeepSeek, etc.) under one subscription with no separate API keys. Enabled automatically whenever `cursor-agent` (or `agent`) is found (`~/.local/bin`, `~/.cursor/bin`, or `PATH`; override with `CURSOR_BIN` / `CURSOR_AGENT_BIN` — `install.sh` pins the detected path) and `cursor-agent status` confirms login (with `CURSOR_API_KEY` / `GROK_BUILD_API_KEY` stripped). `coding_bridge_status` also discovers `available_models` from `cursor-agent models`, so a single Cursor subscription can route different model families to parallel workers and cross-model `@verifier` reviews via per-call `"model"` overrides (effort is encoded in the model slug, e.g. `claude-opus-4-8[effort=high]` or `gpt-6.2-sol-high`). Hot-reloaded knobs: `CURSOR_OAUTH_ENABLED=false`, `CURSOR_OAUTH_MODEL` (or `CURSOR_AGENT_MODEL`), and `CURSOR_OAUTH_ROLE`.
+- **`devin-oauth`** (aliases `devin`, `devin-cli`; worker `@devin-oauth-worker`) uses your **Devin subscription** through Cognition's official local `devin` CLI — no API key. Enabled automatically whenever the `devin` binary is found (`~/.local/bin/devin`, `PATH`, or the `DEVIN_BIN` override — `install.sh` / `install.ps1` pin the detected path) and `devin auth status` reports `Logged in`; authenticate with `devin auth login` (or start `devin` interactively once), and `devin auth logout` clears the session. `coding_bridge_status` also surfaces the account email/tier/plan and `available_models` (model families from `devin models`, e.g. `swe-2.1`, `swe-2`, `claude-opus-5.5`). Hot-reloaded knobs in `~/.config/coding-bridge.env`: `DEVIN_OAUTH_ENABLED=false` to opt out, `DEVIN_OAUTH_MODEL` (a family or variant slug from `devin models`, e.g. `swe-2-1-high`; empty = CLI default), `DEVIN_OAUTH_ROLE`, and the explicit opt-in `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false`. Reasoning effort is encoded in the model variant slug (like Cursor), so the generic `effort` parameter is ignored with an `effort_note`; `ephemeral` sessions are unsupported.
 - **Regional accounts** — Z.ai/Zhipu, MiniMax, Moonshot/Kimi, and Alibaba/Qwen issue separate keys for Global vs Mainland China platforms. Match `*_BASE_URL` to the platform where the key was issued; mixing them returns `401`.
 - **`openrouter`** uses `bearer` mode (`Authorization: Bearer`, `ANTHROPIC_API_KEY=""`). Pass any OpenRouter slug via `OPENROUTER_MODEL`, e.g. `x-ai/grok-4.7`, `deepseek/deepseek-v4.1-flash`. Do **not** append `/v1` to `https://openrouter.ai/api`.
 - Every API `*_BASE_URL` must speak the Anthropic Messages API (`POST <BASE_URL>/v1/messages`) — never an OpenAI `/v1` chat endpoint.
@@ -248,6 +251,11 @@ Antigravity Native Swarm Coordinator (your main model)
   │           └── Local official `cursor-agent` (`agent`) CLI subprocess: `cursor-agent -p --output-format json --workspace <PATH> --trust` (prompt via stdin)
   │                 └── Official Cursor OAuth (`cursor-agent login`; `CURSOR_API_KEY`/`GROK_BUILD_API_KEY` stripped; multi-model per-call `--model` routing)
   │
+  ├── @devin-oauth-worker   [Shell worker | workspace: "share"]
+  │     └── coding-bridge  (Node.js stdlib, 0 npm deps)
+  │           └── Local official `devin` CLI subprocess: `devin -p --prompt-file <TMPFILE> --permission-mode <MODE> --export <TMPFILE>` (cwd = target dir)
+  │                 └── Official Devin OAuth (`devin auth login`; `DEVIN_API_KEY`/`DEVIN_ORG_ID` etc. stripped; per-call `--model` routing)
+  │
   ├── @glm-worker / @minimax-worker / @<custom>-worker   [Shell worker | workspace: "share"]
   │     └── coding-bridge  (Node.js stdlib, 0 npm deps)
   │           └── Isolated `claude --bare -p` subprocess (per-process env injection)
@@ -265,7 +273,7 @@ Antigravity Native Swarm Coordinator (your main model)
 | :--- | :--- | :--- |
 | **Web search & live docs** | Antigravity native `@web-researcher` | Best search quality; findings shared once over the board. `coding-bridge` disables `WebSearch`/`WebFetch` for Claude-backed providers and passes `--disable-web-search` to the `grok` CLI by default so external bees stay focused on local code. |
 | **Raster image generation / editing** | Codex `codex_generate_image` | Native `image_gen` over ChatGPT OAuth — no `OPENAI_API_KEY`, real alpha, up to 4K, iterative edits via `thread_id`. |
-| **Parallel coding, long context, cross-review** | Codex + Grok OAuth + Cursor OAuth + GLM + MiniMax + custom `<PREFIX>_*` | Isolated `workspace: "share"` editing plus cross-model `@verifier` auditing. |
+| **Parallel coding, long context, cross-review** | Codex + Grok OAuth + Cursor OAuth + Devin OAuth + GLM + MiniMax + custom `<PREFIX>_*` | Isolated `workspace: "share"` editing plus cross-model `@verifier` auditing. |
 
 **Dual-mode MCP + CLI.** Antigravity blocks MCP server access inside child Swarm worker sessions. Both bridges therefore run identically as **stdio MCP servers** (regular chats and the Coordinator) *and* as **local CLI binaries** — `~/.local/bin/codex-bridge` and `~/.local/bin/coding-bridge`, installed by `install.sh`. Every worker drives external models independently at true parallelism, and no MCP permission error ever surfaces to you.
 
@@ -275,15 +283,17 @@ Antigravity Native Swarm Coordinator (your main model)
 
 **`cursor-agent -p` isolation (`cursor-oauth`).** `coding-bridge` runs the official `cursor-agent` (`agent`) CLI directly as a local subprocess as `cursor-agent -p --output-format json --workspace <PATH> --trust [--model <SLUG>] [--resume <SESSION_ID>]`, piping prompts via `stdin` (so large prompts and diffs never hit OS `argv` length limits). The bridge deletes `CURSOR_API_KEY` and `GROK_BUILD_API_KEY` from the subprocess environment so authentication always uses the local Cursor subscription OAuth (`cursor-agent login`). Passing `--trust` avoids `Workspace Trust Required` failures in fresh `workspace: "share"` Swarm copies. For `readonly` and `review`, `cursor-agent` runs with `--trust --mode plan` (no `--force`) with the requested git diff supplied inline; for `accept-edits` it runs with `--trust --force --sandbox enabled`; for `edit` it runs with `--trust --force`.
 
+**`devin -p` isolation (`devin-oauth`).** `coding-bridge` runs the official `devin` CLI directly as a local subprocess with cwd set to the target directory: `devin -p --prompt-file <TMPFILE> --permission-mode <MODE> --export <TMPFILE> [--model <M>] [--resume <SESSION_ID>]`. The prompt goes into a `0600` temp file (removed afterwards) so large prompts and diffs never hit OS `argv` length limits; stdout is the final message, while `session_id` (human-readable ids like `sable-beauty`) and token usage come from the exported ATIF JSON, and `coding_agent_reply` resumes via `--resume`. The bridge deletes `DEVIN_API_KEY`, `DEVIN_ORG_ID`, `DEVIN_PERMISSION_MODE`, `WINDSURF_API_KEY`, and `CODEIUM_API_KEY` from the subprocess environment so authentication always comes from the CLI's own `devin auth login` credentials (`~/.local/share/devin/credentials.toml`) and never falls back to API/org-token billing. `edit` maps to `--permission-mode dangerous` (auto-approves all tools — use only in isolated `workspace: "share"` copies), `accept-edits` to `accept-edits`, and `readonly` and `review` to `normal` — in non-interactive `-p` mode any tool call needing confirmation (writes, shell, web) is auto-rejected while reads are allowed; for reviews the bridge supplies the requested git diff inline (untracked file contents are not included). Devin has no web-search-disable flag, so non-readonly runs get an explicit "do not use web search/fetch" instruction unless `allow_web_search: true` (web search stays on native Antigravity). `devin -p` refuses directories you have not trusted (e.g. fresh swarm worktrees): trust the directory once by running `devin` interactively there, or explicitly opt in with `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false` (passes `--respect-workspace-trust false`; unset by default, which keeps the CLI's workspace-trust protection). `accept-edits` auto-approves file write/edit tool calls but still rejects shell commands in non-interactive mode, so workers that must run builds or tests should use `edit` inside their isolated `workspace: "share"` copy.
+
 **Permission modes mapped to swarm roles**
 
-| `mode` | Claude CLI flags (API & `claude-oauth`) | Grok CLI flags (`grok-oauth`) | Cursor CLI flags (`cursor-oauth`) | Intended role |
-| :--- | :--- | :--- | :--- | :--- |
-| `"edit"` *(default)* | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions` | `--always-approve` | `--trust --force` | Coding workers inside isolated `workspace: "share"` copies |
-| `"accept-edits"` | `--permission-mode acceptEdits --permission-prompts none` | `--permission-mode acceptEdits` | `--trust --force --sandbox enabled` | Edit-focused / sandboxed workers |
-| `"readonly"` | `--permission-mode dontAsk --allowedTools Read Grep Glob "Bash(git status*)" "Bash(git diff*)" "Bash(git show*)" "Bash(git log*)" --disallowedTools Edit Write NotebookEdit` | `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` | `--trust --mode plan` | Read-only investigators and `@verifier` |
+| `mode` | Claude CLI flags (API & `claude-oauth`) | Grok CLI flags (`grok-oauth`) | Cursor CLI flags (`cursor-oauth`) | Devin CLI flags (`devin-oauth`) | Intended role |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `"edit"` *(default)* | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions` | `--always-approve` | `--trust --force` | `--permission-mode dangerous` | Coding workers inside isolated `workspace: "share"` copies |
+| `"accept-edits"` | `--permission-mode acceptEdits --permission-prompts none` | `--permission-mode acceptEdits` | `--trust --force --sandbox enabled` | `--permission-mode accept-edits` | Edit-focused / sandboxed workers |
+| `"readonly"` | `--permission-mode dontAsk --allowedTools Read Grep Glob "Bash(git status*)" "Bash(git diff*)" "Bash(git show*)" "Bash(git log*)" --disallowedTools Edit Write NotebookEdit` | `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` | `--trust --mode plan` | `--permission-mode normal` | Read-only investigators and `@verifier` |
 
-**Security.** No token scraping and no third-party OAuth reverse proxies: `codex-bridge` shells out to the official local Codex CLI, `claude-oauth` to the official `claude login` session, `grok-oauth` to the official `grok` (`grok-build`) CLI with its built-in `grok login` OAuth, and `cursor-oauth` to the official `cursor-agent` (`agent`) CLI with its built-in `cursor-agent login` OAuth. `grok-oauth` strips `XAI_API_KEY` / `GROK_API_KEY`, and `cursor-oauth` strips `CURSOR_API_KEY` / `GROK_BUILD_API_KEY`. Credentials live only in `~/.config/coding-bridge.env` (`0600`), in per-subprocess env vars, and in the official CLIs' own auth stores (`~/.codex/`, `~/.claude/`, `~/.grok/`, Cursor CLI auth store). Read the threat model and reporting policy in [SECURITY.md](SECURITY.md).
+**Security.** No token scraping and no third-party OAuth reverse proxies: `codex-bridge` shells out to the official local Codex CLI, `claude-oauth` to the official `claude login` session, `grok-oauth` to the official `grok` (`grok-build`) CLI with its built-in `grok login` OAuth, `cursor-oauth` to the official `cursor-agent` (`agent`) CLI with its built-in `cursor-agent login` OAuth, and `devin-oauth` to the official `devin` CLI with its built-in `devin auth login` OAuth. `grok-oauth` strips `XAI_API_KEY` / `GROK_API_KEY`, `cursor-oauth` strips `CURSOR_API_KEY` / `GROK_BUILD_API_KEY`, and `devin-oauth` strips `DEVIN_API_KEY` / `DEVIN_ORG_ID` / `DEVIN_PERMISSION_MODE` / `WINDSURF_API_KEY` / `CODEIUM_API_KEY`. Credentials live only in `~/.config/coding-bridge.env` (`0600`), in per-subprocess env vars, and in the official CLIs' own auth stores (`~/.codex/`, `~/.claude/`, `~/.grok/`, Cursor CLI auth store, Devin CLI auth store). Read the threat model and reporting policy in [SECURITY.md](SECURITY.md).
 
 </details>
 
@@ -351,8 +361,9 @@ all-in-1-swarm-feishu start    # listen for Feishu IM events & stream Swarm card
 4. **Claude Code CLI** — `npm install -g @anthropic-ai/claude-code && claude --version`
 5. **xAI Grok CLI** *(optional — powers `grok-oauth`)* — `curl -fsSL https://x.ai/cli/install.sh | bash` (installs to `~/.grok/bin/grok` and symlinks `~/.local/bin/grok`) or `npm install -g @xai-official/grok`, then `grok login` (browser OAuth) or `grok login --device-auth` (headless/device code). Confirm with `grok models` — it must list models without any `XAI_API_KEY` set.
 6. **Cursor Agent CLI** *(optional — powers `cursor-oauth`)* — `curl https://cursor.com/install -fsS | bash` (installs `cursor-agent` / `agent` to `~/.local/bin`), then `cursor-agent login`. Confirm with `cursor-agent status` and `cursor-agent models`.
+7. **Devin CLI** *(optional — powers `devin-oauth`)* — install Cognition's official Devin CLI so `devin` is on your `PATH` (e.g. `~/.local/bin/devin`), then `devin auth login` (or start `devin` interactively once). Confirm with `devin auth status` (must report `Logged in`) and `devin models`.
 
-> Both bridges are independent. Codex CLI alone powers `codex-bridge`; Claude Code CLI plus Anthropic-compatible keys — and/or the official `grok` CLI or `cursor-agent` CLI with OAuth login — power `coding-bridge`. `/all-in-1-swarm` degrades gracefully when a backend is unconfigured.
+> Both bridges are independent. Codex CLI alone powers `codex-bridge`; Claude Code CLI plus Anthropic-compatible keys — and/or the official `grok`, `cursor-agent`, or `devin` CLI with OAuth login — power `coding-bridge`. `/all-in-1-swarm` degrades gracefully when a backend is unconfigured.
 
 **Clone & install**
 
@@ -362,7 +373,7 @@ cd all-in-1-swarm
 ./install.sh
 ```
 
-`install.sh` copies both plugins into `~/.gemini/config/plugins/`, pins absolute `node` / `codex` / `claude` paths (plus `GROK_BIN` / `CURSOR_BIN` when detected) into the installed `mcp_config.json`, writes the `~/.local/bin` CLI shims, installs `evolve-engine` in `~/.gemini/config/`, symlinks the three Swarm skills into `~/.gemini/config/skills/`, seeds `~/.config/coding-bridge.env` at `0600` without overwriting existing keys, and validates with `agy plugin validate --strict` when `agy` is present.
+`install.sh` copies both plugins into `~/.gemini/config/plugins/`, pins absolute `node` / `codex` / `claude` paths (plus `GROK_BIN` / `CURSOR_BIN` / `DEVIN_BIN` when detected) into the installed `mcp_config.json`, writes the `~/.local/bin` CLI shims, installs `evolve-engine` in `~/.gemini/config/`, symlinks the three Swarm skills into `~/.gemini/config/skills/`, seeds `~/.config/coding-bridge.env` at `0600` without overwriting existing keys, and validates with `agy plugin validate --strict` when `agy` is present.
 
 **Manual copy / symlink**
 
@@ -414,8 +425,10 @@ Call codex_status and coding_bridge_status(verify_new=true) and summarize all re
 - **`401` on a CN/Global provider** — regional keys and endpoints must match.
 - **`grok-oauth` missing from `ready_providers`** — run `grok models` with `XAI_API_KEY` unset. If it prints `You are not authenticated.`, run `grok login` (or `grok login --device-auth`). If the CLI is installed somewhere non-standard, set `GROK_BIN=/abs/path/to/grok` in the bridge's server environment or re-run `./install.sh` so the detected path gets pinned. `GROK_OAUTH_ENABLED=false` disables the provider entirely.
 - **`cursor-oauth` missing from `ready_providers`** — run `cursor-agent status` (or `agent status`) with `CURSOR_API_KEY` unset. If not logged in, run `cursor-agent login`. If installed in a non-standard location, set `CURSOR_BIN=/abs/path/to/cursor-agent` in the bridge server environment or re-run `./install.sh`. `CURSOR_OAUTH_ENABLED=false` disables the provider entirely.
+- **`devin-oauth` missing from `ready_providers`** — run `devin auth status` with `DEVIN_API_KEY` unset. If not logged in, run `devin auth login`. If installed in a non-standard location, set `DEVIN_BIN=/abs/path/to/devin` in the bridge server environment or re-run `./install.sh`. `DEVIN_OAUTH_ENABLED=false` disables the provider entirely.
+- **`devin-oauth` fails with "untrusted workspace"** — `devin -p` refuses directories you haven't trusted (e.g. fresh swarm worktrees). Trust the directory once by running `devin` interactively there, or explicitly opt in with `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false` in `~/.config/coding-bridge.env`.
 - **Grok billing surprise** — `grok-oauth` is the subscription path (`~/.grok/auth.json`); the bridge strips `XAI_API_KEY`/`GROK_API_KEY` from its subprocesses. If you want pay-as-you-go API billing instead, that is the separate `xai` provider.
-- **macOS GUI `ENOENT` for `node` / `codex` / `claude` / `grok` / `cursor-agent`** — re-run `./install.sh` from your normal shell so absolute binary paths get pinned.
+- **macOS GUI `ENOENT` for `node` / `codex` / `claude` / `grok` / `cursor-agent` / `devin`** — re-run `./install.sh` from your normal shell so absolute binary paths get pinned.
 - **Image tasks landing on the wrong bee** — say so explicitly: `codex generate the hero image`.
 
 **Uninstall (macOS / Linux)**

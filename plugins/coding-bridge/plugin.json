@@ -1,12 +1,12 @@
 {
   "name": "coding-bridge",
   "displayName": "Coding Bridge",
-  "version": "1.5.0",
-  "description": "Drive Claude OAuth (claude login), Grok OAuth (grok login), Cursor Agent CLI OAuth (cursor-agent login), Anthropic API, xAI Grok, GLM-5.4, MiniMax-M4, DeepSeek, Kimi, Qwen, Xiaomi MiMo, Tencent Hy4, OpenRouter, and any custom Anthropic-compatible `<PREFIX>_*` model inside Antigravity and /swarm.",
+  "version": "1.6.0",
+  "description": "Drive Claude OAuth (claude login), Grok OAuth (grok login), Cursor Agent CLI OAuth (cursor-agent login), Devin CLI OAuth (devin auth login), Anthropic API, xAI Grok, GLM-5.4, MiniMax-M4, DeepSeek, Kimi, Qwen, Xiaomi MiMo, Tencent Hy4, OpenRouter, and any custom Anthropic-compatible `<PREFIX>_*` model inside Antigravity and /swarm.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Call coding_bridge_status with verify_new=true to inspect Claude/Grok/Cursor OAuth and verify all configured Anthropic-compatible models",
-    "/all-in-1-swarm Split this task across Codex, Claude OAuth, Cursor OAuth, GLM-5.4, MiniMax-M4, DeepSeek, and a cross-model verifier",
+    "Call coding_bridge_status with verify_new=true to inspect Claude/Grok/Cursor/Devin OAuth and verify all configured Anthropic-compatible models",
+    "/all-in-1-swarm Split this task across Codex, Claude OAuth, Cursor OAuth, Devin OAuth, GLM-5.4, MiniMax-M4, DeepSeek, and a cross-model verifier",
     "Use coding_agent_review with provider='claude-oauth' to audit my uncommitted changes"
   ]
 }

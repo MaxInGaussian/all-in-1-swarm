@@ -342,12 +342,20 @@ if ($CursorExplicit) {
     }
 }
 
+$DevinExtra = @($BinDir)
+if ($env:LOCALAPPDATA) {
+    $DevinExtra += (Join-Path $env:LOCALAPPDATA 'devin')
+    $DevinExtra += (Join-Path $env:LOCALAPPDATA 'Programs\devin')
+}
+$DevinBin = Resolve-ExplicitBinary -Explicit $env:DEVIN_BIN -DefaultName 'devin' -ExtraDirs $DevinExtra
+
 Write-Host "==> Installing all-in-1-swarm from $RepoDir"
 Write-Host "    node:     $NodeBin"
 Write-Host "    codex:    $(if ($CodexBin) { $CodexBin } else { 'not found (install with: npm i -g @openai/codex)' })"
 Write-Host "    claude:   $(if ($ClaudeBin) { $ClaudeBin } else { 'not found (install with: npm i -g @anthropic-ai/claude-code)' })"
 Write-Host "    grok:     $(if ($GrokBin) { $GrokBin } else { 'not found' })"
 Write-Host "    cursor:   $(if ($CursorBin) { $CursorBin } else { 'not found' })"
+Write-Host "    devin:    $(if ($DevinBin) { $DevinBin } else { 'not found' })"
 Write-Host "    lark-cli: $(if ($LarkBin) { $LarkBin } else { 'not found (optional — required for Feishu mobile bridge)' })"
 
 foreach ($dir in @($PluginsDir, $SkillsDir, $ConfigDir, $BinDir)) {
@@ -388,7 +396,7 @@ Sync-Directory -Source (Join-Path $RepoDir 'plugins\coding-bridge') -Destination
 
 $pinCodingScript = @'
 import { readFileSync, writeFileSync } from "node:fs";
-const { cfgPath, nodeBin, claudeBin, envFile, grokBin, cursorBin } = JSON.parse(process.env.ALL_IN_1_PIN_JSON);
+const { cfgPath, nodeBin, claudeBin, envFile, grokBin, cursorBin, devinBin } = JSON.parse(process.env.ALL_IN_1_PIN_JSON);
 const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
 cfg.mcpServers.models.command = nodeBin;
 cfg.mcpServers.models.env = {
@@ -397,6 +405,7 @@ cfg.mcpServers.models.env = {
   ...(claudeBin ? { CLAUDE_BIN: claudeBin } : {}),
   ...(grokBin ? { GROK_BIN: grokBin } : {}),
   ...(cursorBin ? { CURSOR_BIN: cursorBin } : {}),
+  ...(devinBin ? { DEVIN_BIN: devinBin } : {}),
 };
 writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
 '@
@@ -407,6 +416,7 @@ $env:ALL_IN_1_PIN_JSON = (@{
     envFile   = $EnvFile
     grokBin   = $(if ($GrokBin) { $GrokBin } else { '' })
     cursorBin = $(if ($CursorBin) { $CursorBin } else { '' })
+    devinBin  = $(if ($DevinBin) { $DevinBin } else { '' })
 } | ConvertTo-Json -Compress)
 try {
     $pinCodingCode = Invoke-NativeWithStdin -FilePath $NodeBin -StdinText $pinCodingScript -Arguments @('--input-type=module', '-')
@@ -433,6 +443,9 @@ $codingShimLines = @(
 )
 if ($CursorBin) {
     $codingShimLines += "if not defined CURSOR_BIN set `"CURSOR_BIN=$(Escape-BatchValue $CursorBin)`""
+}
+if ($DevinBin) {
+    $codingShimLines += "if not defined DEVIN_BIN set `"DEVIN_BIN=$(Escape-BatchValue $DevinBin)`""
 }
 $codingShimLines += @(
     "if not defined CODING_BRIDGE_ENV set `"CODING_BRIDGE_ENV=$(Escape-BatchValue $EnvFile)`"",
@@ -538,7 +551,7 @@ if ($AgyBin) {
 Write-Host ''
 Write-Host 'Done! Next steps:'
 Write-Host '  1. Authenticate Codex OAuth (no OPENAI_API_KEY needed):  codex login'
-Write-Host '  2. Optional: sign in to Grok / Cursor CLI OAuth:         grok login | cursor-agent login'
+Write-Host '  2. Optional: sign in to Grok / Cursor / Devin CLI OAuth: grok login | cursor-agent login | devin auth login'
 Write-Host "  3. Add API keys for Anthropic-compatible models in:      $EnvFile"
 Write-Host '  4. Start a new Antigravity chat and run:                 /all-in-1-swarm <your task>'
 Write-Host '  5. Optional Feishu mobile control:                       all-in-1-swarm-feishu setup'

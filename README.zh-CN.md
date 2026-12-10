@@ -4,7 +4,7 @@
 
 <div align="center">
   <h1>🐝 all-in-1-swarm</h1>
-  <p><strong>一条斜杠命令，把 Antigravity 原生 <code>/swarm</code> 变成一支多模型工程团队 —— 直接复用你已有的订阅：OpenAI Codex、Claude Max、Grok（xAI / SuperGrok）、Cursor Agent CLI、GLM、MiniMax、DeepSeek、Kimi、通义千问、小米 MiMo、腾讯混元 Hy4、OpenRouter 以及任意自定义 Provider。零 OAuth 中转，零 npm 依赖。</strong></p>
+  <p><strong>一条斜杠命令，把 Antigravity 原生 <code>/swarm</code> 变成一支多模型工程团队 —— 直接复用你已有的订阅：OpenAI Codex、Claude Max、Grok（xAI / SuperGrok）、Cursor Agent CLI、Devin CLI、GLM、MiniMax、DeepSeek、Kimi、通义千问、小米 MiMo、腾讯混元 Hy4、OpenRouter 以及任意自定义 Provider。零 OAuth 中转，零 npm 依赖。</strong></p>
 </div>
 
 <p align="center">
@@ -37,7 +37,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 .\install.ps1 -AddToPath
 ```
 
-1. **通过官方 CLI 登录** —— ChatGPT Plus/Pro 执行 `codex login`，Claude Pro/Max 执行 `claude login`，Grok（xAI / SuperGrok 订阅）执行 `grok login`（先安装官方 `grok` CLI：`curl -fsSL https://x.ai/cli/install.sh | bash` 或 `npm install -g @xai-official/grok`；无头机器用 `grok login --device-auth`），Cursor 订阅执行 `cursor-agent login`（官方 `cursor-agent` / `agent` CLI）；其余模型把 API Key 填进 `~/.config/coding-bridge.env`（`chmod 600`）。
+1. **通过官方 CLI 登录** —— ChatGPT Plus/Pro 执行 `codex login`，Claude Pro/Max 执行 `claude login`，Grok（xAI / SuperGrok 订阅）执行 `grok login`（先安装官方 `grok` CLI：`curl -fsSL https://x.ai/cli/install.sh | bash` 或 `npm install -g @xai-official/grok`；无头机器用 `grok login --device-auth`），Cursor 订阅执行 `cursor-agent login`（官方 `cursor-agent` / `agent` CLI），Devin 订阅执行 `devin auth login`（Cognition 官方 `devin` CLI）；其余模型把 API Key 填进 `~/.config/coding-bridge.env`（`chmod 600`）。
 2. **重启 / 重新加载 Antigravity**，让插件与蜂群技能被发现。
 3. **召唤蜂群：**
 
@@ -51,12 +51,12 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 /all-in-1-swarm Codex 负责后端，Claude 审查安全，GLM 做前端 UI
 ```
 
-安装脚本会安装两个桥接插件、写入 `node` / `codex` / `claude`（检测到 `grok` / `cursor-agent` 时一并）的二进制绝对路径、生成 `~/.local/bin/{codex-bridge,coding-bridge}` 和 `~/.local/bin/all-in-1-swarm-evolve` CLI 垫片、
+安装脚本会安装两个桥接插件、写入 `node` / `codex` / `claude`（检测到 `grok` / `cursor-agent` / `devin` 时一并）的二进制绝对路径、生成 `~/.local/bin/{codex-bridge,coding-bridge}` 和 `~/.local/bin/all-in-1-swarm-evolve` CLI 垫片、
 安装演化引擎、为三个蜂群技能建立软链接，并以 `0600` 初始化 `~/.config/coding-bridge.env` —— **绝不覆盖**已有凭据。
 
 ### 首次运行你将获得
 
-- **真正异构的团队** —— Codex、Claude、Grok（xAI / SuperGrok OAuth）、Cursor Agent CLI（单个 Cursor 订阅切换多家族模型）、GLM、MiniMax、DeepSeek、Kimi、通义千问、MiMo、Hy4、OpenRouter、原生 Gemini，以及你之后添加的任意自定义网关。
+- **真正异构的团队** —— Codex、Claude、Grok（xAI / SuperGrok OAuth）、Cursor Agent CLI（单个 Cursor 订阅切换多家族模型）、Devin CLI（单个 Devin 订阅调用 SWE 系列与前沿模型）、GLM、MiniMax、DeepSeek、Kimi、通义千问、MiMo、Hy4、OpenRouter、原生 Gemini，以及你之后添加的任意自定义网关。
 - **真正的并行** —— 每个编码工蜂都在各自隔离的 `workspace: "share"` 工作副本中编辑，并通过实时 Swarm 消息看板汇报。
 - **对抗式验证** —— 由**另一个模型家族**审查 diff 并运行真实测试套件，通过后才落地。
 - **专业化路由** —— 网页搜索固定走 Antigravity 原生 Google 搜索；位图生成优先交给 Codex `image_gen`。
@@ -90,9 +90,9 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 
 | 能力 | 原生 `/swarm` | **`all-in-1-swarm`** |
 | :--- | :--- | :--- |
-| **模型多样性** | 仅 Gemini 家族 | **14 个内置外部 Provider（`codex` + 13 个 `coding-bridge` 内置 Provider）+ 原生 Gemini + 无限自定义 `<PREFIX>_*`** |
-| **订阅复用** | 只消耗 Antigravity 额度 | 复用已有的 **ChatGPT Plus/Pro、Claude Pro/Max、Grok（xAI / SuperGrok）、Cursor Agent CLI，以及国内 / 国际 Coding Plan** |
-| **认证与官方 CLI 安全** | 不适用 | 直接调用官方本地 `codex`、`claude`、`grok`（`grok-build`）与 `cursor-agent`（`agent`）CLI —— **无第三方 OAuth 反向代理，无 Token 抓取** |
+| **模型多样性** | 仅 Gemini 家族 | **15 个内置外部 Provider（`codex` + 14 个 `coding-bridge` 内置 Provider）+ 原生 Gemini + 无限自定义 `<PREFIX>_*`** |
+| **订阅复用** | 只消耗 Antigravity 额度 | 复用已有的 **ChatGPT Plus/Pro、Claude Pro/Max、Grok（xAI / SuperGrok）、Cursor Agent CLI、Devin CLI，以及国内 / 国际 Coding Plan** |
+| **认证与官方 CLI 安全** | 不适用 | 直接调用官方本地 `codex`、`claude`、`grok`（`grok-build`）、`cursor-agent`（`agent`）与 `devin` CLI —— **无第三方 OAuth 反向代理，无 Token 抓取** |
 | **跨模型评审** | 同一模型家族自我评审 | **真正跨家族的对抗式 `@verifier` 修复闭环**，基于真实 diff 与真实测试 |
 | **专业化路由** | 一个模型包打天下 | 网页搜索固定走 **Antigravity 原生 Google 搜索**；位图生成优先走 **Codex `image_gen`** |
 | **子工蜂 MCP 兼容** | 子工蜂内 MCP 被禁用 | **双模式 MCP + `~/.local/bin/{codex-bridge,coding-bridge}` CLI 垫片**，透明绕开子工蜂 MCP 限制 |
@@ -106,7 +106,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 
 <p align="center"><img src="assets/banner.png" alt="all-in-1-swarm Q 版多模型蜂群横幅" width="840"></p>
 
-**14 个内置外部 Provider** —— `codex`（ChatGPT OAuth）+ **13 个 `coding-bridge` 内置 Provider** —— 再加上
+**15 个内置外部 Provider** —— `codex`（ChatGPT OAuth）+ **14 个 `coding-bridge` 内置 Provider** —— 再加上
 原生 Gemini 与 Google 搜索，以及无限量的自定义 `<PREFIX>_*` 端点：
 
 | Provider | 认证方式 | 默认模型 | 擅长 |
@@ -115,6 +115,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 | `claude-oauth` | Claude Pro/Max | CLI 默认 | 超长上下文架构与审计 |
 | `grok-oauth` | xAI / SuperGrok OAuth（`grok login`） | CLI 默认 *（或 `GROK_OAUTH_MODEL`）* | 架构、编码与调试，推理快 —— 不走 API Key 计费 |
 | `cursor-oauth` | Cursor OAuth（`cursor-agent login`） | CLI 默认 *（或 `CURSOR_OAUTH_MODEL` / 按调用切换模型）* | 单个 Cursor 订阅下调度多家族模型编码与跨模型评审 |
+| `devin-oauth` | Devin OAuth（`devin auth login`） | CLI 默认 *（或 `DEVIN_OAUTH_MODEL`）* | 单个 Devin 订阅下调用 SWE 系列与前沿模型，擅长智能体式编码、仓库级重构与独立评审 |
 | `anthropic` | API Key | `claude-opus-5-5` | 硬核推理、方案撰写 |
 | `xai` | API Key（`XAI_API_KEY`，按量付费） | `grok-4.7` | 快速迭代、覆盖面广 |
 | `glm` | API Key | `glm-5.4` | 国内 / 国际 Coding Plan 主力 |
@@ -129,7 +130,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 
 所有 Provider 都以 `@<provider>-worker` 工蜂的形式暴露给协调者。API 类 Provider 的配置从 `~/.config/coding-bridge.env`
 热加载（改完即生效，无需重启），并按凭据指纹做一次缓存式 `POST <BASE_URL>/v1/messages` 探测验证；OAuth 类 Provider
-则直接复用官方 CLI 的登录态（`claude-oauth` 看 `claude auth status`，`grok-oauth` 看 `grok models`，`cursor-oauth` 看 `cursor-agent status`），完全不需要 API Key。
+则直接复用官方 CLI 的登录态（`claude-oauth` 看 `claude auth status`，`grok-oauth` 看 `grok models`，`cursor-oauth` 看 `cursor-agent status`，`devin-oauth` 看 `devin auth status`），完全不需要 API Key。
 
 ## 🇨🇳 国内 Coding Plan / Anthropic 兼容端点速查表
 
@@ -157,7 +158,7 @@ Provider 列表中挑选工蜂。更多示例：`把仓库迁移到 ESM 并让�
 ---
 
 <details>
-<summary><strong>全部 14 个内置 Provider、默认模型与国内 / 国际端点</strong></summary>
+<summary><strong>全部 15 个内置 Provider、默认模型与国内 / 国际端点</strong></summary>
 
 <br>
 
@@ -167,6 +168,7 @@ Provider 列表中挑选工蜂。更多示例：`把仓库迁移到 ESM 并让�
 | **`claude-oauth`** *(claude)* | 原生 `claude login` | Claude CLI 默认 *(或 `CLAUDE_OAUTH_MODEL`)* | Anthropic 第一方 | — |
 | **`grok-oauth`** *(grok-build, xai-oauth)* | 原生 `grok login`（xAI / SuperGrok 订阅） | `grok` CLI 默认 *（或 `GROK_OAUTH_MODEL`）* | 本地 `grok`（`grok-build`）CLI | — |
 | **`cursor-oauth`** *(cursor, cursor-agent, cursor-cli)* | 原生 `cursor-agent login`（Cursor 订阅） | Cursor CLI 默认 *（或 `CURSOR_OAUTH_MODEL`）* | 本地 `cursor-agent`（`agent`）CLI | — |
+| **`devin-oauth`** *(devin, devin-cli)* | 原生 `devin auth login`（Devin 订阅） | Devin CLI 默认 *（或 `DEVIN_OAUTH_MODEL`）* | 本地 `devin` CLI | — |
 | **`anthropic`** *(claude-api)* | `api_key`（`--bare`） | `claude-opus-5-5` | `https://api.anthropic.com` | — |
 | **`xai`** *(grok)* | `api_key`（`--bare`，`XAI_API_KEY` 按量付费） | `grok-4.7` | `https://api.x.ai` | — |
 | **`glm`** *(zai, zhipu)* | `api_key`（`--bare`） | `glm-5.4` | `https://api.z.ai/api/anthropic` | 国内 `https://open.bigmodel.cn/api/anthropic` |
@@ -183,6 +185,7 @@ Provider 列表中挑选工蜂。更多示例：`把仓库迁移到 ESM 并让�
 - **`claude-oauth`**：只要 `claude auth status` 返回 `loggedIn: true` 就会自动启用，可与 `anthropic`（API Key）Provider 在同一支蜂群中共存。如需退出，设置 `CLAUDE_OAUTH_ENABLED=false`。
 - **`grok-oauth`**（别名 `grok-build`、`xai-oauth`；工蜂 `@grok-oauth-worker`）通过官方 `grok`（`grok-build`）CLI 复用你的 **xAI / SuperGrok 订阅** —— 不需要 API Key，也不产生 API Key 计费。只要找到 `grok` 可执行文件（`~/.grok/bin/grok`、`~/.local/bin/grok` 或 `PATH`；可在桥接服务器环境中用 `GROK_BIN` 覆盖 —— `install.sh` 会固定检测到的路径）且 `grok models` 执行成功（在未设置 `XAI_API_KEY` 的情况下），它就会自动启用。安装：`curl -fsSL https://x.ai/cli/install.sh | bash` 或 `npm install -g @xai-official/grok`；认证：`grok login`（无头机器用 `grok login --device-auth`）；`grok logout` 清除登录态。热加载配置项：`GROK_OAUTH_ENABLED=false` 退出、`GROK_OAUTH_MODEL`（例如 `grok-4.6`；未设置则用 CLI 默认）、`GROK_OAUTH_MODEL_EFFORT` / `GROK_OAUTH_EFFORT`（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）以及 `GROK_OAUTH_ROLE`。桥接会从每个 `grok-oauth` 子进程中剥离 `XAI_API_KEY` / `GROK_API_KEY`，确保始终使用 `~/.grok/auth.json`；而 `grok` 这个别名仍然指向 `xai`（API Key）Provider —— 因此 **`grok-oauth`（订阅 OAuth）与 `xai`（`XAI_API_KEY` 按量付费）可以同时配置、并行使用**。
 - **`cursor-oauth`**（别名 `cursor`、`cursor-agent`、`cursor-cli`；工蜂 `@cursor-oauth-worker`）通过官方 `cursor-agent`（`agent`）CLI 复用你的 **Cursor 订阅** —— 单个订阅即可调用多个前沿模型家族（Claude、GPT、Grok、Kimi、GLM、DeepSeek 等），无需额外申请各家 API Key。只要检测到 `cursor-agent` 或 `agent` 可执行文件（`~/.local/bin`、`~/.cursor/bin` 或 `PATH`；可在桥接服务器环境中用 `CURSOR_BIN` / `CURSOR_AGENT_BIN` 覆盖 —— `install.sh` 会固定检测到的路径）且 `cursor-agent status` 确认已登录（剥离 `CURSOR_API_KEY` / `GROK_BUILD_API_KEY`），即自动启用。`coding_bridge_status` 还会通过 `cursor-agent models` 自动发现 `available_models`，方便同一 Cursor 订阅通过单次调用的 `"model"` 参数把不同模型家族分别派给并行工蜂与跨模型 `@verifier`（推理强度直接编码在模型 slug 中，如 `claude-opus-4-8[effort=high]` 或 `gpt-6.2-sol-high`）。热加载配置项：`CURSOR_OAUTH_ENABLED=false`、`CURSOR_OAUTH_MODEL`（或 `CURSOR_AGENT_MODEL`）与 `CURSOR_OAUTH_ROLE`。
+- **`devin-oauth`**（别名 `devin`、`devin-cli`；工蜂 `@devin-oauth-worker`）通过 Cognition 官方本地 `devin` CLI 复用你的 **Devin 订阅** —— 无需 API Key。只要检测到 `devin` 可执行文件（`~/.local/bin/devin`、`PATH`，或用 `DEVIN_BIN` 覆盖 —— `install.sh` / `install.ps1` 会固定检测到的路径）且 `devin auth status` 显示 `Logged in`，即自动启用；用 `devin auth login`（或交互式启动一次 `devin`）登录，`devin auth logout` 清除登录态。`coding_bridge_status` 还会给出账号邮箱 / 套餐等级与 `available_models`（来自 `devin models` 的模型家族，如 `swe-2.1`、`swe-2`、`claude-opus-5.5`）。可在 `~/.config/coding-bridge.env` 中热加载的配置项：`DEVIN_OAUTH_ENABLED=false`（关闭）、`DEVIN_OAUTH_MODEL`（`devin models` 中的家族或变体 slug，如 `swe-2-1-high`；留空则用 CLI 默认）、`DEVIN_OAUTH_ROLE`，以及需显式开启的 `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false`。推理强度编码在模型变体 slug 中（与 Cursor 相同），因此通用的 `effort` 参数会被忽略并返回 `effort_note`；不支持 `ephemeral` 会话。
 - **区域账号**：智谱 / Z.ai、MiniMax、月之暗面 / Kimi、阿里云 / 通义千问的国内站与国际站使用彼此独立的 Key，`*_BASE_URL` 必须与 Key 的签发平台一致，否则返回 `401`。
 - **`openrouter`**：使用 `bearer` 模式（`Authorization: Bearer`，`ANTHROPIC_API_KEY=""`）。可通过 `OPENROUTER_MODEL` 传入任意 OpenRouter slug，例如 `x-ai/grok-4.7`、`deepseek/deepseek-v4.1-flash`。**不要**在 `https://openrouter.ai/api` 后面追加 `/v1`。
 - 所有 API 类 `*_BASE_URL` 必须实现 Anthropic Messages API（`POST <BASE_URL>/v1/messages`），**不能**是 OpenAI 的 `/v1` Chat 端点。
@@ -252,6 +255,11 @@ Antigravity 原生 Swarm 协调者（当前会话主模型）
   │           └── 本地官方 `cursor-agent`（`agent`）CLI 子进程：`cursor-agent -p --output-format json --workspace <PATH> --trust`（经 stdin 传入 prompt）
   │                 └── 官方 Cursor OAuth（`cursor-agent login`；已剥离 `CURSOR_API_KEY`/`GROK_BUILD_API_KEY`；支持单次调用 `--model` 切换多家族模型）
   │
+  ├── @devin-oauth-worker   [Shell 工蜂 | workspace: "share"]
+  │     └── coding-bridge  （Node.js 标准库，0 npm 依赖）
+  │           └── 本地官方 `devin` CLI 子进程：`devin -p --prompt-file <TMPFILE> --permission-mode <MODE> --export <TMPFILE>`（cwd = 目标目录）
+  │                 └── 官方 Devin OAuth（`devin auth login`；已剥离 `DEVIN_API_KEY` / `DEVIN_ORG_ID` 等；支持单次调用 `--model` 切换模型）
+  │
   ├── @glm-worker / @minimax-worker / @<custom>-worker   [Shell 工蜂 | workspace: "share"]
   │     └── coding-bridge  （Node.js 标准库，0 npm 依赖）
   │           └── 隔离的 `claude --bare -p` 子进程（逐进程环境变量注入）
@@ -269,7 +277,7 @@ Antigravity 原生 Swarm 协调者（当前会话主模型）
 | :--- | :--- | :--- |
 | **网页搜索与实时文档** | Antigravity 原生 `@web-researcher` | 搜索质量最佳，结论经看板只共享一次；`coding-bridge` 对 Claude 系 Provider 默认禁用 `WebSearch`/`WebFetch`，对 `grok` CLI 默认传 `--disable-web-search`，让外部工蜂专注本地代码。 |
 | **位图生成 / 编辑** | Codex `codex_generate_image` | 基于 ChatGPT OAuth 的原生 `image_gen` —— 无需 `OPENAI_API_KEY`，支持真实透明通道、最高 4K、通过 `thread_id` 迭代修改。 |
-| **并行编码、长上下文与交叉评审** | Codex + Grok OAuth + Cursor OAuth + GLM + MiniMax + 自定义 `<PREFIX>_*` | 隔离的 `workspace: "share"` 编辑 + 跨模型 `@verifier` 审计。 |
+| **并行编码、长上下文与交叉评审** | Codex + Grok OAuth + Cursor OAuth + Devin OAuth + GLM + MiniMax + 自定义 `<PREFIX>_*` | 隔离的 `workspace: "share"` 编辑 + 跨模型 `@verifier` 审计。 |
 
 **双模式 MCP + CLI。** Antigravity 在 Swarm 子工蜂会话内会限制 MCP 服务器访问。因此两个桥接既以
 **stdio MCP 服务器**形式运行（普通对话与协调者使用），也以**本地 CLI 可执行文件**形式运行 ——
@@ -295,20 +303,22 @@ CLI 自己的 `~/.grok/auth.json`（`grok login`），绝不会回落到 API Key
 
 **`cursor-agent -p` 隔离（`cursor-oauth`）。** `coding-bridge` 直接以本地子进程调用官方 `cursor-agent`（`agent`）CLI，形如 `cursor-agent -p --output-format json --workspace <PATH> --trust [--model <SLUG>] [--resume <SESSION_ID>]`，并通过 `stdin` 传入 prompt（避免长提示词或大 diff 触碰操作系统 `argv` 长度上限）。桥接会从子进程环境中删除 `CURSOR_API_KEY` 与 `GROK_BUILD_API_KEY`，确保始终使用本地 Cursor 订阅登录态（`cursor-agent login`）；传入 `--trust` 可避免在 Swarm 新建的 `workspace: "share"` 隔离副本中触发 `Workspace Trust Required` 报错。在 `readonly` 与 `review` 模式下使用 `--trust --mode plan`（不传 `--force`）并内联提供请求的 git diff；`accept-edits` 使用 `--trust --force --sandbox enabled`；`edit` 使用 `--trust --force`。
 
+**`devin -p` 隔离（`devin-oauth`）。** `coding-bridge` 直接以本地子进程调用官方 `devin` CLI，cwd 设为目标目录，形如 `devin -p --prompt-file <TMPFILE> --permission-mode <MODE> --export <TMPFILE> [--model <M>] [--resume <SESSION_ID>]`。prompt 写入权限为 `0600` 的临时文件（用后删除），因此长提示词或大 diff 不会触碰操作系统 `argv` 长度上限；stdout 即最终消息，`session_id`（如 `sable-beauty` 这类可读 ID）与 Token 用量来自导出的 ATIF JSON，`coding_agent_reply` 通过 `--resume` 续接会话。桥接会从子进程环境中删除 `DEVIN_API_KEY`、`DEVIN_ORG_ID`、`DEVIN_PERMISSION_MODE`、`WINDSURF_API_KEY` 与 `CODEIUM_API_KEY`，确保认证始终来自 CLI 自己的 `devin auth login` 凭据（`~/.local/share/devin/credentials.toml`），不会回退到 API / 组织 Token 计费。`edit` 映射为 `--permission-mode dangerous`（自动批准所有工具 —— 仅用于隔离的 `workspace: "share"` 副本），`accept-edits` 映射为 `accept-edits`，`readonly` 与 `review` 映射为 `normal` —— 在非交互的 `-p` 模式下，任何需要确认的工具调用（写文件、Shell、联网）都会被自动拒绝，读取则被允许；评审时桥接会内联提供请求的 git diff（不包含未跟踪文件的内容）。Devin 没有关闭联网搜索的开关，因此非 `readonly` 运行会附带明确的「不要使用 web search/fetch」指令，除非传入 `allow_web_search: true`（联网搜索仍交给 Antigravity 原生）。`devin -p` 会拒绝在未信任的目录中运行（例如 Swarm 新建的工作树）：请在该目录交互式运行一次 `devin` 完成信任，或显式设置 `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false` 选择跳过（传入 `--respect-workspace-trust false`；默认不设置，保留 CLI 的工作区信任保护）。`accept-edits` 会自动放行文件写入 / 编辑类工具调用，但非交互模式下仍会拒绝 Shell 命令，因此需要运行构建或测试的工蜂应在其隔离的 `workspace: "share"` 副本中使用 `edit`。
+
 **权限模式与蜂群角色映射**
 
-| `mode` | Claude CLI 参数（API 与 `claude-oauth`） | Grok CLI 参数（`grok-oauth`） | Cursor CLI 参数（`cursor-oauth`） | 适用角色 |
-| :--- | :--- | :--- | :--- | :--- |
-| `"edit"` *(默认)* | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions` | `--always-approve` | `--trust --force` | 在隔离 `workspace: "share"` 副本内工作的编码工蜂 |
-| `"accept-edits"` | `--permission-mode acceptEdits --permission-prompts none` | `--permission-mode acceptEdits` | `--trust --force --sandbox enabled` | 以编辑为主 / 启用沙箱的工蜂 |
-| `"readonly"` | `--permission-mode dontAsk --allowedTools Read Grep Glob "Bash(git status*)" "Bash(git diff*)" "Bash(git show*)" "Bash(git log*)" --disallowedTools Edit Write NotebookEdit` | `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` | `--trust --mode plan` | 只读调查员与 `@verifier` |
+| `mode` | Claude CLI 参数（API 与 `claude-oauth`） | Grok CLI 参数（`grok-oauth`） | Cursor CLI 参数（`cursor-oauth`） | Devin CLI 参数（`devin-oauth`） | 适用角色 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `"edit"` *(默认)* | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions` | `--always-approve` | `--trust --force` | `--permission-mode dangerous` | 在隔离 `workspace: "share"` 副本内工作的编码工蜂 |
+| `"accept-edits"` | `--permission-mode acceptEdits --permission-prompts none` | `--permission-mode acceptEdits` | `--trust --force --sandbox enabled` | `--permission-mode accept-edits` | 以编辑为主 / 启用沙箱的工蜂 |
+| `"readonly"` | `--permission-mode dontAsk --allowedTools Read Grep Glob "Bash(git status*)" "Bash(git diff*)" "Bash(git show*)" "Bash(git log*)" --disallowedTools Edit Write NotebookEdit` | `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` | `--trust --mode plan` | `--permission-mode normal` | 只读调查员与 `@verifier` |
 
 **安全。** 不做 Token 抓取，也不用第三方 OAuth 反向代理：`codex-bridge` 直接调用官方本地 Codex
 CLI，`claude-oauth` 直接使用官方 `claude login` 会话，`grok-oauth` 直接使用官方 `grok`（`grok-build`）CLI
 及其内置的 `grok login` OAuth，`cursor-oauth` 直接使用官方 `cursor-agent`（`agent`）CLI 及其内置的
-`cursor-agent login` OAuth。`grok-oauth` 会剥离 `XAI_API_KEY` / `GROK_API_KEY`，`cursor-oauth` 会剥离
-`CURSOR_API_KEY` / `GROK_BUILD_API_KEY`。凭据只存在于 `~/.config/coding-bridge.env`（`0600`）、逐子进程环境变量，
-以及官方 CLI 自己的认证存储（`~/.codex/`、`~/.claude/`、`~/.grok/`、Cursor CLI 认证存储）中。威胁模型与披露流程见
+`cursor-agent login` OAuth，`devin-oauth` 直接使用官方 `devin` CLI 及其内置的 `devin auth login` OAuth。`grok-oauth` 会剥离 `XAI_API_KEY` / `GROK_API_KEY`，`cursor-oauth` 会剥离
+`CURSOR_API_KEY` / `GROK_BUILD_API_KEY`，`devin-oauth` 会剥离 `DEVIN_API_KEY` / `DEVIN_ORG_ID` / `DEVIN_PERMISSION_MODE` / `WINDSURF_API_KEY` / `CODEIUM_API_KEY`。凭据只存在于 `~/.config/coding-bridge.env`（`0600`）、逐子进程环境变量，
+以及官方 CLI 自己的认证存储（`~/.codex/`、`~/.claude/`、`~/.grok/`、Cursor CLI 认证存储、Devin CLI 认证存储）中。威胁模型与披露流程见
 [SECURITY.md](SECURITY.md)。
 
 </details>
@@ -377,9 +387,10 @@ all-in-1-swarm-feishu start    # 实时监听飞书消息并推送 Swarm 卡片
 4. **Claude Code CLI** —— `npm install -g @anthropic-ai/claude-code && claude --version`
 5. **xAI Grok CLI**（*可选 —— 用于 `grok-oauth`*）—— `curl -fsSL https://x.ai/cli/install.sh | bash`（安装到 `~/.grok/bin/grok` 并软链接 `~/.local/bin/grok`）或 `npm install -g @xai-official/grok`，然后执行 `grok login`（浏览器 OAuth）或 `grok login --device-auth`（无头 / 设备码）。用 `grok models` 确认 —— 在未设置任何 `XAI_API_KEY` 的情况下它必须能列出模型。
 6. **Cursor Agent CLI**（*可选 —— 用于 `cursor-oauth`*）—— `curl https://cursor.com/install -fsS | bash`（将 `cursor-agent` / `agent` 安装到 `~/.local/bin`），然后执行 `cursor-agent login`。用 `cursor-agent status` 与 `cursor-agent models` 确认登录态和可用模型列表。
+7. **Devin CLI**（*可选 —— 用于 `devin-oauth`*）—— 安装 Cognition 官方 Devin CLI，使 `devin` 位于 `PATH` 中（如 `~/.local/bin/devin`），然后执行 `devin auth login`（或交互式启动一次 `devin`）。用 `devin auth status`（须显示 `Logged in`）与 `devin models` 确认登录态和可用模型。
 
 > 两个桥接彼此独立。只有 Codex CLI 也能让 `codex-bridge` 独立工作；只有 Claude Code CLI 加
-> Anthropic 兼容 Key —— 以及已登录 OAuth 的官方 `grok` CLI 或 `cursor-agent` CLI —— 也能让 `coding-bridge` 独立工作。后端未配置时 `/all-in-1-swarm` 会优雅降级。
+> Anthropic 兼容 Key —— 以及已登录 OAuth 的官方 `grok`、`cursor-agent` 或 `devin` CLI —— 也能让 `coding-bridge` 独立工作。后端未配置时 `/all-in-1-swarm` 会优雅降级。
 
 **克隆并安装**
 
@@ -390,7 +401,7 @@ cd all-in-1-swarm
 ```
 
 `install.sh` 会把两个插件复制到 `~/.gemini/config/plugins/`，把 `node` / `codex` / `claude` 的
-绝对路径（检测到 `grok` / `cursor-agent` CLI 时一并写入 `GROK_BIN` / `CURSOR_BIN`）写入已安装的 `mcp_config.json`，生成 `~/.local/bin` CLI 垫片，把
+绝对路径（检测到 `grok` / `cursor-agent` / `devin` CLI 时一并写入 `GROK_BIN` / `CURSOR_BIN` / `DEVIN_BIN`）写入已安装的 `mcp_config.json`，生成 `~/.local/bin` CLI 垫片，把
 演化引擎安装到 `~/.gemini/config/evolve-engine/`，三个蜂群技能软链接到 `~/.gemini/config/skills/`，以 `0600` 初始化
 `~/.config/coding-bridge.env`（不覆盖已有 Key），并在存在 `agy` 时执行
 `agy plugin validate --strict` 校验。
@@ -446,8 +457,10 @@ printf '%s\n%s\n%s\n' \
 - **国内 / 国际 Provider 报 `401`** —— 区域 Key 与端点必须匹配。
 - **`grok-oauth` 不在 `ready_providers` 里** —— 在未设置 `XAI_API_KEY` 的情况下执行 `grok models`。若输出 `You are not authenticated.`，执行 `grok login`（或 `grok login --device-auth`）。若 CLI 装在非标准位置，请在桥接服务器环境中设置 `GROK_BIN=/abs/path/to/grok`，或重新执行 `./install.sh` 以固定检测到的路径。`GROK_OAUTH_ENABLED=false` 可彻底关闭该 Provider。
 - **`cursor-oauth` 不在 `ready_providers` 里** —— 在未设置 `CURSOR_API_KEY` 的情况下执行 `cursor-agent status`（或 `agent status`）。若未登录，执行 `cursor-agent login`。若 CLI 装在非标准位置，请在桥接服务器环境中设置 `CURSOR_BIN=/abs/path/to/cursor-agent`，或重新执行 `./install.sh`。`CURSOR_OAUTH_ENABLED=false` 可彻底关闭该 Provider。
+- **`devin-oauth` 不在 `ready_providers` 里** —— 在未设置 `DEVIN_API_KEY` 的情况下执行 `devin auth status`。若未登录，执行 `devin auth login`。若 CLI 装在非标准位置，请在桥接服务器环境中设置 `DEVIN_BIN=/abs/path/to/devin`，或重新执行 `./install.sh`。`DEVIN_OAUTH_ENABLED=false` 可彻底关闭该 Provider。
+- **`devin-oauth` 报「untrusted workspace」** —— `devin -p` 会拒绝在未信任的目录中运行（例如 Swarm 新建的工作树）。请在该目录交互式运行一次 `devin` 完成信任，或在 `~/.config/coding-bridge.env` 中显式设置 `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false`。
 - **Grok 计费疑问** —— `grok-oauth` 走的是订阅路径（`~/.grok/auth.json`）；桥接会从其子进程中剥离 `XAI_API_KEY` / `GROK_API_KEY`。如果你想要按量付费的 API 计费，请改用独立的 `xai` Provider。
-- **macOS GUI 报 `ENOENT`（`node` / `codex` / `claude` / `grok` / `cursor-agent`）** —— 在正常 Shell 中重新执行 `./install.sh`，以便写入绝对路径。
+- **macOS GUI 报 `ENOENT`（`node` / `codex` / `claude` / `grok` / `cursor-agent` / `devin`）** —— 在正常 Shell 中重新执行 `./install.sh`，以便写入绝对路径。
 - **图片任务派错工蜂** —— 直接说明：`让 codex 生成主视觉图`。
 
 **卸载（macOS / Linux）**

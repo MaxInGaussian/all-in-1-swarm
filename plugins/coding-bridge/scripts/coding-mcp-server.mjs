@@ -4,6 +4,7 @@
  *   - Anthropic native OAuth (`claude login` -> `claude-oauth`)
  *   - xAI Grok native OAuth (`grok login` -> `grok-oauth`)
  *   - Cursor Agent CLI native OAuth (`cursor-agent login` -> `cursor-oauth`)
+ *   - Devin CLI native OAuth (`devin auth login` -> `devin-oauth`)
  *   - Anthropic API (`anthropic`)
  *   - Artificial Analysis Top non-Big-3 providers with native Anthropic endpoints:
  *       xAI (`xai`), Z.ai/Zhipu (`glm`), MiniMax (`minimax`),
@@ -17,14 +18,24 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const SERVER_INFO = {
   name: "coding-bridge",
-  version: "1.5.0",
+  version: "1.6.0",
 };
 
 const IS_CLI_MODE = process.argv[2] === "--cli";
@@ -51,6 +62,8 @@ const PROVIDER_ALIASES = {
   cursor: "cursor-oauth",
   "cursor-agent": "cursor-oauth",
   "cursor-cli": "cursor-oauth",
+  devin: "devin-oauth",
+  "devin-cli": "devin-oauth",
   zai: "glm",
   zhipu: "glm",
   moonshot: "kimi",
@@ -105,6 +118,20 @@ const BUILTIN_PROVIDERS = {
     modelEnvKeys: ["CURSOR_OAUTH_MODEL", "CURSOR_AGENT_MODEL"],
     effortEnvKeys: [], // Cursor CLI encodes effort inside the --model slug
     roleEnvKeys: ["CURSOR_OAUTH_ROLE", "CURSOR_OAUTH_DESCRIPTION"],
+  },
+  "devin-oauth": {
+    prefix: "DEVIN_OAUTH",
+    label: "Devin CLI (Native OAuth via `devin auth login`)",
+    authMode: "oauth",
+    defaultBaseUrl: "",
+    defaultModel: "", // Empty = let Devin CLI default apply (or set DEVIN_OAUTH_MODEL=swe-2-1-high | a family from `devin models`)
+    defaultEffort: "",
+    defaultRole:
+      "Agentic software engineering, repo-scale refactors, and independent code review via Devin subscription (`devin` CLI; SWE and frontier model families)",
+    enabledEnvKeys: ["DEVIN_OAUTH_ENABLED"],
+    modelEnvKeys: ["DEVIN_OAUTH_MODEL"],
+    effortEnvKeys: [], // Devin CLI encodes effort inside the --model variant slug (e.g. swe-2-1-high)
+    roleEnvKeys: ["DEVIN_OAUTH_ROLE", "DEVIN_OAUTH_DESCRIPTION"],
   },
   anthropic: {
     prefix: "ANTHROPIC",
@@ -271,6 +298,8 @@ const RESERVED_PREFIXES = new Set([
   "CURSOR_OAUTH",
   "CURSOR_AGENT",
   "CURSOR",
+  "DEVIN_OAUTH",
+  "DEVIN",
   "ANTHROPIC",
   "ANTHROPIC_BRIDGE",
   "CLAUDE_API",
@@ -787,6 +816,18 @@ function resolveCursorBin() {
   return findExecutableInDirs(["cursor-agent", "agent"], dirs);
 }
 
+function resolveDevinBin() {
+  if (process.env.DEVIN_BIN) return process.env.DEVIN_BIN;
+  const dirs = [
+    join(homedir(), ".local", "bin"),
+    ...(process.platform === "win32" && process.env.LOCALAPPDATA
+      ? [join(process.env.LOCALAPPDATA, "devin"), join(process.env.LOCALAPPDATA, "Programs", "devin")]
+      : []),
+    ...buildBasePathEnv().split(delimiter).filter(Boolean),
+  ];
+  return findExecutableInDirs(["devin"], dirs);
+}
+
 function deleteEnvKeys(env, keys) {
   if (process.platform !== "win32") {
     for (const key of keys) delete env[key];
@@ -818,6 +859,20 @@ function buildGrokEnv() {
 function buildCursorEnv() {
   const env = mergeEnvWithPath(process.env, buildBasePathEnv(), { NO_COLOR: "1" });
   deleteEnvKeys(env, ["CURSOR_API_KEY", "GROK_BUILD_API_KEY"]);
+  return env;
+}
+
+function buildDevinEnv() {
+  const env = mergeEnvWithPath(process.env, buildBasePathEnv(), { NO_COLOR: "1" });
+  // Force the subscription OAuth session (`devin auth login`, credentials.toml) instead of
+  // any API-key / org-token credentials that may be present in the parent environment.
+  deleteEnvKeys(env, [
+    "DEVIN_API_KEY",
+    "DEVIN_ORG_ID",
+    "DEVIN_PERMISSION_MODE",
+    "WINDSURF_API_KEY",
+    "CODEIUM_API_KEY",
+  ]);
   return env;
 }
 
@@ -927,6 +982,81 @@ async function listCursorModels(cursorBin) {
     }
   }
   return models;
+}
+
+async function checkDevinOAuthStatus(devinBin) {
+  const instructions = "Run `devin auth login` (or start `devin` interactively once to sign in).";
+  if (!devinBin) return { logged_in: false, status: "not_installed", instructions };
+  const res = await runProcess(devinBin, ["auth", "status"], {
+    cwd: homedir(),
+    env: buildDevinEnv(),
+    timeoutSec: 20,
+  });
+  if (res.exitCode === -1 && /Process spawn error/.test(res.stderr)) {
+    return { logged_in: false, status: "not_installed", instructions, error: res.stderr.trim() };
+  }
+  const combined = stripAnsi(`${res.stdout}\n${res.stderr}`).trim();
+  const explicitlyLoggedOut =
+    /\bnot\s+(?:logged|signed)\s+in\b|\bnot\s+authenticated\b|\blogged\s+out\b|\bno\s+credentials\b|\bplease\s+(?:log|sign)\s*in\b/i.test(
+      combined
+    );
+  if (explicitlyLoggedOut) {
+    return {
+      logged_in: false,
+      status: "not_logged_in",
+      instructions,
+      ...(combined ? { raw_status: truncateText(combined, 400) } : {}),
+    };
+  }
+  if (res.exitCode !== 0 || res.timedOut) {
+    return {
+      logged_in: false,
+      status: "check_failed",
+      instructions,
+      error: combined || "devin auth status failed",
+    };
+  }
+  if (!/^\s*Logged in\b/im.test(combined)) {
+    return {
+      logged_in: false,
+      status: "check_failed",
+      instructions,
+      error: combined
+        ? `Unrecognized status output (ensure binary is the Devin CLI): ${truncateText(combined, 300)}`
+        : "Empty status output from devin auth status",
+    };
+  }
+  const field = (label) => {
+    const m = combined.match(new RegExp(`^\\s*${label}:\\s*(.+?)\\s*$`, "im"));
+    return m ? m[1] : null;
+  };
+  const email = field("Email");
+  const tier = field("Tier");
+  const plan = field("Plan");
+  return {
+    logged_in: true,
+    status: "verified",
+    ...(email ? { email } : {}),
+    ...(tier ? { tier } : {}),
+    ...(plan ? { plan } : {}),
+  };
+}
+
+async function listDevinModels(devinBin) {
+  if (!devinBin) return [];
+  const res = await runProcess(devinBin, ["models"], {
+    cwd: homedir(),
+    env: buildDevinEnv(),
+    timeoutSec: 20,
+  });
+  if (res.exitCode !== 0 || res.timedOut) return [];
+  const families = [];
+  for (const rawLine of stripAnsi(res.stdout).split(/\r?\n/)) {
+    // Family headers are unindented: "SWE-2.1 (swe-2.1)"; variant rows are indented.
+    const m = rawLine.match(/^\S.*?\s+\(([a-z0-9][a-z0-9._-]*)\)\s*$/i);
+    if (m && !families.includes(m[1])) families.push(m[1]);
+  }
+  return families;
 }
 
 function buildBasePathEnv() {
@@ -1153,7 +1283,7 @@ function runProcess(bin, args, { cwd, env, stdinText, timeoutSec }) {
             timedOut = true;
             terminateChildProcess(child, false);
             setTimeout(() => {
-              if (!child.killed) {
+              if (child.exitCode === null && child.signalCode === null) {
                 terminateChildProcess(child, true);
               }
             }, 5000).unref();
@@ -1414,6 +1544,141 @@ async function runCursor({ cfg, cwd, prompt, model, effort, mode, timeoutSec, se
   return { isError: !ok, text: JSON.stringify(payload, null, 2) };
 }
 
+const devinTmpDirs = new Set();
+function cleanupDevinTmpDirs() {
+  for (const dir of devinTmpDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+  devinTmpDirs.clear();
+}
+process.on("exit", cleanupDevinTmpDirs);
+for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+  process.once(sig, () => {
+    cleanupDevinTmpDirs();
+    process.exit(code);
+  });
+}
+
+async function runDevin({ cfg, cwd, prompt, model, effort, mode, timeoutSec, sessionId, allowWebSearch = false }) {
+  const devinBin = resolveDevinBin();
+  if (!devinBin) {
+    throw new Error("Devin CLI (`devin`) is not installed.");
+  }
+
+  // The Devin CLI has no --disable-web-search switch, so non-readonly runs get an explicit
+  // instruction (readonly runs already reject web/shell tool calls in non-interactive mode).
+  const finalPrompt =
+    mode !== "readonly" && !allowWebSearch
+      ? `Constraint: do not use web search or web fetch tools; work only from the local repository.\n\n${prompt}`
+      : prompt;
+
+  const tmpDir = mkdtempSync(join(tmpdir(), "coding-bridge-devin-"));
+  devinTmpDirs.add(tmpDir);
+  const promptFile = join(tmpDir, "prompt.txt");
+  const exportFile = join(tmpDir, "session.json");
+  try {
+    // --prompt-file keeps large review diffs out of argv (no E2BIG / process-list leakage).
+    writeFileSync(promptFile, finalPrompt, { encoding: "utf8", mode: 0o600 });
+    const permissionMode =
+      mode === "readonly" ? "normal" : mode === "accept-edits" ? "accept-edits" : "dangerous";
+    const args = ["-p", "--prompt-file", promptFile, "--permission-mode", permissionMode, "--export", exportFile];
+    if (model) args.push("--model", model);
+    if (sessionId) args.push("--resume", sessionId);
+    // Opt-in only: the Devin CLI refuses unattended runs in directories you have not trusted.
+    // Leave this unset to keep the CLI's workspace-trust protection; set
+    // DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false in coding-bridge.env to accept the risk for
+    // ephemeral worktrees (this is Devin's documented CI switch).
+    const trustRaw = pickConfigValue(
+      ["DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST"],
+      parseDotEnvFile(getEnvFilePath())
+    ).toLowerCase();
+    if (["false", "0", "no", "off"].includes(trustRaw)) {
+      args.push("--respect-workspace-trust", "false");
+    }
+
+    const proc = await runProcess(devinBin, args, {
+      cwd,
+      env: buildDevinEnv(),
+      timeoutSec,
+    });
+
+    let exported = null;
+    try {
+      if (existsSync(exportFile)) exported = JSON.parse(readFileSync(exportFile, "utf8"));
+    } catch {}
+
+    const finalMessage = proc.stdout.trim();
+    const stderrText = stripAnsi(proc.stderr)
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/^Conversation exported:/i.test(l));
+    const untrusted = proc.exitCode !== 0 && /untrusted workspace/i.test(`${proc.stdout}\n${proc.stderr}`);
+    const ok = !proc.timedOut && proc.exitCode === 0 && !untrusted && finalMessage.length > 0;
+
+    const metrics = exported?.final_metrics || null;
+    const payload = {
+      ok,
+      provider: cfg.provider,
+      auth_mode: "oauth",
+      model: model || exported?.agent?.model_name || "(devin-cli-default)",
+      effort: null,
+      ...(effort
+        ? {
+            effort_note:
+              "Devin CLI encodes reasoning effort inside the --model variant slug (e.g. 'swe-2-1-high'; list with `devin models`); standalone effort parameter was ignored.",
+          }
+        : {}),
+      base_url: null,
+      cwd,
+      session_id: exported?.session_id || sessionId || null,
+      request_id: null,
+      exit_code: proc.exitCode,
+      timed_out: proc.timedOut,
+      final_message: truncateText(finalMessage),
+      usage: metrics
+        ? {
+            prompt_tokens: metrics.total_prompt_tokens ?? null,
+            completion_tokens: metrics.total_completion_tokens ?? null,
+            cached_tokens: metrics.total_cached_tokens ?? null,
+            steps: metrics.total_steps ?? null,
+          }
+        : null,
+    };
+    const warnings = ok ? stderrText.map((l) => truncateText(l, 1000)).slice(0, 10) : [];
+    if (ok && !exported?.session_id && !sessionId) {
+      warnings.push(
+        "Devin did not export a session id for this run; coding_agent_reply cannot resume it (start a new run instead)."
+      );
+    }
+    if (warnings.length > 0) payload.warnings = warnings;
+
+    if (!ok) {
+      const errParts = [];
+      if (untrusted) {
+        errParts.push(
+          `Devin CLI refused to run unattended in an untrusted workspace (${cwd}). Run \`devin\` interactively in that directory once to trust it, or explicitly opt in with DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false in ${getEnvFilePath()} (accepts the CLI's workspace-trust risk).`
+        );
+      } else {
+        if (stderrText.length > 0) errParts.push(truncateText(stderrText.join("\n"), 4000));
+        if (errParts.length === 0) {
+          const reason = `Devin process failed (exit code ${proc.exitCode}${proc.timedOut ? ", timed out" : ""})`;
+          errParts.push(finalMessage ? `${reason}: ${truncateText(finalMessage, 4000)}` : `${reason}: empty output`);
+        }
+      }
+      payload.errors = errParts;
+    }
+
+    return { isError: !ok, text: JSON.stringify(payload, null, 2) };
+  } finally {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true });
+    } catch {}
+    devinTmpDirs.delete(tmpDir);
+  }
+}
+
 async function pingEndpoint(baseUrl) {
   const targetUrl = `${baseUrl.replace(/\/+$/, "")}/v1/messages`;
   const start = Date.now();
@@ -1445,13 +1710,21 @@ async function handleBridgeStatus(input) {
   const claudeBin = resolveClaudeBin();
   const grokBin = resolveGrokBin();
   const cursorBin = resolveCursorBin();
-  const [ver, oauthStatus, grokVer, grokStatus, cursorVer, cursorStatus] = await Promise.all([
+  const devinBin = resolveDevinBin();
+  const devinDisabled = Boolean(discoverAllProviders().get("devin-oauth")?.disabledByConfig);
+  const [ver, oauthStatus, grokVer, grokStatus, cursorVer, cursorStatus, devinVer, devinStatus] = await Promise.all([
     runProcess(claudeBin, ["--version"], { cwd: homedir(), timeoutSec: 15 }),
     checkClaudeOAuthStatus(claudeBin),
     grokBin ? runProcess(grokBin, ["--version"], { cwd: homedir(), env: buildGrokEnv(), timeoutSec: 15 }) : null,
     checkGrokOAuthStatus(grokBin),
     cursorBin ? runProcess(cursorBin, ["--version"], { cwd: homedir(), env: buildCursorEnv(), timeoutSec: 15 }) : null,
     checkCursorOAuthStatus(cursorBin),
+    devinBin && !devinDisabled
+      ? runProcess(devinBin, ["--version"], { cwd: homedir(), env: buildDevinEnv(), timeoutSec: 15 })
+      : null,
+    devinDisabled
+      ? Promise.resolve({ logged_in: false, status: "disabled" })
+      : checkDevinOAuthStatus(devinBin),
   ]);
 
   const allProviders = discoverAllProviders();
@@ -1464,29 +1737,37 @@ async function handleBridgeStatus(input) {
   const claudeAvailable = ver.exitCode === 0;
   const grokAvailable = grokVer?.exitCode === 0;
   const cursorAvailable = cursorVer?.exitCode === 0;
+  const devinAvailable = devinVer?.exitCode === 0;
   const cursorModels =
     cursorAvailable && cursorStatus.logged_in ? await listCursorModels(cursorBin) : [];
+  const devinModels =
+    devinAvailable && devinStatus.logged_in ? await listDevinModels(devinBin) : [];
   const entries = [...allProviders.values()];
   const results = await Promise.all(
     entries.map(async (cfg) => {
       if (cfg.authMode === "oauth") {
         const isGrok = cfg.provider === "grok-oauth";
         const isCursor = cfg.provider === "cursor-oauth";
+        const isDevin = cfg.provider === "devin-oauth";
         const cliAvailable = isGrok
           ? grokAvailable
           : isCursor
             ? cursorAvailable
-            : claudeAvailable;
+            : isDevin
+              ? devinAvailable
+              : claudeAvailable;
         const status = isGrok
           ? grokStatus
           : isCursor
             ? cursorStatus
-            : oauthStatus;
+            : isDevin
+              ? devinStatus
+              : oauthStatus;
         const isReady = cliAvailable && !cfg.disabledByConfig && Boolean(status.logged_in);
         const checkStatus = cfg.disabledByConfig
           ? "disabled"
           : !cliAvailable
-            ? (isGrok ? "grok_cli_missing" : isCursor ? "cursor_cli_missing" : "claude_cli_missing")
+            ? (isGrok ? "grok_cli_missing" : isCursor ? "cursor_cli_missing" : isDevin ? "devin_cli_missing" : "claude_cli_missing")
             : status.logged_in
               ? "verified"
               : (status.status || "not_logged_in");
@@ -1494,7 +1775,9 @@ async function handleBridgeStatus(input) {
           ? "(grok-cli-default)"
           : isCursor
             ? "(cursor-cli-default)"
-            : "(claude-cli-default)";
+            : isDevin
+              ? "(devin-cli-default)"
+              : "(claude-cli-default)";
         return [
           cfg.provider,
           {
@@ -1509,6 +1792,7 @@ async function handleBridgeStatus(input) {
             default_effort: cfg.defaultEffort || null,
             ...(cfg.effortWarning ? { effort_warning: cfg.effortWarning } : {}),
             ...(isCursor && cursorModels.length > 0 ? { available_models: cursorModels } : {}),
+            ...(isDevin && devinModels.length > 0 ? { available_models: devinModels } : {}),
             role_hint: cfg.roleHint,
             suggested_worker_name: cfg.suggestedWorkerName,
             oauth_status: status,
@@ -1604,9 +1888,11 @@ async function handleBridgeStatus(input) {
     .map(([slug]) => slug);
 
   return {
-    isError: !claudeAvailable && !grokAvailable && !cursorAvailable,
+    isError: !claudeAvailable && !grokAvailable && !cursorAvailable && !devinAvailable,
     text: JSON.stringify(
       {
+        devin_bin: devinAvailable ? devinBin : null,
+        devin_version: devinAvailable ? (devinVer.stdout || devinVer.stderr).trim() : null,
         cursor_bin: cursorAvailable ? cursorBin : null,
         cursor_version: cursorAvailable ? (cursorVer.stdout || cursorVer.stderr).trim() : null,
         grok_bin: grokAvailable ? grokBin : null,
@@ -1643,6 +1929,11 @@ async function assertProviderReady(cfg) {
     if (cfg.provider === "cursor-oauth") {
       const status = await checkCursorOAuthStatus(resolveCursorBin());
       if (!status.logged_in) throw new Error(`Cursor OAuth ${status.status}. ${status.instructions}${status.error ? ` ${status.error}` : ""}`);
+      return;
+    }
+    if (cfg.provider === "devin-oauth") {
+      const status = await checkDevinOAuthStatus(resolveDevinBin());
+      if (!status.logged_in) throw new Error(`Devin OAuth ${status.status}. ${status.instructions}${status.error ? ` ${status.error}` : ""}`);
       return;
     }
     const status = await checkClaudeOAuthStatus(resolveClaudeBin());
@@ -1688,6 +1979,10 @@ async function handleAgentRun(input) {
   if (cfg.provider === "cursor-oauth") {
     if (ephemeral) throw new Error("Cursor CLI does not support ephemeral sessions; omit ephemeral or use another provider.");
     return runCursor({ cfg, cwd, prompt: input.prompt, model, effort, mode, timeoutSec });
+  }
+  if (cfg.provider === "devin-oauth") {
+    if (ephemeral) throw new Error("Devin CLI does not support ephemeral sessions; omit ephemeral or use another provider.");
+    return runDevin({ cfg, cwd, prompt: input.prompt, model, effort, mode, timeoutSec, allowWebSearch: input.allow_web_search === true });
   }
 
   const args = buildBaseClaudeArgs({
@@ -1757,6 +2052,9 @@ async function handleAgentReply(input) {
   }
   if (cfg.provider === "cursor-oauth") {
     return runCursor({ cfg, cwd, prompt: input.prompt, model, effort, mode, timeoutSec, sessionId });
+  }
+  if (cfg.provider === "devin-oauth") {
+    return runDevin({ cfg, cwd, prompt: input.prompt, model, effort, mode, timeoutSec, sessionId, allowWebSearch: input.allow_web_search === true });
   }
 
   const args = buildBaseClaudeArgs({
@@ -1884,6 +2182,11 @@ async function handleAgentReview(input) {
     const prompt = `${reviewPrompt}\n\nReview the supplied Git output below (running in read-only plan mode; do not modify files).\n\n${diff}`;
     return runCursor({ cfg, cwd, prompt, model, effort, mode: "readonly", timeoutSec });
   }
+  if (cfg.provider === "devin-oauth") {
+    const diff = await collectReviewDiff(cwd, target, input, "Devin");
+    const prompt = `${reviewPrompt}\n\nShell access is disabled in this read-only review. Review the supplied Git output below; do not attempt Git commands or file modifications.\n\n${diff}`;
+    return runDevin({ cfg, cwd, prompt, model, effort, mode: "readonly", timeoutSec });
+  }
 
   const args = buildBaseClaudeArgs({
     authMode: cfg.authMode,
@@ -1922,7 +2225,7 @@ const TOOLS = [
   {
     name: "coding_bridge_status",
     description:
-      "Hot-discover all 13 built-in providers (`claude-oauth` via `claude login`, `grok-oauth` via `grok login`, `cursor-oauth` via `cursor-agent login`, `anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`) plus any custom `<PREFIX>_*` Anthropic-compatible providers from ~/.config/coding-bridge.env. On first sight of any newly configured/changed API provider (when `verify_new` is true, default), runs a fast 16-token Anthropic `/v1/messages` handshake probe and caches verified providers.",
+      "Hot-discover all 14 built-in providers (`claude-oauth` via `claude login`, `grok-oauth` via `grok login`, `cursor-oauth` via `cursor-agent login`, `devin-oauth` via `devin auth login`, `anthropic`, `xai`, `glm`, `minimax`, `deepseek`, `kimi`, `qwen`, `mimo`, `hy4`, `openrouter`) plus any custom `<PREFIX>_*` Anthropic-compatible providers from ~/.config/coding-bridge.env. On first sight of any newly configured/changed API provider (when `verify_new` is true, default), runs a fast 16-token Anthropic `/v1/messages` handshake probe and caches verified providers.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1951,14 +2254,14 @@ const TOOLS = [
   {
     name: "coding_agent_run",
     description:
-      "Run a coding or research task using any ready built-in provider (`'claude-oauth'`, `'grok-oauth'`, `'cursor-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`) or any custom `<PREFIX>_*` provider discovered from ~/.config/coding-bridge.env via `grok -p` for Grok OAuth, `cursor-agent -p` for Cursor OAuth, or isolated `claude -p` for other providers. Returns a `session_id` for `coding_agent_reply`.",
+      "Run a coding or research task using any ready built-in provider (`'claude-oauth'`, `'grok-oauth'`, `'cursor-oauth'`, `'devin-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`) or any custom `<PREFIX>_*` provider discovered from ~/.config/coding-bridge.env via `grok -p` for Grok OAuth, `cursor-agent -p` for Cursor OAuth, `devin -p` for Devin OAuth, or isolated `claude -p` for other providers. Returns a `session_id` for `coding_agent_reply`.",
     inputSchema: {
       type: "object",
       properties: {
         provider: {
           type: "string",
           description:
-            "Target provider slug (built-in: 'claude-oauth', 'grok-oauth', 'cursor-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'mimo', 'hy4', 'openrouter'; aliases include 'cursor'/'cursor-agent'; or any custom prefix defined in ~/.config/coding-bridge.env). Call `coding_bridge_status` to list ready providers.",
+            "Target provider slug (built-in: 'claude-oauth', 'grok-oauth', 'cursor-oauth', 'devin-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'mimo', 'hy4', 'openrouter'; aliases include 'cursor'/'cursor-agent' and 'devin'/'devin-cli'; or any custom prefix defined in ~/.config/coding-bridge.env). Call `coding_bridge_status` to list ready providers.",
         },
         prompt: {
           type: "string",
@@ -1986,13 +2289,13 @@ const TOOLS = [
           type: "string",
           enum: ["none", "minimal", ...VALID_EFFORTS],
           description:
-            "Optional reasoning effort override (low, medium, high, xhigh, max; Grok also supports none and minimal). Defaults to `<PREFIX>_MODEL_EFFORT` if set in ~/.config/coding-bridge.env.",
+            "Optional reasoning effort override (low, medium, high, xhigh, max; Grok also supports none and minimal; Cursor and Devin encode effort in the model slug and ignore this). Defaults to `<PREFIX>_MODEL_EFFORT` if set in ~/.config/coding-bridge.env.",
         },
         ephemeral: {
           type: "boolean",
           default: false,
           description:
-            "If true, do not persist the session (disables `coding_agent_reply`). Unsupported by grok-oauth and cursor-oauth. Default false.",
+            "If true, do not persist the session (disables `coding_agent_reply`). Unsupported by grok-oauth, cursor-oauth, and devin-oauth. Default false.",
         },
         allow_web_search: {
           type: "boolean",
@@ -2048,7 +2351,7 @@ const TOOLS = [
           type: "string",
           enum: ["none", "minimal", ...VALID_EFFORTS],
           description:
-            "Optional reasoning effort override (low, medium, high, xhigh, max; Grok also supports none and minimal). Defaults to `<PREFIX>_MODEL_EFFORT` if set.",
+            "Optional reasoning effort override (low, medium, high, xhigh, max; Grok also supports none and minimal; Cursor and Devin encode effort in the model slug and ignore this). Defaults to `<PREFIX>_MODEL_EFFORT` if set.",
         },
         allow_web_search: {
           type: "boolean",
@@ -2077,7 +2380,7 @@ const TOOLS = [
         provider: {
           type: "string",
           description:
-            "Reviewer provider slug (e.g. 'claude-oauth', 'grok-oauth', 'cursor-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'mimo', 'hy4', 'openrouter', or any custom provider).",
+            "Reviewer provider slug (e.g. 'claude-oauth', 'grok-oauth', 'cursor-oauth', 'devin-oauth', 'anthropic', 'xai', 'glm', 'minimax', 'deepseek', 'kimi', 'qwen', 'mimo', 'hy4', 'openrouter', or any custom provider).",
         },
         cwd: {
           type: "string",
@@ -2110,7 +2413,7 @@ const TOOLS = [
           type: "string",
           enum: ["none", "minimal", ...VALID_EFFORTS],
           description:
-            "Optional reasoning effort override (low, medium, high, xhigh, max; Grok also supports none and minimal). Defaults to `<PREFIX>_MODEL_EFFORT` if set.",
+            "Optional reasoning effort override (low, medium, high, xhigh, max; Grok also supports none and minimal; Cursor and Devin encode effort in the model slug and ignore this). Defaults to `<PREFIX>_MODEL_EFFORT` if set.",
         },
         timeout_seconds: {
           type: "number",

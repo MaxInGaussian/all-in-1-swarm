@@ -126,6 +126,23 @@ else
   done
 fi
 
+# An explicit override is authoritative, including when it points to a missing file.
+if [[ -n "${DEVIN_BIN:-}" ]]; then
+  if [[ "${DEVIN_BIN}" != */* ]]; then
+    DEVIN_BIN="$(find_binary "${DEVIN_BIN}")"
+  elif [[ "${DEVIN_BIN}" != /* ]]; then
+    DEVIN_BIN="${PWD}/${DEVIN_BIN}"
+  fi
+else
+  DEVIN_BIN=""
+  for candidate in "${HOME}/.local/bin/devin" "$(find_binary devin)" /opt/homebrew/bin/devin /usr/local/bin/devin; do
+    if [[ -n "${candidate}" && -x "${candidate}" && ! -d "${candidate}" ]]; then
+      DEVIN_BIN="${candidate}"
+      break
+    fi
+  done
+fi
+
 if [[ -z "${NODE_BIN}" ]]; then
   echo "Error: Node.js (>= 20) not found in PATH. Please install Node.js first." >&2
   exit 1
@@ -137,6 +154,7 @@ echo "    codex:    ${CODEX_BIN:-not found (install with: npm i -g @openai/codex
 echo "    claude:   ${CLAUDE_BIN:-not found (install with: npm i -g @anthropic-ai/claude-code)}"
 echo "    grok:     ${GROK_BIN:-not found}"
 echo "    cursor:   ${CURSOR_BIN:-not found}"
+echo "    devin:    ${DEVIN_BIN:-not found}"
 echo "    lark-cli: ${LARK_BIN:-not found (optional — required for Feishu mobile bridge)}"
 
 mkdir -p "${PLUGINS_DIR}" "${SKILLS_DIR}"
@@ -167,9 +185,9 @@ rm -rf "${PLUGINS_DIR}/coding-bridge"
 cp -R "${REPO_DIR}/plugins/coding-bridge" "${PLUGINS_DIR}/coding-bridge"
 chmod +x "${PLUGINS_DIR}/coding-bridge/scripts/"*.mjs
 
-"${NODE_BIN}" --input-type=module - "${PLUGINS_DIR}/coding-bridge/mcp_config.json" "${NODE_BIN}" "${CLAUDE_BIN}" "${ENV_FILE}" "${GROK_BIN}" "${CURSOR_BIN}" <<'EOF'
+"${NODE_BIN}" --input-type=module - "${PLUGINS_DIR}/coding-bridge/mcp_config.json" "${NODE_BIN}" "${CLAUDE_BIN}" "${ENV_FILE}" "${GROK_BIN}" "${CURSOR_BIN}" "${DEVIN_BIN}" <<'EOF'
 import { readFileSync, writeFileSync } from "node:fs";
-const [cfgPath, nodeBin, claudeBin, envFile, grokBin, cursorBin] = process.argv.slice(2);
+const [cfgPath, nodeBin, claudeBin, envFile, grokBin, cursorBin, devinBin] = process.argv.slice(2);
 const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
 cfg.mcpServers.models.command = nodeBin;
 cfg.mcpServers.models.env = {
@@ -178,6 +196,7 @@ cfg.mcpServers.models.env = {
   ...(claudeBin ? { CLAUDE_BIN: claudeBin } : {}),
   ...(grokBin ? { GROK_BIN: grokBin } : {}),
   ...(cursorBin ? { CURSOR_BIN: cursorBin } : {}),
+  ...(devinBin ? { DEVIN_BIN: devinBin } : {}),
 };
 writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
 EOF
@@ -196,12 +215,19 @@ exec $(printf '%q %q' "${NODE_BIN}" "${PLUGINS_DIR}/codex-bridge/scripts/codex-m
 EOF
 chmod 755 "${BIN_DIR}/codex-bridge"
 
+# Keep a caller-provided DEVIN_BIN override authoritative; only fall back to the pinned path.
+DEVIN_SHIM_LINE=""
+if [[ -n "${DEVIN_BIN}" ]]; then
+  DEVIN_SHIM_LINE="if [[ -z \"\${DEVIN_BIN:-}\" ]]; then export DEVIN_BIN=$(printf '%q' "${DEVIN_BIN}"); fi"
+fi
+
 cat > "${BIN_DIR}/coding-bridge" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export CLAUDE_BIN=$(printf '%q' "${CLAUDE_BIN:-claude}")
 export GROK_BIN=$(printf '%q' "${GROK_BIN:-grok}")
 ${CURSOR_BIN:+export CURSOR_BIN=$(printf '%q' "${CURSOR_BIN}")}
+${DEVIN_SHIM_LINE}
 export CODING_BRIDGE_ENV=$(printf '%q' "${ENV_FILE}")
 exec $(printf '%q %q' "${NODE_BIN}" "${PLUGINS_DIR}/coding-bridge/scripts/coding-mcp-server.mjs") --cli "\$@"
 EOF
@@ -306,7 +332,7 @@ fi
 echo ""
 echo "Done! Next steps:"
 echo "  1. Authenticate Codex OAuth (no OPENAI_API_KEY needed):  codex login"
-echo "  2. Optional: sign in to Grok / Cursor CLI OAuth:         grok login | cursor-agent login"
+echo "  2. Optional: sign in to Grok / Cursor / Devin CLI OAuth: grok login | cursor-agent login | devin auth login"
 echo "  3. Add API keys for Anthropic-compatible models in:      ${ENV_FILE}"
 echo "  4. Start a new Antigravity chat and run:                 /all-in-1-swarm <your task>"
 echo "  5. Optional Feishu mobile control (1-step guided setup): all-in-1-swarm-feishu setup (or ./setup_feishu.sh)"
