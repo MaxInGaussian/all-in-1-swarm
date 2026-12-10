@@ -394,7 +394,7 @@ test("defaultStateRoot respects EVOLVE_STATE_DIR and expands leading tilde", () 
     process.env.EVOLVE_STATE_DIR = "~/custom-evolve-tilde";
     assert.equal(defaultStateRoot(), path.resolve(path.join(os.homedir(), "custom-evolve-tilde")));
     delete process.env.EVOLVE_STATE_DIR;
-    assert.ok(defaultStateRoot().endsWith(path.join("plugin_data", "all-in-1-swarm-evolve")));
+    assert.ok(defaultStateRoot().endsWith(path.join(".local", "share", "all-in-1-swarm", "evolve")));
   } finally {
     if (prev === undefined) delete process.env.EVOLVE_STATE_DIR;
     else process.env.EVOLVE_STATE_DIR = prev;

@@ -539,7 +539,7 @@ else
     echo "    interactive approval popups."
     echo "  • Under \`agy\`'s default \`request-review\` policy, MCP tools (\`codex-bridge_codex\`,"
     echo "    \`coding-bridge_models\`), non-sandbox commands (bridge CLIs, git, tests), and writes"
-    echo "    outside the repo (e.g. ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve) are"
+    echo "    outside the repo (e.g. ~/.local/share/all-in-1-swarm/evolve) are"
     echo "    auto-denied, stalling \`/all-in-1-swarm\` and \`/all-in-1-swarm-evolve\` tasks."
     echo ""
     echo "Policy to merge into ${AGY_SETTINGS_FILE}:"

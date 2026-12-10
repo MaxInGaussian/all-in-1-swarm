@@ -458,9 +458,9 @@ rm -rf ~/.gemini/config/evolve-engine
 rm -f  ~/.gemini/config/skills/{all-in-1-swarm,all-in-1-swarm-evolve,all-in-1-swarm-optimize}
 rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve}
 # 可选：rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
-# 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.gemini/antigravity/plugin_data/feishu-bridge
+# 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.local/share/all-in-1-swarm/feishu-bridge
 # 可选清理演化运行记录和工蜂工作区。
-# rm -rf ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve.workspaces
+# rm -rf ~/.local/share/all-in-1-swarm/evolve ~/.local/share/all-in-1-swarm/evolve.workspaces
 ```
 
 **卸载（Windows PowerShell）**

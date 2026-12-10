@@ -13,7 +13,7 @@ all-in-1-swarm-evolve status --repo . --state-dir "$RUN_STATE" --run parser-sear
 all-in-1-swarm-evolve report --repo . --state-dir "$RUN_STATE" --run parser-search --json
 ```
 
-`RUN_STATE` is an absolute directory outside the repository. The default is `~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve`. `--repo` defaults to the current directory. Use `--run` once a run ID is known, and preserve the same repository and state root for every step. `--input FILE` and `--input -` select a JSON file or stdin. `--json` emits one result or error object on stdout. Exit codes are 0 for a result, 1 for runtime errors, 2 for usage or contract errors, 3 for state or conflicts, 4 for evidence or evaluation errors, and 5 for resource limits.
+`RUN_STATE` is an absolute directory outside the repository. The default is `~/.local/share/all-in-1-swarm/evolve`. `--repo` defaults to the current directory. Use `--run` once a run ID is known, and preserve the same repository and state root for every step. `--input FILE` and `--input -` select a JSON file or stdin. `--json` emits one result or error object on stdout. Exit codes are 0 for a result, 1 for runtime errors, 2 for usage or contract errors, 3 for state or conflicts, 4 for evidence or evaluation errors, and 5 for resource limits.
 
 Every mutation requires a unique `requestId` in its JSON object. Retrying the same mutation requires the same ID and payload. A committed request replays its saved response, and a reused ID with a different payload returns `CONFLICT`. After interruption, retry the outstanding request and inspect status before dispatching more work. The journal can reuse completed operations or mark an operation with an unknown outcome incomplete and charge its reservation.
 

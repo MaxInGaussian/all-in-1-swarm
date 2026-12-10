@@ -12,9 +12,9 @@ export const BRIDGE_VERSION = "0.1.0";
 export const DEFAULT_ENV_FILE = join(homedir(), ".config", "feishu-bridge.env");
 export const DEFAULT_STATE_DIR = join(
   homedir(),
-  ".gemini",
-  "antigravity",
-  "plugin_data",
+  ".local",
+  "share",
+  "all-in-1-swarm",
   "feishu-bridge"
 );
 // Standalone `agy` CLI stores conversations & brain under ~/.gemini/antigravity-cli by default.
@@ -336,14 +336,14 @@ export function loadConfig({
   const busyPolicyRaw = (merged.FEISHU_BUSY_POLICY || "queue").trim().toLowerCase();
   const busyPolicy = VALID_BUSY_POLICIES.has(busyPolicyRaw) ? busyPolicyRaw : "queue";
 
-  const defaultStateDir = join(homeDir, ".gemini", "antigravity", "plugin_data", "feishu-bridge");
+  const defaultStateDir = join(homeDir, ".local", "share", "all-in-1-swarm", "feishu-bridge");
   const stateDir = expandTilde(merged.FEISHU_STATE_DIR || defaultStateDir, homeDir);
   const defaultEvolveStateDir = join(
     homeDir,
-    ".gemini",
-    "antigravity",
-    "plugin_data",
-    "all-in-1-swarm-evolve"
+    ".local",
+    "share",
+    "all-in-1-swarm",
+    "evolve"
   );
   const rawEvolveStateDir = (
     merged.FEISHU_EVOLVE_STATE_DIR ||

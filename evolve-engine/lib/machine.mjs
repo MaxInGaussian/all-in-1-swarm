@@ -46,7 +46,7 @@ export const defaultStateRoot = () => {
     const expanded = envDir === "~" ? os.homedir() : envDir.startsWith("~/") ? path.join(os.homedir(), envDir.slice(2)) : envDir;
     return path.resolve(expanded);
   }
-  return path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "all-in-1-swarm-evolve");
+  return path.join(os.homedir(), ".local", "share", "all-in-1-swarm", "evolve");
 };
 
 function locate(repo, stateDir) {

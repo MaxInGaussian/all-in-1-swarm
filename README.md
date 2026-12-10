@@ -426,9 +426,9 @@ rm -rf ~/.gemini/config/evolve-engine
 rm -f  ~/.gemini/config/skills/{all-in-1-swarm,all-in-1-swarm-evolve,all-in-1-swarm-optimize}
 rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve}
 # optional: rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
-# optional: rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.gemini/antigravity/plugin_data/feishu-bridge
+# optional: rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.local/share/all-in-1-swarm/feishu-bridge
 # Optionally remove saved evolution runs and worker workspaces.
-# rm -rf ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve ~/.gemini/antigravity/plugin_data/all-in-1-swarm-evolve.workspaces
+# rm -rf ~/.local/share/all-in-1-swarm/evolve ~/.local/share/all-in-1-swarm/evolve.workspaces
 ```
 
 **Uninstall (Windows PowerShell)**
