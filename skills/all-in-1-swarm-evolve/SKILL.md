@@ -47,3 +47,10 @@ Follow the [`/all-in-1-swarm` skill](../all-in-1-swarm/SKILL.md) for routing and
 When the run reaches `RELEASE_READY`, read the finalist's `manifest.json` under `bundles/<status.release.bundle>/` in the run directory. Verify that its `content_sha256` matches `status.release.bundle` and show the user the run ID, that `content_sha256`, and all changed paths from `manifest.files[].path`.
 
 Confirm the user's explicit intent to apply that exact bundle after showing the digest and paths. Never auto-apply. (In Feishu, `feishu-bridge` enforces a preview-first gate showing the Best Pick card with `content_sha256` and changed paths before permitting an `apply` turn, so when the Feishu guard notes the user already reviewed and confirmed via the `apply` command, recheck `RELEASE_READY` for that exact bundle and invoke engine `apply` in that turn.) Once confirmed, recheck that the run is still `RELEASE_READY` for the same bundle, then call engine `apply` with its `content_sha256` as `bundle`. Surface repository conflicts and preserve user edits.
+
+
+## Proposer web research (board-routed)
+
+- Every proposer may request web research (novel craft, prompt/context engineering, Grill-Me harness patterns) whenever needed during evolution.
+- Requests MUST be posted on the Swarm message board addressed to `@web_searcher` (alias `@web-researcher`). External CLI proposers never search the web directly.
+- `@web_searcher` runs native Google Search (`search_web`) and posts structured, pinned research cards back on the board (`#seq` plus exact URLs and snippets). Proposers cite the card `#seq` in their proposal rationale.

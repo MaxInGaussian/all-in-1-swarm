@@ -44,3 +44,10 @@ multiple runs (in Feishu, `feishu-bridge` tracks your active run automatically
 per chat and streams live per-round score and best-pick cards, while still
 honoring explicit `--run ID`). Changing the mode of an existing contract
 requires a new run.
+
+
+## Proposer web research (board-routed)
+
+- Every proposer may request web research (novel craft, prompt/context engineering, Grill-Me harness patterns) whenever needed during evolution.
+- Requests MUST be posted on the Swarm message board addressed to `@web_searcher` (alias `@web-researcher`). External CLI proposers never search the web directly.
+- `@web_searcher` runs native Google Search (`search_web`) and posts structured, pinned research cards back on the board (`#seq` plus exact URLs and snippets). Proposers cite the card `#seq` in their proposal rationale.
