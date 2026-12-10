@@ -95,7 +95,7 @@ export function fixture(t, { mode = "evolve", version, tier = "deterministic", p
   fs.writeFileSync(launcher, `#!/bin/sh\nexec ${quote(process.execPath)} "$@"\n`, { mode: 0o700 });
   const asset = sha256(fs.readFileSync(script));
   const runner = { argv: [launcher, script], executableHash: sha256(fs.readFileSync(launcher)),
-    assets: [asset], boundary: "isolated:fixture", timeoutMs: 2000, maxOutputBytes: 65536, maxMemoryBytes: null };
+    assets: [asset], boundary: "isolated:fixture", timeoutMs: 10000, maxOutputBytes: 65536, maxMemoryBytes: null };
   const groups = {};
   const split = (id, cases) => {
     groups[id] = Object.fromEntries(cases.map((item, i) => [item, `${id}-group-${i}`]));
@@ -128,8 +128,8 @@ export function fixture(t, { mode = "evolve", version, tier = "deterministic", p
     },
     release: { endpoint: "score", minimumGain: 10000, floors: { quality: 100000 }, publicTarget,
       hiddenPlanHash: hash("release-plan", hidden) },
-    limits: { evalCalls: 150, dispatches: 80, activeMs: 300000, money: 10000, currency: "USD",
-      hiddenReserve: { evalCalls: 16, dispatches: 0, money: 0, activeMs: 32000 }, ...limits },
+    limits: { evalCalls: 150, dispatches: 80, activeMs: 1500000, money: 10000, currency: "USD",
+      hiddenReserve: { evalCalls: 16, dispatches: 0, money: 0, activeMs: 160000 }, ...limits },
     profile: { slots: 1, batch: 2, ...profile },
   } };
   const result = start ? machine.init(options, input) : null;

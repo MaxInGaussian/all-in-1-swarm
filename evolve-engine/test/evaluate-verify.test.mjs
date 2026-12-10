@@ -313,6 +313,16 @@ test("v2 retry-eval enforces maxEvalRetries bound and hidden failure never leaks
   assert.equal(firstRetry.evalRetries, 1);
   assert.throws(() => retryEval(run.store, { ...run.request(), ticket: failed.ticket }), { code: "EVAL_RETRY_EXHAUSTED" });
 
+  // Stale closed-round INCOMPLETE tickets must NEVER be resurrected by retry-eval.
+  const runClosed = fixture(t);
+  const cs0 = runClosed.select();
+  runClosed.edit(cs0, "score 65\nnote stable\n");
+  runClosed.setEvalFailure({ purpose: "validation", exitCode: 1, stderr: "transient crash" });
+  const cFailed = runClosed.submit(cs0);
+  assert.equal(cFailed.status, "INCOMPLETE");
+  runClosed.close();
+  assert.throws(() => retryEval(runClosed.store, { ...runClosed.request(), ticket: cFailed.ticket }), { code: "UNEXPECTED_TICKET" });
+
   // Clear failure, admit a fresh candidate in round 1, then fail hidden evaluation and verify no stderr leaks.
   run.setEvalFailure(null);
   run.close();

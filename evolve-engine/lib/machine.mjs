@@ -311,7 +311,9 @@ function nonmaterialRoundStreak(state) {
   let streak = 0;
   for (let i = state.rounds.length - 1; i >= 0; i--) {
     const round = state.rounds[i];
+    // Any material round (including a material repair-only round) resets the streak.
     if (round.material) break;
+    // Non-material repair-only rounds do not inflate the streak.
     const hasNonRepair = (round.tickets ?? []).some(id => !state.tickets[id]?.repairOf);
     if (!hasNonRepair) continue;
     streak++;
@@ -346,9 +348,11 @@ function compactPublicEvidence(store, parents) {
         }
       }
     }
-    const evidence = [...dedup.values()].slice(0, 12).map(entry => ({
-      ...entry, receipts: entry.receipts.slice(-3),
-    }));
+    const evidence = [...dedup.values()]
+      .sort((a, b) => b.count - a.count || compare(a.unit, b.unit) ||
+        compare(a.diagnosticCode, b.diagnosticCode) || compare(a.suggestedAction, b.suggestedAction))
+      .slice(0, 12)
+      .map(entry => ({ ...entry, receipts: entry.receipts.slice(-3) }));
     return { artifact: parent.artifact, evidence };
   });
 }
@@ -470,7 +474,8 @@ function selectTransition(store, config, state, tx) {
   if (!choice && isV2) {
     const streak = nonmaterialRoundStreak(state);
     const alreadyExploitedIncumbent = current.some(ticket =>
-      !ticket.repairOf && ticket.intent === "exploit" && ticket.parents[0] === incumbent.artifact);
+      !ticket.repairOf && ticket.parents[0] === incumbent.artifact &&
+      (ticket.intent === "exploit" || ticket.target === config.release.endpoint));
     const stagnationExploit = streak >= config.profile.stagnationExploitRounds && !alreadyExploitedIncumbent;
     if (stagnationExploit) {
       forceExploit = true;
@@ -497,7 +502,7 @@ function selectTransition(store, config, state, tx) {
   const id = hash("ticket", [config.contractHash, ordinal]);
   const island = repairing ? pending.island : ordinal % config.profile.islands;
   const intent = isV2
-    ? (repairing ? pending.intent : pair ? "combine" : (forceExploit || arm.role === "reflective_diff") ? "exploit" : "explore")
+    ? (repairing ? pending.intent : pair ? "combine" : arm.role === "reflective_diff" ? "exploit" : "explore")
     : null;
   const parents = repairing ? pending.parents : pair?.parents ??
     (isV2 && forceExploit ? [incumbent.artifact] :
@@ -512,7 +517,7 @@ function selectTransition(store, config, state, tx) {
     reservation: zeroBudget(), reason: null,
     ...(isV2 ? {
       intent,
-      editBudget: repairing ? pending.editBudget : intent === "exploit"
+      editBudget: repairing ? pending.editBudget : intent === "exploit" && arm.role === "reflective_diff"
         ? { maxUnits: config.profile.exploitMaxUnits, maxPatchBytes: config.profile.exploitMaxPatchBytes } : null,
       endpointIncumbent: incumbent.artifact,
       protectedCoords: repairing ? (pending.protectedCoords ?? []) : protectedMetricsFor(config, parent, target),
@@ -549,7 +554,12 @@ function settle(tx, state, ticket, item, arm, receipt, response) {
 function credit(config, state, ticket, candidate, status = null) {
   const proposer = state.dispatches.find(d => d.ticket === ticket.id && d.arm === ticket.arm);
   const researcher = state.dispatches.find(d => d.id === ticket.researchDispatch);
-  if (config.version === 2 && status === "INCOMPLETE") {
+  const evaluated = ticket.artifact ? state.history[ticket.artifact] : null;
+  const infraIncomplete = status === "INCOMPLETE" && (
+    !evaluated || !Number.isSafeInteger(evaluated.scalar) ||
+    /^(?:EVALUATOR_|RUNNER_|PROVIDER_|INTERRUPTED|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(ticket.reason ?? "")
+  );
+  if (config.version === 2 && infraIncomplete) {
     if (proposer) proposer.reward = null;
     if (researcher) researcher.reward = null;
     return;
@@ -742,8 +752,8 @@ export function retryEval(store, input) {
     requireThat(config.version === 2, "RETRY_UNSUPPORTED_VERSION", undefined, 3);
     requireThat(state.phase === "ACTIVE" && !state.activeTicket, "RUN_NOT_ACTIVE", state.phase, 3);
     const ticket = state.tickets[input.ticket];
-    requireThat(ticket && ticket.status === "INCOMPLETE" && /^EVALUATOR_/.test(ticket.reason ?? ""),
-      "UNEXPECTED_TICKET", undefined, 3);
+    requireThat(ticket && ticket.round === state.round && ticket.status === "INCOMPLETE" &&
+      /^EVALUATOR_/.test(ticket.reason ?? ""), "UNEXPECTED_TICKET", undefined, 3);
     const retries = ticket.evalRetries ?? 0;
     requireThat(retries < config.profile.maxEvalRetries, "EVAL_RETRY_EXHAUSTED", undefined, 3);
     const candidate = state.history[ticket.artifact];

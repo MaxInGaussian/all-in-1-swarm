@@ -541,6 +541,27 @@ test("v2 2 consecutive closed nonmaterial rounds trigger bounded endpoint-incumb
   assert.equal(s3.ticket.target, "score");
   assert.deepEqual(s3.ticket.editBudget, { maxUnits: 2, maxPatchBytes: 8192 });
   assert.equal(s3.researchTask, null);
+
+  // Fallback when no reflective_diff arm is ready: anchors on incumbent/endpoint while exempting non-reflective arm from editBudget.
+  const rewriteOnly = fixture(t, {
+    arms: [rewrite],
+    profile: { slots: 1, islands: 1, minRounds: 6, patience: 6, stagnationExploitRounds: 2 },
+  });
+  const w0 = rewriteOnly.select();
+  rewriteOnly.edit(w0, "score 70\nnote stable\n");
+  const wChamp = passPanel(rewriteOnly, rewriteOnly.submit(w0));
+  rewriteOnly.close();
+  for (const sc of [61, 62]) {
+    const ws = rewriteOnly.select();
+    rewriteOnly.edit(ws, `score ${sc}\nguard-fail\n`);
+    rewriteOnly.submit(ws);
+    rewriteOnly.close();
+  }
+  const w3 = rewriteOnly.select();
+  assert.deepEqual(w3.ticket.parents, [wChamp.artifact]);
+  assert.equal(w3.ticket.target, "score");
+  assert.equal(w3.brief.intent, "explore");
+  assert.equal(w3.ticket.editBudget, null);
 });
 
 test("v2 cross-round combine works at slots=1 and multi-unit lessons are marked joint", t => {
