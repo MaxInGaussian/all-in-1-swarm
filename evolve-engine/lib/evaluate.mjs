@@ -392,6 +392,13 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
       candidate: outcome.candidateReceipt, control: outcome.controlReceipt, candidateScore: score, controlScore });
   }
   const vector = record(Object.keys(observations[0].vector).map(id => [id, median(observations.map(x => x.vector[id]))]));
+  const instanceKeys = observations[0]?.instances ? Object.keys(observations[0].instances) : [];
+  const instances = instanceKeys.length
+    ? record(instanceKeys
+      .map(id => [id, observations.map(x => x.instances?.[id]).filter(Number.isSafeInteger)])
+      .filter(([, vals]) => vals.length > 0)
+      .map(([id, vals]) => [id, median(vals)]))
+    : null;
   const effect = differences.length ? median(differences) : null;
   const significant = paired ? signTest(differences,
     purpose === "hidden" ? Math.max(e.minEffect, config.release.minimumGain) : e.minEffect,
@@ -399,72 +406,110 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
   const released = purpose !== "hidden" || (effect > 0 && effect >= config.release.minimumGain);
   const decision = !gates ? "PUBLIC_INVARIANT_FAILED" :
     significant && !significant.passed ? "SIGN_TEST_FAILED" : !released ? "RELEASE_GAIN_FAILED" : "PASS";
-  return { vector, effect, pNumerator: significant?.pNumerator ?? null, pDenominator: significant?.pDenominator ?? null,
+  return { vector, instances, effect, pNumerator: significant?.pNumerator ?? null, pDenominator: significant?.pDenominator ?? null,
     correct: gates, scalar: vector[combinedId(config)], checks, trials, receipts, decision,
     asi: observations.flatMap(item => item.asi) };
 }
 
-export function evaluateBaseline(ctx, candidate) {
+export function evaluateBaseline(ctx, candidate, onProgress = null) {
   const { config } = ctx;
   const e = config.evaluation;
   const seed = hash("screen-seed", [config.seed, 0]);
+  onProgress?.("baseline_screen_start", { cases: e.anchors, split: e.reflection.id });
   const early = screen(ctx, candidate, e.anchors, seed);
   const receipt = early.receipt;
-  if (early.error || !early.results[0].correct) return resultFor(ctx, candidate, {
-    decision: early.error ?? "BASELINE_INCORRECT", receipts: [receipt],
-  });
-  const { asi, ...full } = confirm(ctx, candidate, null, { ticket: "baseline", purpose: "validation",
+  if (early.error || !early.results[0].correct) {
+    onProgress?.("baseline_screen_fail", { error: early.error ?? "BASELINE_INCORRECT" });
+    return resultFor(ctx, candidate, {
+      decision: early.error ?? "BASELINE_INCORRECT", receipts: [receipt],
+    });
+  }
+  onProgress?.("baseline_screen_done", { vector: early.results[0].vector, cases: e.anchors });
+  onProgress?.("baseline_validation_start", { cases: e.validation.cases, split: e.validation.id });
+  const { asi, instances, ...full } = confirm(ctx, candidate, null, { ticket: "baseline", purpose: "validation",
     split: e.validation, endpoint: combinedId(config), paired: false });
+  onProgress?.("baseline_validation_done", { decision: full.decision, scalar: full.scalar, vector: full.vector, cases: e.validation.cases });
   return resultFor(ctx, candidate, { ...full, anchor: anchorVector(early.results[0], e.anchors, e.coords),
     receipts: [receipt, ...full.receipts] });
 }
 
-export function evaluateCandidate(ctx, candidate, parent, control, ticket, novelty, small, retrySlot = "") {
+export function evaluateCandidate(ctx, candidate, parent, control, ticket, novelty, small, retrySlot = "", onProgress = null) {
   const { config } = ctx;
   const e = config.evaluation;
   const seed = hash("screen-seed", [config.seed, ticket.round]);
   const cases = reflectionCases(config, ticket.round);
   const receipts = [];
   const slotOpt = retrySlot ? { slot: retrySlot } : {};
+  const stages = { guard: null, minibatch: null, validation: null };
+  onProgress?.("guard_start", { cases: e.anchors });
   const guard = ctx.invoke([candidate], options(ctx, "guard", e.reflection, e.anchors, seed, slotOpt));
   receipts.push(guard.receipt);
   let asi = guard.results?.[0].asi ?? [];
-  const fail = (decision, fields = {}) => ({ evaluation: resultFor(ctx, candidate, {
-    decision, receipts, ...fields,
-  }), asi });
+  stages.guard = { passed: !guard.error && Boolean(guard.results?.[0]?.correct), checks: guard.results?.[0]?.checks ?? {}, error: guard.error ?? null };
+  const fail = (decision, fields = {}) => {
+    onProgress?.("eval_fail", { decision, stages });
+    return { evaluation: resultFor(ctx, candidate, { decision, receipts, ...fields }), asi, stages };
+  };
   if (guard.error || !guard.results[0].correct) {
     return fail(guard.error ?? "GUARD_INVARIANT_FAILED", guard.failure ? { failure: guard.failure } : {});
   }
+  onProgress?.("parent_screen_start", { cases });
   const reference = screen(ctx, parent, cases, seed, slotOpt);
   receipts.push(reference.receipt);
   if (reference.error || !reference.results[0].correct) {
     return fail(reference.error ?? "PARENT_SCREEN_FAILED", reference.failure ? { failure: reference.failure } : {});
   }
+  const previous = reference.results[0];
+  const cId = combinedId(config);
+  onProgress?.("candidate_screen_start", {
+    cases,
+    parentScalar: Number.isSafeInteger(previous.vector?.[cId]) ? previous.vector[cId] : null,
+  });
   const tested = screen(ctx, candidate, cases, seed, slotOpt);
   receipts.push(tested.receipt);
   if (tested.error) return fail(tested.error, tested.failure ? { failure: tested.failure } : {});
   const observation = tested.results[0];
+  stages.minibatch = {
+    cases,
+    parentVector: previous.vector ?? null,
+    parentScalar: Number.isSafeInteger(previous.vector?.[cId]) ? previous.vector[cId] : null,
+    parentInstances: previous.instances ?? null,
+    candidateVector: observation.vector ?? null,
+    candidateScalar: Number.isSafeInteger(observation.vector?.[cId]) ? observation.vector[cId] : null,
+    candidateInstances: observation.instances ?? null,
+    improved: false,
+  };
   asi = [...asi, ...observation.asi];
   if (!observation.correct) return fail("MINIBATCH_INCORRECT");
   const anchorScores = anchor(ctx, candidate, observation, cases, seed, receipts, retrySlot);
   const fields = { anchor: anchorScores, correct: true, checks: observation.checks };
   if (!postNovelty(anchorScores, novelty.close, config.profile.behaviorMin, small)) return fail("BEHAVIORAL_DUPLICATE", fields);
-  const previous = reference.results[0];
   const improved = Object.entries(observation.vector).some(([id, score]) =>
     owns(previous.vector, id) && score - previous.vector[id] >= config.profile.coordGain);
+  stages.minibatch.improved = improved;
   if (!improved && !small && ticket.ordinal % 4 !== 0) return fail("MINIBATCH_NO_GAIN", fields);
+  onProgress?.("validation_start", { cases: e.validation.cases, minibatch: stages.minibatch });
   const paired = statistical(e);
-  const { asi: fullASI, ...full } = confirm(ctx, candidate, paired ? control : e.rubric ? parent : null, {
+  const { asi: fullASI, instances: fullInstances, ...full } = confirm(ctx, candidate, paired ? control : e.rubric ? parent : null, {
     ticket: ticket.id, purpose: "validation", split: e.validation, endpoint: ticket.target, paired, slot: retrySlot,
   });
+  stages.validation = {
+    cases: e.validation.cases,
+    vector: full.vector ?? null,
+    scalar: Number.isSafeInteger(full.scalar) ? full.scalar : null,
+    instances: fullInstances ?? null,
+    checks: full.checks ?? {},
+    effect: full.effect ?? null,
+  };
+  onProgress?.("validation_done", { decision: full.decision, stages });
   return { evaluation: resultFor(ctx, candidate, { ...full, anchor: anchorScores, endpoint: ticket.target,
     control: (paired ? control : e.rubric ? parent : null)?.artifact ?? null, receipts: [...receipts, ...full.receipts] }),
-  asi: [...asi, ...fullASI] };
+  asi: [...asi, ...fullASI], stages };
 }
 
 export function evaluateRelease(ctx, candidate, baseline) {
   const { config } = ctx;
-  const { asi, ...full } = confirm(ctx, candidate, baseline, { ticket: candidate.ticket, purpose: "hidden",
+  const { asi, instances, ...full } = confirm(ctx, candidate, baseline, { ticket: candidate.ticket, purpose: "hidden",
     split: ctx.inputs.hidden.split, endpoint: config.release.endpoint, paired: statistical(config.evaluation),
     releaseFloors: config.release.floors });
   return resultFor(ctx, candidate, { ...full, endpoint: config.release.endpoint, control: baseline.artifact });

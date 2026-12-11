@@ -182,6 +182,130 @@ function readRegularJsonSafe(realRoot, expectedRelPath) {
   }
 }
 
+function readRegularTextSafe(realRoot, expectedRelPath, maxBytes = 65536) {
+  const targetPath = join(realRoot, expectedRelPath);
+  if (!existsSync(targetPath)) return "";
+  const flags =
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
+  let fd;
+  try {
+    fd = openSync(targetPath, flags);
+    const st = fstatSync(fd);
+    if (!st.isFile()) return "";
+    const pathStat = lstatSync(targetPath);
+    if (pathStat.isSymbolicLink() || !pathStat.isFile() || pathStat.ino !== st.ino || pathStat.dev !== st.dev) {
+      return "";
+    }
+    const realFile = realpathSync(targetPath);
+    if (!isPathInside(realRoot, realFile) || realFile !== targetPath) return "";
+    const raw = readFileSync(fd, "utf8");
+    return raw.length > maxBytes ? raw.slice(-maxBytes) : raw;
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function readLiveProgressSafe(realRoot) {
+  if (!existsSync(join(realRoot, "live_progress.json"))) return null;
+  try {
+    const raw = readRegularJsonSafe(realRoot, "live_progress.json");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const steps = Array.isArray(raw.steps)
+      ? raw.steps.slice(0, 8).map((s) => ({
+          id: String(s?.id || ""),
+          label: String(s?.label || ""),
+          status: String(s?.status || "pending"),
+          startedAtMs: Number.isFinite(s?.startedAtMs) ? s.startedAtMs : 0,
+          durationMs: Number.isFinite(s?.durationMs) ? s.durationMs : null,
+          detail: String(s?.detail || ""),
+        }))
+      : [];
+    const activeProposers = Array.isArray(raw.activeProposers)
+      ? raw.activeProposers.slice(0, 6).map((p) => ({
+          ticket: String(p?.ticket || ""),
+          ordinal: Number(p?.ordinal) || 0,
+          proposer: String(p?.proposer || ""),
+          intent: String(p?.intent || ""),
+          status: String(p?.status || ""),
+          substep: String(p?.substep || ""),
+        }))
+      : [];
+    return {
+      stageGroup: String(raw.stageGroup || "round"),
+      phase: String(raw.phase || "ACTIVE"),
+      round: Number(raw.round) || 0,
+      maxRounds: Number(raw.maxRounds) || 0,
+      updatedAtMs: Number(raw.updatedAtMs) || 0,
+      headline: String(raw.headline || ""),
+      currentStepId: String(raw.currentStepId || ""),
+      currentDetail: String(raw.currentDetail || ""),
+      currentStartedAtMs: Number(raw.currentStartedAtMs) || 0,
+      steps,
+      activeProposers,
+      lastScoreLine: String(raw.lastScoreLine || ""),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function formatCoordScale(q, coord) {
+  if (!Number.isFinite(q)) return "n/a";
+  const lo = Number(coord?.low);
+  const hi = Number(coord?.high);
+  if (!coord || !Number.isFinite(lo) || !Number.isFinite(hi) || hi === lo || (lo === 0 && hi === 1)) {
+    return (q / 1_000_000).toFixed(3);
+  }
+  const frac = q / 1_000_000;
+  const val = coord.direction === "min" ? hi - frac * (hi - lo) : lo + frac * (hi - lo);
+  const hiLabel = Number.isInteger(hi) ? String(hi) : hi.toFixed(1);
+  return `${val.toFixed(2)}/${hiLabel}`;
+}
+
+function projectObjectives(coords, vector) {
+  if (!vector || typeof vector !== "object" || !Array.isArray(coords)) return [];
+  const out = [];
+  for (const coord of coords) {
+    const q = vector[coord.id];
+    if (!Number.isFinite(q)) continue;
+    out.push({ id: coord.id, q, display: formatCoordScale(q, coord) });
+  }
+  return out;
+}
+
+function buildCandidateTags(archive, tickets, history) {
+  const tags = new Map();
+  if (archive?.baseline) tags.set(archive.baseline, "C0");
+  let idx = 1;
+  const ordered = Object.values(tickets || {}).sort((a, b) => (a?.ordinal || 0) - (b?.ordinal || 0));
+  for (const t of ordered) {
+    if (t?.artifact && !tags.has(t.artifact)) tags.set(t.artifact, `C${idx++}`);
+  }
+  for (const id of Object.keys(history || {}).sort(compareUtf8)) {
+    if (!tags.has(id)) tags.set(id, `C${idx++}`);
+  }
+  return tags;
+}
+
+function proposerLabelFor(state, ticket) {
+  const dispatches = Array.isArray(state?.dispatches) ? state.dispatches : [];
+  const readiness = Array.isArray(state?.readiness) ? state.readiness : [];
+  const d = dispatches.find((item) => item?.ticket === ticket?.id && item?.arm === ticket?.arm);
+  const arm = d
+    ? readiness.find((r) => r?.epoch === d.epoch)?.arms?.find((a) => a?.id === d.arm)
+    : null;
+  if (!arm) return "";
+  return arm.model || arm.principal || arm.provider || "";
+}
+
 /**
  * Compute disputed rules across the last 2 rounds matching `evolve-engine/lib/verify.mjs:splitRound()`.
  */
@@ -287,47 +411,172 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
     return { ok: false, pending: false, integrityError: "UNSAFE_STATE_DIRECTORY", snapshot: null };
   }
 
-  if (!existsSync(loc.projectDir)) {
-    return { ok: false, pending: true, integrityError: null, snapshot: null };
-  }
-  let realProjectDir;
-  try {
-    const projLst = lstatSync(loc.projectDir);
-    if (projLst.isSymbolicLink() || !projLst.isDirectory()) {
+  let realProjectDir = "";
+  let realRunDir = "";
+  let expectedConfigRepo = loc.realRepo;
+  const realStateRoot = existsSync(loc.realStateRoot) ? realpathSync(loc.realStateRoot) : loc.realStateRoot;
+
+  if (existsSync(loc.projectDir)) {
+    try {
+      const projLst = lstatSync(loc.projectDir);
+      if (projLst.isSymbolicLink() || !projLst.isDirectory()) {
+        return { ok: false, pending: false, integrityError: "UNSAFE_PROJECT_DIRECTORY", snapshot: null };
+      }
+      realProjectDir = realpathSync(loc.projectDir);
+      if (realProjectDir !== join(realStateRoot, loc.repoHash)) {
+        return { ok: false, pending: false, integrityError: "UNSAFE_PROJECT_DIRECTORY", snapshot: null };
+      }
+    } catch {
       return { ok: false, pending: false, integrityError: "UNSAFE_PROJECT_DIRECTORY", snapshot: null };
     }
-    const realStateRoot = realpathSync(loc.realStateRoot);
-    realProjectDir = realpathSync(loc.projectDir);
-    if (realProjectDir !== join(realStateRoot, loc.repoHash)) {
-      return { ok: false, pending: false, integrityError: "UNSAFE_PROJECT_DIRECTORY", snapshot: null };
+    const candidateRunDir = join(realProjectDir, runId);
+    if (existsSync(candidateRunDir)) {
+      try {
+        const runLst = lstatSync(candidateRunDir);
+        if (runLst.isSymbolicLink() || !runLst.isDirectory()) {
+          return { ok: false, pending: false, integrityError: "UNSAFE_RUN_DIRECTORY", snapshot: null };
+        }
+        realRunDir = realpathSync(candidateRunDir);
+        if (realRunDir !== join(realProjectDir, runId)) {
+          return { ok: false, pending: false, integrityError: "UNSAFE_RUN_DIRECTORY", snapshot: null };
+        }
+      } catch {
+        return { ok: false, pending: true, integrityError: null, snapshot: null };
+      }
     }
-  } catch {
-    return { ok: false, pending: false, integrityError: "UNSAFE_PROJECT_DIRECTORY", snapshot: null };
   }
 
-  const runDir = join(realProjectDir, runId);
-  if (!existsSync(runDir)) {
-    return { ok: false, pending: true, integrityError: null, snapshot: null };
+  // Fallback for runs initialized in a child repo (e.g. session cwd `/Projects`, engine `--repo /Projects/subrepo`):
+  // safely scan non-symlinked `<stateRoot>/<64-hex>/<runId>` where `config.repo` is strictly inside `loc.realRepo`.
+  if (!realRunDir && existsSync(realStateRoot)) {
+    try {
+      for (const entry of readdirSync(realStateRoot)) {
+        if (!isHash(entry)) continue;
+        const projPath = join(realStateRoot, entry);
+        const projLst = lstatSync(projPath);
+        if (projLst.isSymbolicLink() || !projLst.isDirectory()) continue;
+        const candRun = join(projPath, runId);
+        if (!existsSync(candRun)) continue;
+        const runLst = lstatSync(candRun);
+        if (runLst.isSymbolicLink() || !runLst.isDirectory()) continue;
+        const resolvedCand = realpathSync(candRun);
+        if (resolvedCand !== join(realpathSync(projPath), runId)) continue;
+        if (!existsSync(join(resolvedCand, "config.json"))) continue;
+        try {
+          const cfg = readRegularJsonSafe(resolvedCand, "config.json");
+          if (
+            cfg &&
+            cfg.runId === runId &&
+            typeof cfg.repo === "string" &&
+            isPathInside(loc.realRepo, cfg.repo) &&
+            engineHash("repo", cfg.repo) === entry
+          ) {
+            realRunDir = resolvedCand;
+            expectedConfigRepo = cfg.repo;
+            break;
+          }
+        } catch {
+          // ignore unreadable sibling
+        }
+      }
+    } catch {
+      // ignore scan error
+    }
   }
 
-  let realRunDir;
-  try {
-    const runLst = lstatSync(runDir);
-    if (runLst.isSymbolicLink() || !runLst.isDirectory()) {
-      return { ok: false, pending: false, integrityError: "UNSAFE_RUN_DIRECTORY", snapshot: null };
-    }
-    realRunDir = realpathSync(runDir);
-    if (realRunDir !== join(realProjectDir, runId)) {
-      return { ok: false, pending: false, integrityError: "UNSAFE_RUN_DIRECTORY", snapshot: null };
-    }
-  } catch {
+  if (!realRunDir) {
     return { ok: false, pending: true, integrityError: null, snapshot: null };
   }
+  const runDir = realRunDir;
 
   const configPath = join(realRunDir, "config.json");
   const statePath = join(realRunDir, "state.json");
-  if (!existsSync(configPath) || !existsSync(statePath)) {
+  if (!existsSync(configPath)) {
     return { ok: false, pending: true, integrityError: null, snapshot: null };
+  }
+
+  // Pre-init live progress: `config.json` and `live_progress.json` exist while `init` evaluates baseline
+  // (before `state.json` is committed). Surface a safe public INITIALIZING snapshot for live cards!
+  if (!existsSync(statePath)) {
+    const liveProgress = readLiveProgressSafe(realRunDir);
+    if (!liveProgress) {
+      return { ok: false, pending: true, integrityError: null, snapshot: null };
+    }
+    let initConfig;
+    try {
+      initConfig = readRegularJsonSafe(realRunDir, "config.json");
+    } catch {
+      return { ok: false, pending: true, integrityError: null, snapshot: null };
+    }
+    if (
+      !initConfig ||
+      typeof initConfig !== "object" ||
+      ![1, 2].includes(initConfig.version) ||
+      initConfig.runId !== runId ||
+      initConfig.repo !== expectedConfigRepo ||
+      !VALID_EVOLVE_MODES.has(initConfig.mode) ||
+      !isHash(initConfig.contractHash)
+    ) {
+      return { ok: false, pending: true, integrityError: null, snapshot: null };
+    }
+    const coords = Array.isArray(initConfig.evaluation?.coords) ? initConfig.evaluation.coords : [];
+    const combinedCoord = coords.find((c) => c?.source === "combined")?.id || "combined";
+    const endpoint = initConfig.release?.endpoint || combinedCoord;
+    const limits = {
+      rounds: Number(initConfig.limits?.rounds) || 0,
+      attempts: Number(initConfig.limits?.attempts) || 0,
+      evalCalls: Number(initConfig.limits?.evalCalls) || 0,
+      dispatches: Number(initConfig.limits?.dispatches) || 0,
+      money: Number(initConfig.limits?.money) || 0,
+      activeMs: Number(initConfig.limits?.activeMs) || 0,
+      currency: String(initConfig.limits?.currency || "USD"),
+    };
+    return {
+      ok: true,
+      pending: false,
+      integrityError: null,
+      snapshot: {
+        runId: initConfig.runId,
+        mode: initConfig.mode,
+        goal: String(initConfig.goal || ""),
+        repoLabel: basename(expectedConfigRepo),
+        contractHash: initConfig.contractHash,
+        phase: "INITIALIZING",
+        reason: null,
+        rev: -1,
+        stateMtimeMs: liveProgress.updatedAtMs || 0,
+        round: 0,
+        completedRounds: 0,
+        maxRounds: limits.rounds,
+        attempts: 0,
+        maxAttempts: limits.attempts,
+        tier: String(initConfig.evaluation?.tier || "deterministic"),
+        endpoint,
+        combinedId: combinedCoord,
+        baseline: { artifact: "", admitted: false, scalar: 0, endpointScore: 0, objectives: [] },
+        best: { artifact: "", tag: "C0", scalar: 0, endpointScore: 0, objectives: [], hv: 0 },
+        frontierCount: 0,
+        frontierTags: [],
+        totalAdmitted: 0,
+        totalTickets: 0,
+        totalVetoed: 0,
+        rounds: [],
+        activeTicket: null,
+        activeTickets: [],
+        recentGepaLines: [],
+        liveProgress,
+        missingEvidence: null,
+        disputedRules: [],
+        splitStreak: 0,
+        usage: { evalCalls: 0, dispatches: 0, money: 0, activeMs: 0 },
+        limits,
+        budgetPct: 0,
+        finalist: null,
+        topLessons: [],
+        applied: null,
+        hasPendingApplyJournal: false,
+      },
+    };
   }
 
   let config;
@@ -359,7 +608,7 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
     ![1, 2].includes(config.version) ||
     state.version !== config.version ||
     config.runId !== runId ||
-    config.repo !== loc.realRepo ||
+    config.repo !== expectedConfigRepo ||
     !VALID_EVOLVE_MODES.has(config.mode) ||
     !VALID_EVOLVE_PHASES.has(state.phase) ||
     !isHash(config.contractHash) ||
@@ -393,12 +642,18 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
     : baselineScalar;
 
   const admittedIds = Array.isArray(archive.admitted) ? archive.admitted : [];
+  const candidateTags = buildCandidateTags(archive, tickets, history);
+  const dispatches = Array.isArray(state.dispatches) ? state.dispatches : [];
   let bestScalar = baselineScalar;
   let bestEndpoint = baselineEndpoint;
+  let bestRec = baselineRec;
   for (const id of admittedIds) {
     const rec = history[id];
     if (!rec) continue;
-    if (Number.isFinite(rec.scalar) && rec.scalar > bestScalar) bestScalar = rec.scalar;
+    if (Number.isFinite(rec.scalar) && rec.scalar > bestScalar) {
+      bestScalar = rec.scalar;
+      bestRec = rec;
+    }
     const ep = rec.vector?.[endpoint];
     if (Number.isFinite(ep) && ep > bestEndpoint) bestEndpoint = ep;
   }
@@ -414,22 +669,53 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
     let incompleteCount = 0;
     let topAdmitted = null;
     const vetoReasons = [];
+    const ticketDetails = [];
 
     for (const tid of rTicketIds) {
       const t = tickets[tid];
       if (!t) continue;
+      const cand = t.artifact ? history[t.artifact] : null;
+      const parentId = Array.isArray(t.parents) && t.parents.length ? t.parents[0] : baselineArtifact;
+      const parentRec = parentId ? history[parentId] || baselineRec : baselineRec;
+      const parentScalar = Number.isFinite(parentRec?.scalar) ? parentRec.scalar : baselineScalar;
+      const candScalar = Number.isFinite(cand?.scalar) ? cand.scalar : null;
+      const researchIds = new Set([
+        ...(t.researchDispatch ? [t.researchDispatch] : []),
+        ...(Array.isArray(t.researchDispatches) ? t.researchDispatches : []),
+      ]);
+      const researchCount = dispatches.filter((d) => researchIds.has(d?.id) && Boolean(d?.card)).length;
+      const ticketVotes = ledger
+        .filter((v) => v?.ticket === tid)
+        .map((v) => ({ seat: v.seat, verdict: v.verdict }));
+      ticketDetails.push({
+        ticket: tid,
+        ordinal: Number(t.ordinal) || 0,
+        proposer: proposerLabelFor(state, t),
+        intent: String(t.intent || (t.ancestor ? "combine" : "evolve")),
+        parentTag: candidateTags.get(parentId) || "C0",
+        candidateTag: t.artifact ? candidateTags.get(t.artifact) || t.artifact.slice(0, 6) : "—",
+        parentScalar,
+        scalar: candScalar,
+        deltaParent: candScalar !== null ? candScalar - parentScalar : null,
+        status: t.status || "UNKNOWN",
+        reason: t.reason || null,
+        objectives: cand?.vector ? projectObjectives(coords, cand.vector) : [],
+        researchCount,
+        votes: ticketVotes,
+      });
       if (t.status === "ADMITTED") {
         admittedCount += 1;
-        const cand = t.artifact ? history[t.artifact] : null;
         if (cand && (!topAdmitted || (cand.scalar ?? -1) > (topAdmitted.scalar ?? -1))) {
           topAdmitted = {
             artifact: cand.artifact,
+            tag: candidateTags.get(cand.artifact) || cand.artifact.slice(0, 8),
             scalar: Number.isFinite(cand.scalar) ? cand.scalar : 0,
             endpointScore: Number.isFinite(cand.vector?.[endpoint])
               ? cand.vector[endpoint]
               : Number.isFinite(cand.scalar)
                 ? cand.scalar
                 : 0,
+            objectives: cand.vector ? projectObjectives(coords, cand.vector) : [],
             hypothesis: String(t.hypothesis || "").trim(),
             units: Array.isArray(cand.units) ? cand.units : [],
             changedBytes: Number(cand.changedBytes) || 0,
@@ -473,12 +759,35 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
       vetoedCount,
       incompleteCount,
       topAdmitted,
+      ticketDetails,
       vetoReasons: [...new Set(vetoReasons)].slice(0, 3),
     });
     prevBest = rBest;
   }
 
-  const activeTicketRaw = state.activeTicket ? tickets[state.activeTicket] || null : null;
+  const activeIds = Array.isArray(state.activeTickets) && state.activeTickets.length
+    ? state.activeTickets.filter((id) => Boolean(tickets[id]))
+    : state.activeTicket && tickets[state.activeTicket]
+      ? [state.activeTicket]
+      : [];
+  const activeTicketRaw = activeIds.length ? tickets[activeIds[0]] || null : null;
+  const activeTickets = activeIds.map((id) => {
+    const t = tickets[id];
+    return {
+      id: t.id,
+      ordinal: t.ordinal,
+      status: t.status,
+      proposer: proposerLabelFor(state, t),
+      intent: String(t.intent || ""),
+      target: t.target || "",
+    };
+  });
+  const recentGepaLines = readRegularTextSafe(realRunDir, "progress.log")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(-4);
+  const liveProgress = readLiveProgressSafe(realRunDir);
   const activeTicket = activeTicketRaw
     ? {
         id: activeTicketRaw.id,
@@ -599,7 +908,7 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
     runId: config.runId,
     mode: config.mode,
     goal: String(config.goal || ""),
-    repoLabel: basename(loc.realRepo),
+    repoLabel: basename(expectedConfigRepo),
     contractHash: config.contractHash,
     phase: state.phase,
     reason: state.reason || null,
@@ -618,18 +927,28 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
       admitted: baselineRec?.status === "ADMITTED",
       scalar: baselineScalar,
       endpointScore: baselineEndpoint,
+      objectives: baselineRec?.vector ? projectObjectives(coords, baselineRec.vector) : [],
     },
     best: {
+      artifact: bestRec?.artifact || baselineArtifact,
+      tag: candidateTags.get(bestRec?.artifact || baselineArtifact) || "C0",
       scalar: bestScalar,
       endpointScore: bestEndpoint,
+      objectives: bestRec?.vector ? projectObjectives(coords, bestRec.vector) : [],
       hv: rounds.length > 0 ? rounds[rounds.length - 1].hv : 0,
     },
     frontierCount: Array.isArray(archive.front) ? archive.front.length : 0,
+    frontierTags: Array.isArray(archive.front)
+      ? archive.front.map((id) => candidateTags.get(id) || id.slice(0, 6))
+      : [],
     totalAdmitted,
     totalTickets,
     totalVetoed,
     rounds,
     activeTicket,
+    activeTickets,
+    recentGepaLines,
+    liveProgress,
     missingEvidence,
     disputedRules,
     splitStreak: Number(state.splitStreak) || 0,
@@ -864,7 +1183,7 @@ export class EvolveWatcher {
     // Detect rev rollback against BOTH local watermark AND persisted StateStore floor!
     const persistedMinRev = this.getMinRev ? Number(this.getMinRev()) : -1;
     const minRev = Math.max(this.watermark.lastRev, Number.isFinite(persistedMinRev) ? persistedMinRev : -1);
-    if (minRev >= 0 && snap.rev < minRev) {
+    if (snap.phase !== "INITIALIZING" && minRev >= 0 && snap.rev < minRev) {
       this.onError(
         new Error(
           `Evolve state rev rollback detected for ${this.runId} (saw rev ${snap.rev} < floor ${minRev}).`
@@ -875,11 +1194,11 @@ export class EvolveWatcher {
 
     this.lastGoodSnapshot = snap;
     // Clear terminal phase watermark if a resumed run returns to a non-terminal phase (e.g. STOPPED -> ACTIVE -> STOPPED).
-    if (!TERMINAL_EVOLVE_PHASES.has(snap.phase) && this.watermark.lastPhaseNotified) {
+    if (snap.phase !== "INITIALIZING" && !TERMINAL_EVOLVE_PHASES.has(snap.phase) && this.watermark.lastPhaseNotified) {
       this.watermark.lastPhaseNotified = "";
       this.#emitWatermark();
     }
-    const sig = `${snap.rev}:${snap.phase}:${snap.completedRounds}:${snap.activeTicket?.id || ""}:${snap.activeTicket?.status || ""}`;
+    const sig = `${snap.rev}:${snap.phase}:${snap.completedRounds}:${snap.activeTicket?.id || ""}:${snap.activeTicket?.status || ""}:${snap.liveProgress?.updatedAtMs || 0}:${snap.liveProgress?.currentStepId || ""}:${snap.liveProgress?.currentDetail || ""}`;
     if (sig !== this.lastSeenSig) {
       this.lastSeenSig = sig;
       try {
@@ -887,6 +1206,11 @@ export class EvolveWatcher {
       } catch (err) {
         this.onError(err);
       }
+    }
+
+    if (snap.phase === "INITIALIZING") {
+      await this.#notifyDrainComplete(snap, false);
+      return;
     }
 
     if (!ignoreBackoff && Date.now() < this.deliveryBackoffUntil) {

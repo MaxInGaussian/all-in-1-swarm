@@ -4,26 +4,31 @@ import path from "node:path";
 import { EngineError, canonical, isHash, isRecord, parseJSON, requireThat } from "./canonical.mjs";
 import { ambiguity } from "./contract.mjs";
 import {
-  apply, closeRound, exportReport, init, openRun, resume, retryEval, selectTicket, status, stop, submit, verifyEval, vote,
+  apply, closeRound, exportReport, init, openRun, requestResearch, resume, retryEval, runLog,
+  selectBatch, selectTicket, status, stop, submit, verifyEval, vote,
 } from "./machine.mjs";
 import { materialize, outsideRepo } from "./snapshot.mjs";
 
 const transitions = new Map(Object.entries({
-  select: selectTicket, submit, "retry-eval": retryEval, "verify-eval": verifyEval, vote, "close-round": closeRound, resume, stop, apply,
+  select: selectTicket, "select-batch": selectBatch, "request-research": requestResearch,
+  submit, "retry-eval": retryEval, "verify-eval": verifyEval, vote, "close-round": closeRound, resume, stop, apply,
   "record-research": (store, input) => {
     requireThat(Object.hasOwn(input, "card"), "MISSING_RESEARCH_CARD");
     return submit(store, input);
   },
 }));
-const commands = new Set(["init", "status", ...transitions.keys(), "report", "materialize", "ambiguity"]);
-const options = new Map([["--repo", "repo"], ["--run", "run"], ["--state-dir", "stateDir"], ["--input", "input"]]);
+const commands = new Set(["init", "status", "log", ...transitions.keys(), "report", "materialize", "ambiguity"]);
+const options = new Map([["--repo", "repo"], ["--run", "run"], ["--state-dir", "stateDir"], ["--input", "input"], ["--tail", "tail"]]);
 
 const help = `Usage: all-in-1-swarm-evolve <command> [options]
 
 Commands
   init             Freeze the baseline and evaluate it
   status           Show phase, budgets and outstanding evidence
-  select           Select the next ticket and seed its workspace
+  log              Show GEPA-style per-step score and Pareto trajectory log
+  select           Select the next ticket and seed its workspace (pass parallel:true for concurrent slots)
+  select-batch     Select multiple parallel tickets (up to profile.slots) for heterogeneous proposers
+  request-research Attach an on-demand native @web-researcher dispatch to any selected ticket
   record-research  Record a signed research card for a selected ticket
   submit           Import a proposal and run public evaluation
   retry-eval       Retry public evaluation once after a v2 evaluator process failure
@@ -42,6 +47,7 @@ Options
   --state-dir PATH  State root outside the repository
   --run ID          Select or name a run
   --input FILE      Read a JSON file. Use - for stdin. Input commands also accept piped JSON.
+  --tail N          Show only the last N events for the log command
   --json            Emit one JSON result or error on stdout
   --help, -h        Show this help
 
@@ -123,6 +129,12 @@ function execute(flags, stdin) {
     requireThat(source === undefined, "USAGE", `${command} takes no input`);
     return (command === "status" ? status : exportReport)(openRun(flags));
   }
+  if (command === "log") {
+    requireThat(source === undefined, "USAGE", "log takes no input");
+    const tail = flags.tail !== undefined ? Number(flags.tail) : 0;
+    requireThat(Number.isSafeInteger(tail) && tail >= 0, "USAGE", "Invalid --tail value");
+    return runLog(openRun(flags), { tail });
+  }
   const input = readInput(source, stdin, command === "materialize");
   if (command === "ambiguity") return ambiguity(Array.isArray(input) ? input : input?.interview);
   requireThat(isRecord(input), "INPUT_REQUIRED", `${command} requires a JSON object`);
@@ -132,6 +144,9 @@ function execute(flags, stdin) {
 }
 
 function human(result) {
+  if (typeof result?.progressText === "string" && Array.isArray(result?.events)) {
+    return result.progressText || "(no log events yet)";
+  }
   return Object.entries(result).map(([key, field]) =>
     `${key}: ${typeof field === "object" && field !== null ? JSON.stringify(field, null, 2) : field}`).join("\n");
 }

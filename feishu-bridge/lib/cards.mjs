@@ -306,6 +306,106 @@ function formatRosterLines(members = {}) {
   return lines.join("\n");
 }
 
+function formatStepMs(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return formatDuration(Math.floor(ms / 1000));
+}
+
+function buildEvolvePipelinePanel(evolve, { status = "running", nowMs = Date.now() } = {}) {
+  const modeLabel = evolve.mode === "optimize" ? "Optimize" : "Evolve";
+  const runShort = truncateUtf8(String(evolve.runId || ""), 18);
+  const lp = evolve.liveProgress && typeof evolve.liveProgress === "object" ? evolve.liveProgress : null;
+  const isInit = evolve.phase === "INITIALIZING" || lp?.stageGroup === "init";
+  const roundLabel = isInit
+    ? "Baseline Init"
+    : evolve.maxRounds
+      ? `Round ${(evolve.round ?? evolve.completedRounds ?? 0) + (lp?.currentStepId === "done" ? 0 : 1)}/${evolve.maxRounds}`
+      : `Round ${(evolve.round ?? evolve.completedRounds ?? 0) + 1}`;
+
+  const hasBaseline = Boolean(evolve.baseline?.admitted);
+  const scoreBadge = hasBaseline
+    ? ` · Best **${evolve.best?.tag || "C0"}** ${formatEvolveScore(evolve.best?.scalar ?? 0)} (${formatEvolveDelta((evolve.best?.scalar ?? 0) - (evolve.baseline?.scalar ?? 0))})`
+    : "";
+
+  const headerTitle = `🧬 **${modeLabel} Pipeline** · ${roundLabel} (\`${runShort}\`)${scoreBadge}`;
+
+  const bodyLines = [];
+  if (lp && Array.isArray(lp.steps) && lp.steps.length > 0) {
+    lp.steps.forEach((step, idx) => {
+      const icon =
+        step.status === "done"
+          ? "✅"
+          : step.status === "in_progress"
+            ? "🔄"
+            : step.status === "failed"
+              ? "❌"
+              : "⬜";
+      let timePart = "";
+      if (step.status === "done" && step.durationMs !== null && step.durationMs !== undefined) {
+        timePart = ` · ${formatStepMs(step.durationMs)}`;
+      } else if (step.status === "in_progress" && step.startedAtMs > 0) {
+        timePart = ` · ${formatStepMs(Math.max(0, nowMs - step.startedAtMs))}`;
+      }
+      const label = step.status === "in_progress" ? `**${truncateUtf8(step.label, 48)}**` : truncateUtf8(step.label, 48);
+      const detail = step.detail ? ` — ${truncateUtf8(step.detail, 96)}` : "";
+      bodyLines.push(`${icon} **${idx + 1}.** ${label}${detail}${timePart}`);
+    });
+    if (Array.isArray(lp.activeProposers) && lp.activeProposers.length > 0) {
+      const pList = lp.activeProposers
+        .slice(0, 4)
+        .map((p) => `\`#${p.ordinal} ${truncateUtf8(p.proposer, 22)}\` (${p.intent || p.status})`)
+        .join(" · ");
+      bodyLines.push(`⚡ **Active Proposers:** ${pList}`);
+    }
+    if (lp.lastScoreLine) {
+      bodyLines.push(`📊 ${truncateUtf8(lp.lastScoreLine, 140)}`);
+    }
+  } else {
+    // Fallback structured view for legacy runs without live_progress.json
+    const ticketPart =
+      Array.isArray(evolve.activeTickets) && evolve.activeTickets.length > 1
+        ? ` · ${evolve.activeTickets.length} parallel proposers`
+        : evolve.activeTicket
+          ? ` · Ticket #${evolve.activeTicket.ordinal + 1} (${evolve.activeTicket.status})`
+          : "";
+    bodyLines.push(
+      `**Phase:** \`${evolve.phase || "ACTIVE"}\` · Admitted: ${evolve.totalAdmitted || 0} · Frontier: ${evolve.frontierCount || 0}${ticketPart}`
+    );
+    if (Array.isArray(evolve.best?.objectives) && evolve.best.objectives.length > 1) {
+      bodyLines.push(
+        `📊 **Objectives:** ${evolve.best.objectives.map((o) => `${o.id}=\`${o.display}\``).join(" · ")}`
+      );
+    }
+  }
+
+  return {
+    tag: "collapsible_panel",
+    expanded: status === "running" || status === "blocked",
+    padding: "8px 12px 8px 12px",
+    vertical_spacing: "4px",
+    border: {
+      color: isInit ? "wathet" : "indigo",
+      corner_radius: "8px",
+    },
+    header: {
+      title: {
+        tag: "markdown",
+        content: truncateUtf8(headerTitle, 180),
+      },
+      background_color: isInit ? "wathet" : "indigo",
+      padding: "6px 10px 6px 10px",
+      vertical_align: "center",
+    },
+    elements: [
+      {
+        tag: "markdown",
+        content: bodyLines.join("\n"),
+      },
+    ],
+  };
+}
+
 export function buildDashboardCard({
   status = "running",
   title = "",
@@ -313,6 +413,7 @@ export function buildDashboardCard({
   conversationId = "",
   cwd = "",
   elapsedSec = 0,
+  nowMs = Date.now(),
   members = {},
   latestEntry = null,
   evolve = null,
@@ -388,6 +489,10 @@ export function buildDashboardCard({
     });
   }
 
+  if (evolve && typeof evolve === "object") {
+    elements.push(buildEvolvePipelinePanel(evolve, { status, nowMs }));
+  }
+
   if (hasActivity && Array.isArray(activity.lines) && activity.lines.length > 0) {
     const panelLines = [];
     if (activity.hiddenEarlierCount > 0) {
@@ -419,24 +524,6 @@ export function buildDashboardCard({
           content: panelLines.join("\n"),
         },
       ],
-    });
-  }
-
-  if (evolve && typeof evolve === "object") {
-    const modeLabel = evolve.mode === "optimize" ? "Optimize" : "Evolve";
-    const runShort = truncateUtf8(String(evolve.runId || ""), 20);
-    const roundStr = evolve.maxRounds
-      ? `R${evolve.completedRounds || 0}/${evolve.maxRounds}`
-      : `R${evolve.completedRounds || 0}`;
-    const bestStr = formatEvolveScore(evolve.best?.scalar ?? 0);
-    const deltaVal = (evolve.best?.scalar ?? 0) - (evolve.baseline?.scalar ?? 0);
-    const deltaStr = formatEvolveDelta(deltaVal);
-    const ticketPart = evolve.activeTicket
-      ? ` · Ticket #${evolve.activeTicket.ordinal} (${evolve.activeTicket.status})`
-      : "";
-    elements.push({
-      tag: "markdown",
-      content: `🧬 **${modeLabel}** \`${runShort}\` · **${evolve.phase || "ACTIVE"}** · ${roundStr}\nScore: **${bestStr}** (${deltaStr}) · Admitted: ${evolve.totalAdmitted || 0}${ticketPart}`,
     });
   }
 
@@ -858,6 +945,112 @@ export function formatEvolveScore(qValue) {
   return (n / 1_000_000).toFixed(3);
 }
 
+const ABS_PATH_RE = /(?:~\/|\/(?:Users|home|var|tmp|opt|etc|private)\/)[^\s，。、；：,;!?"'()（）【】[\]<>]+/g;
+const WIN_PATH_RE = /[A-Za-z]:\\[^\s，。、；：,;!?"'()（）【】[\]<>]+/g;
+const URL_RE = /https?:\/\/[^\s，。、；：,;!?"'()（）【】[\]<>]+/g;
+const BOILERPLATE_PATH_NAME_RE =
+  /^(?:evolve_config_template\.json|config\.json|init_payload[^/]*\.json|eval_adapter\.py|run_eval\.sh|SKILL\.md|README(?:\.zh-CN)?\.md|package\.json)$/i;
+
+function extractProjectHint(paths) {
+  for (let i = paths.length - 1; i >= 0; i -= 1) {
+    const segs = paths[i].replace(/\\/g, "/").split("/").filter(Boolean);
+    const last = segs[segs.length - 1] || "";
+    if (!last) continue;
+    if (!BOILERPLATE_PATH_NAME_RE.test(last) && !/\.[a-z0-9]{1,5}$/i.test(last)) {
+      return last;
+    }
+    const parent = segs[segs.length - 2] || "";
+    if (parent && !/^(?:assets|config|scripts|lib|src|bin|evolve|private|Projects|Research)$/i.test(parent)) {
+      return parent;
+    }
+  }
+  return "";
+}
+
+/**
+ * Distills a long/path-heavy prompt into a crisp single-line Feishu card title
+ * instead of slicing raw `/Users/...` filesystem paths.
+ */
+export function summarizeDisplayTitle(rawText, { prefix = "", fallback = "", maxChars = 48 } = {}) {
+  const original = String(rawText ?? "").trim();
+  const safePrefix = String(prefix ?? "").trim();
+  if (!original) {
+    const fb = String(fallback || "").trim();
+    return safePrefix ? (fb ? `${safePrefix}: ${fb}` : safePrefix) : fb || "all-in-1-swarm";
+  }
+
+  // Strip leading slash commands and extract/remove raw paths & URLs BEFORE stripping markdown symbols
+  const foundPaths = [];
+  const collectPath = (m) => {
+    foundPaths.push(m);
+    return " ";
+  };
+  let text = original
+    .replace(/^\/all-in-1-swarm(?:-(?:evolve|optimize))?\b\s*/i, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(ABS_PATH_RE, collectPath)
+    .replace(WIN_PATH_RE, collectPath)
+    .replace(URL_RE, " ")
+    .replace(/[`*#>]+/g, " ");
+
+  // Take the first meaningful non-header paragraph/line before detailed numbered sections (【1. ...】 / 1. ...)
+  const firstParagraph =
+    text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0 && !/^【/.test(l)) || text;
+
+  // Clean up orphaned prepositions/connectors left behind after removing file paths
+  let cleaned = firstParagraph
+    .replace(/\s+/g, " ")
+    .replace(
+      /(?:基于|使用|根据|按照|针对|在)\s*(?:(?:和|与|及|、)\s*(?:隔离基线|基线目录|基线仓库|隔离仓库|模板|配置|文件|目录|项目|仓库)?\s*)*/g,
+      " "
+    )
+    .replace(/^(?:基于|使用|根据|按照|针对|在|对|把|将|请|帮我|我想|我需要|需要|和|与|及|隔离基线|基线目录|模板|配置|文件)\s*/g, "")
+    .replace(/\b(?:in|at|from|of|on|using|under)\s+(?=(?:without|with|to|for|and|by|on|in|,|\.|;|$))/gi, "")
+    .replace(/^(?:and|with|using|from|in|on|for|based on|please)\s+/i, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[，。、；：,:;\-·\s]+/, "")
+    .trim();
+
+  // Trim trailing procedural clauses ("，按以下...", "，无需反复追问...", "，直接通过...")
+  cleaned = cleaned
+    .replace(/[，,;；]\s*(?:按以下|按照以下|无需|不用|直接通过|不要反复|并按|并在|同时把|然后).*$/, "")
+    .replace(/[：:]\s*$/, "")
+    .trim();
+
+  // If the prefix already says "Evolve" / "Optimize", avoid redundant leading "Evolve " / "Optimize "
+  if (safePrefix) {
+    const escaped = safePrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    cleaned = cleaned.replace(new RegExp(`^${escaped}[:：\\s-]+`, "i"), "").trim();
+  }
+
+  const projectHint = extractProjectHint(foundPaths);
+  if (!cleaned) {
+    cleaned = projectHint || String(fallback || "").trim() || original.replace(/\s+/g, " ");
+  } else if (
+    projectHint &&
+    !cleaned.toLowerCase().includes(projectHint.toLowerCase()) &&
+    cleaned.length + projectHint.length + 3 <= maxChars
+  ) {
+    cleaned = `${projectHint} · ${cleaned}`;
+  }
+
+  // Soft-truncate at natural clause/word boundary to fit cleanly in mobile card headers
+  const chars = [...cleaned];
+  if (chars.length > maxChars) {
+    let cut = chars.slice(0, maxChars - 1).join("");
+    const lastSpace = cut.lastIndexOf(" ");
+    if (lastSpace >= Math.floor(maxChars * 0.6) && /[A-Za-z0-9]/.test(cut[cut.length - 1])) {
+      cut = cut.slice(0, lastSpace);
+    }
+    cleaned = `${cut.replace(/[，。、；：,:;\-·\s]+$/, "")}…`;
+  }
+
+  return safePrefix ? `${safePrefix}: ${cleaned}` : cleaned;
+}
+
 export function formatEvolveDelta(qDelta) {
   const n = Number(qDelta);
   if (!Number.isFinite(n) || n === 0) return "±0.000";
@@ -906,6 +1099,9 @@ export function buildEvolveStartCard(snap, { maxCardBytes = DEFAULT_MAX_CARD_BYT
   const endpointLine = showEndpoint
     ? ` · Endpoint (\`${snap.endpoint}\`): **${formatEvolveScore(snap.baseline?.endpointScore ?? 0)}**`
     : "";
+  const baseObjLine = Array.isArray(snap.baseline?.objectives) && snap.baseline.objectives.length > 1
+    ? `\n**Objectives:** ${snap.baseline.objectives.map((o) => `${o.id}=\`${o.display}\``).join(" · ")}`
+    : "";
 
   const elements = [
     {
@@ -915,7 +1111,7 @@ export function buildEvolveStartCard(snap, { maxCardBytes = DEFAULT_MAX_CARD_BYT
     {
       tag: "markdown",
       content:
-        `**Baseline Frozen:** **${baseScore}**${endpointLine}\n` +
+        `**Baseline Frozen (C0):** **${baseScore}**${endpointLine}${baseObjLine}\n` +
         `**Fidelity:** \`${snap.tier || "deterministic"}\` · **Limits:** ${snap.maxRounds || 0} rounds / ${snap.maxAttempts || 0} attempts\n` +
         `**Budget:** ${formatBudgetLine(snap.usage, snap.limits, snap.budgetPct)}`,
     },
@@ -968,9 +1164,12 @@ export function buildEvolveRoundCard(
 
   const showEndpoint = snap.endpoint && snap.endpoint !== snap.combinedId;
 
-  const buildWithDetail = ({ includeHistory, maxHypBytes, maxTrajectoryPts }) => {
+  const buildWithDetail = ({ includeHistory, includeTickets, maxHypBytes, maxTrajectoryPts }) => {
     const elements = [];
 
+    const frontTagStr = Array.isArray(snap.frontierTags) && snap.frontierTags.length
+      ? ` [${snap.frontierTags.slice(0, 6).join(", ")}]`
+      : "";
     const kpiLines = [
       `**Score:** ${formatEvolveScore(baseScore)} → ${formatEvolveScore(prevBest)} → **${formatEvolveScore(curBest)}** (${arrow} ${formatEvolveDelta(deltaPrev)} round · ${formatEvolveDelta(deltaBase)} vs base)`,
     ];
@@ -979,15 +1178,40 @@ export function buildEvolveRoundCard(
         `**Endpoint (\`${snap.endpoint}\`):** ${formatEvolveScore(snap.baseline?.endpointScore ?? 0)} → **${formatEvolveScore(snap.best?.endpointScore ?? 0)}** (${formatEvolveDelta((snap.best?.endpointScore ?? 0) - (snap.baseline?.endpointScore ?? 0))})`
       );
     }
+    if (Array.isArray(snap.best?.objectives) && snap.best.objectives.length > 1) {
+      kpiLines.push(
+        `**Best Objectives (${snap.best?.tag || "C0"}):** ${snap.best.objectives.map((o) => `${o.id}=\`${o.display}\``).join(" · ")}`
+      );
+    }
     kpiLines.push(
       `**Round Outcome:** ✅ ${latest?.admittedCount || 0} admitted · ❌ ${latest?.rejectedCount || 0} rejected` +
         ((latest?.vetoedCount || 0) > 0 ? ` (🛡️ ${latest.vetoedCount} vetoed)` : "") +
-        ` · Frontier: ${snap.frontierCount || 0} · HV: ${formatEvolveScore(latest?.hv ?? snap.best?.hv ?? 0)}`
+        ` · Frontier: ${snap.frontierCount || 0}${frontTagStr} · HV: ${formatEvolveScore(latest?.hv ?? snap.best?.hv ?? 0)}`
     );
     if (missedCount > 1) {
       kpiLines.push(`*Coalesced ${missedCount} rounds since last update.*`);
     }
     elements.push({ tag: "markdown", content: kpiLines.join("\n") });
+
+    if (includeTickets && Array.isArray(latest?.ticketDetails) && latest.ticketDetails.length > 0) {
+      const stepLines = latest.ticketDetails.slice(0, 6).map((td) => {
+        const icon = td.status === "ADMITTED" ? "✅" : td.reason === "HARD_VETO" ? "🛡️" : td.status === "REJECTED" ? "❌" : "⚠️";
+        const who = td.proposer ? `${truncateUtf8(td.proposer, 22)}/${td.intent || "evolve"}` : (td.intent || "evolve");
+        const scorePart = td.scalar !== null && td.scalar !== undefined
+          ? `**${formatEvolveScore(td.scalar)}** (${formatEvolveDelta(td.deltaParent ?? 0)} vs ${td.parentTag})`
+          : `\`${td.reason || td.status}\``;
+        const objPart = td.objectives?.length > 1
+          ? ` · ${td.objectives.filter((o) => o.id !== snap.combinedId).slice(0, 3).map((o) => `${o.id}=${o.display}`).join(", ")}`
+          : "";
+        const reasonTail = td.status !== "ADMITTED" && td.scalar !== null && td.reason ? ` · \`${td.reason}\`` : "";
+        const resTag = td.researchCount > 0 ? ` · 🔍${td.researchCount}` : "";
+        return `- ${icon} **#${td.ordinal + 1}** \`${td.parentTag}→${td.candidateTag}\` · ${scorePart} · ${who}${objPart}${reasonTail}${resTag}`;
+      });
+      elements.push({
+        tag: "markdown",
+        content: `**Step Scores (GEPA):**\n${stepLines.join("\n")}`,
+      });
+    }
 
     // Qualitative textual performance summary
     const perfLines = [];
@@ -997,8 +1221,9 @@ export function buildEvolveRoundCard(
         ? truncateUtf8(top.hypothesis.replace(/\s+/g, " "), maxHypBytes)
         : "Admitted candidate passed replay and unanimous review.";
       const unitInfo = top.units?.length ? ` (${top.units.slice(0, 3).join(", ")})` : "";
+      const tagLabel = top.tag ? `${top.tag} ` : "";
       perfLines.push(
-        `**Top Admitted** · \`${top.artifact.slice(0, 10)}\` · **${formatEvolveScore(top.scalar)}**${unitInfo}\n*${hyp}*`
+        `**Top Admitted** · ${tagLabel}\`${top.artifact.slice(0, 10)}\` · **${formatEvolveScore(top.scalar)}**${unitInfo}\n*${hyp}*`
       );
     } else if (latest?.vetoReasons?.length) {
       perfLines.push(
@@ -1036,9 +1261,10 @@ export function buildEvolveRoundCard(
   };
 
   const tiers = [
-    { includeHistory: true, maxHypBytes: 360, maxTrajectoryPts: 6 },
-    { includeHistory: true, maxHypBytes: 180, maxTrajectoryPts: 4 },
-    { includeHistory: false, maxHypBytes: 120, maxTrajectoryPts: 0 },
+    { includeHistory: true, includeTickets: true, maxHypBytes: 360, maxTrajectoryPts: 6 },
+    { includeHistory: true, includeTickets: true, maxHypBytes: 180, maxTrajectoryPts: 4 },
+    { includeHistory: true, includeTickets: false, maxHypBytes: 180, maxTrajectoryPts: 4 },
+    { includeHistory: false, includeTickets: false, maxHypBytes: 120, maxTrajectoryPts: 0 },
   ];
   for (const t of tiers) {
     const card = buildWithDetail(t);

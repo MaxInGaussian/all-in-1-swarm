@@ -97,6 +97,31 @@ test("describeToolStep formats Antigravity-App-style lines and redacts secrets",
   assert.doesNotMatch(cmdSecret.doneText, /user:pass@/);
   assert.match(cmdSecret.doneText, /\[REDACTED\]/);
 
+  const cmdChainedEvolve = describeToolStep({
+    tool_name: "run_command",
+    tool_info: {
+      parameters: {
+        CommandLine:
+          "git -C /Users/zhuofan/Projects/hdw-v2-baseline add config/stage_pipeline.json && " +
+          'git -C /Users/zhuofan/Projects/hdw-v2-baseline commit -m "chore: update" && ' +
+          "python3 - <<'PY'\nimport json\nprint('ok')\nPY\n" +
+          "rm -rf /Users/zhuofan/.local/share/all-in-1-swarm/evolve/31f152f5 && " +
+          "all-in-1-swarm-evolve init --repo /Users/zhuofan/Projects/hdw-v2-baseline --run evo-1",
+      },
+    },
+  });
+  assert.match(cmdChainedEvolve.activeText, /^Running `all-in-1-swarm-evolve init/);
+
+  const cmdChainedWithEcho = describeToolStep({
+    tool_name: "run_command",
+    tool_info: {
+      parameters: {
+        CommandLine: "cd /tmp/repo && node --test test/*.mjs && echo 'a && b'",
+      },
+    },
+  });
+  assert.equal(cmdChainedWithEcho.activeText, "Running `node --test test/*.mjs`");
+
   const mcp = describeToolStep({
     tool_name: "call_mcp_tool",
     tool_info: {

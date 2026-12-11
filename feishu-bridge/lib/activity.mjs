@@ -119,6 +119,87 @@ function formatStepDuration(seconds) {
   return formatDuration(Math.round(val));
 }
 
+const PRIORITY_CMD_RE =
+  /\b(?:all-in-1-swarm-evolve|all-in-1-swarm|codex-bridge|coding-bridge|eval_adapter|hdw\.py|pytest|unittest|vitest|jest)\b/;
+const TRIVIAL_TAIL_CMD_RE = /^(?:echo|printf|true|false|pwd|ls|exit|:)\b/;
+
+function splitChainedCommands(rawCmd) {
+  const lines = String(rawCmd || "").split(/\r?\n/);
+  const filteredLines = [];
+  let heredocEnd = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (heredocEnd !== null) {
+      if (trimmed === heredocEnd) heredocEnd = null;
+      continue;
+    }
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    filteredLines.push(trimmed);
+    const hdMatch = trimmed.match(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\s*(?:$|&&|\|\||;)/);
+    if (hdMatch) {
+      heredocEnd = hdMatch[1];
+    }
+  }
+
+  const joined = filteredLines.join(" ; ");
+  const segments = [];
+  let current = "";
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < joined.length; i += 1) {
+    const ch = joined[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    const two = joined.slice(i, i + 2);
+    if (two === "&&" || two === "||") {
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (ch === ";") {
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+function selectDisplayCommand(cmdLine) {
+  const segments = splitChainedCommands(cmdLine);
+  if (segments.length <= 1) {
+    return cmdLine.split(/\r?\n/).find((l) => l.trim()) || cmdLine;
+  }
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    if (PRIORITY_CMD_RE.test(segments[i])) return segments[i];
+  }
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    if (!TRIVIAL_TAIL_CMD_RE.test(segments[i])) return segments[i];
+  }
+  return segments[segments.length - 1];
+}
+
 function formatCommandSummary(params) {
   const rawSummary = collapseWhitespace(params?.toolSummary || params?.ToolSummary || "");
   if (rawSummary) {
@@ -136,8 +217,8 @@ function formatCommandSummary(params) {
   if (!cmdLine) {
     return { activeText: "Running command", doneText: "Ran command" };
   }
-  const firstLine = cmdLine.split(/\r?\n/).find((l) => l.trim()) || cmdLine;
-  const safeCmd = sanitizeInline(firstLine, 72).replace(/`/g, "'");
+  const selected = selectDisplayCommand(cmdLine);
+  const safeCmd = sanitizeInline(selected, 72).replace(/`/g, "'");
   return {
     activeText: `Running \`${safeCmd}\``,
     doneText: `Ran \`${safeCmd}\``,

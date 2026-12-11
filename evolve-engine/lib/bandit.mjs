@@ -46,7 +46,7 @@ export function indices(pool, history, ordinal, profile) {
 export const ordinaryRole = role => !["research", "combine"].includes(role);
 
 export function chooseOperators({ arms, historicalArms, dispatches, tickets, rounds, ordinal, round, profile, pair, affordable,
-  version = 1, forceExploit = false }) {
+  version = 1, forceExploit = false, inFlightArms = [], inFlightFamilies = [] }) {
   const ordinary = arms.filter(arm => ordinaryRole(arm.role) && affordable([arm]));
   const armMap = new Map(historicalArms.map(arm => [arm.id, arm]));
   const previous = dispatches.filter(d => ordinaryRole(armMap.get(d.arm)?.role) && armMap.has(d.arm) &&
@@ -56,7 +56,21 @@ export function chooseOperators({ arms, historicalArms, dispatches, tickets, rou
   const recentFamilies = new Set(last.map(family));
   const known = new Set(ordinary.map(arm => arm.family).filter(id => id !== "unknown"));
   let allowed = ordinary;
-  if (known.size >= 2 && last.length >= 2 && family(last.at(-1)) === family(last.at(-2))) {
+  const busyFamilies = new Set(inFlightFamilies.filter(id => id && id !== "unknown"));
+  const busyArms = new Set(inFlightArms);
+  if (busyFamilies.size > 0) {
+    const distinctFamily = ordinary.filter(arm => arm.family !== "unknown" && !busyFamilies.has(arm.family));
+    if (distinctFamily.length) {
+      allowed = distinctFamily;
+    } else if (busyArms.size > 0) {
+      const distinctArm = ordinary.filter(arm => !busyArms.has(arm.id));
+      if (distinctArm.length) allowed = distinctArm;
+    }
+  } else if (busyArms.size > 0) {
+    const distinctArm = ordinary.filter(arm => !busyArms.has(arm.id));
+    if (distinctArm.length) allowed = distinctArm;
+  }
+  if (allowed === ordinary && known.size >= 2 && last.length >= 2 && family(last.at(-1)) === family(last.at(-2))) {
     const others = ordinary.filter(arm => arm.family !== "unknown" && arm.family !== family(last.at(-1)));
     const absent = others.filter(arm => !recentFamilies.has(arm.family));
     allowed = absent.length ? absent : others;

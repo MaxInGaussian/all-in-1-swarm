@@ -16,6 +16,7 @@ import {
   FINAL_CARD_RESPONSE_MAX_BYTES,
   measurePatchEnvelopeBytes,
   shouldEmitWorkerCard,
+  summarizeDisplayTitle,
   truncateForFeishuPost,
   truncateUtf8,
 } from "../lib/cards.mjs";
@@ -33,6 +34,25 @@ test("truncateUtf8 never splits multibyte UTF-8 characters or exceeds tiny maxBy
   assert.ok(Buffer.byteLength(truncateUtf8("你好", 2), "utf8") <= 2);
   assert.equal(truncateUtf8("hello", 2), "he");
   assert.equal(truncateUtf8("hello", 0), "");
+
+  assert.equal(
+    summarizeDisplayTitle(
+      "基于 /Users/zhuofan/.local/share/all-in-1-swarm/evolve/assets/hdw-blindtest-qingshen-v2/evolve_config_template.json 和隔离基线 /Users/zhuofan/Projects/hdw-v2-baseline 启动全新的 v2 evolution（目标冲击 90+ 分），按以下架构与弹性参数配置",
+      { prefix: "Evolve" }
+    ),
+    "Evolve: hdw-v2-baseline · 启动全新的 v2 evolution（目标冲击 90+ 分）"
+  );
+  assert.equal(
+    summarizeDisplayTitle(
+      "使用 /Users/zhuofan/.local/share/all-in-1-swarm/evolve/assets/hdw-blindtest-qingshen-v2/evolve_config_template.json 优化 hong-dao-writer 写小说质量",
+      { prefix: "Evolve" }
+    ),
+    "Evolve: 优化 hong-dao-writer 写小说质量"
+  );
+  assert.equal(
+    summarizeDisplayTitle("/Users/zhuofan/Projects/hdw-v2-baseline", { prefix: "Evolve" }),
+    "Evolve: hdw-v2-baseline"
+  );
 
   // Double-encoded outer Feishu POST envelope (including Go encoding/json <>& + U+2028/U+2029 escaping) stays <= 24KB!
   const quoteHeavy = '<tag>&\u2028\u2029"line"\\n\n中文'.repeat(4000);

@@ -35,6 +35,7 @@ import {
   buildWorkerEntryCard,
   measureFeishuPostEnvelopeBytes,
   shouldEmitWorkerCard,
+  summarizeDisplayTitle,
   truncateForFeishuPost,
 } from "./cards.mjs";
 import {
@@ -1440,7 +1441,7 @@ export class FeishuBridge {
       scopeKey,
       event,
       prompt,
-      displayTitle: parsed.task.slice(0, 80),
+      displayTitle: summarizeDisplayTitle(parsed.task, { fallback: basename(wsCheck.path) }),
       conversationId: "",
       previousConversationIdToStop: prevCid,
       cwd: wsCheck.path,
@@ -1520,7 +1521,7 @@ export class FeishuBridge {
         scopeKey,
         event,
         prompt,
-        displayTitle: parsed.text.slice(0, 80),
+        displayTitle: summarizeDisplayTitle(parsed.text, { fallback: basename(wsCheck.path) }),
         conversationId: "",
         previousConversationIdToStop: prevCid,
         cwd: wsCheck.path,
@@ -1550,7 +1551,7 @@ export class FeishuBridge {
         scopeKey,
         event,
         prompt: parsed.text,
-        displayTitle: session?.title || parsed.text.slice(0, 80),
+        displayTitle: session?.title || summarizeDisplayTitle(parsed.text, { fallback: basename(targetCwd) }),
         conversationId: scope.activeConversationId,
         cwd: targetCwd,
         stopEpoch,
@@ -2360,7 +2361,10 @@ export class FeishuBridge {
         scopeKey,
         event,
         prompt,
-        displayTitle: `${parsed.mode === "optimize" ? "Optimize" : "Evolve"}: ${parsed.args.slice(0, 64)}`,
+        displayTitle: summarizeDisplayTitle(parsed.args, {
+          prefix: parsed.mode === "optimize" ? "Optimize" : "Evolve",
+          fallback: basename(wsCheck.path),
+        }),
         conversationId: "",
         previousConversationIdToStop: prevCid,
         cwd: wsCheck.path,
@@ -2528,6 +2532,7 @@ export class FeishuBridge {
         conversationId: run.conversationId,
         cwd: run.cwd,
         elapsedSec: Math.floor((this.now() - run.startedAt) / 1000),
+        nowMs: this.now(),
         members: run.snapshot.members,
         latestEntry: run.latestEntry,
         evolve: run.evolveSnapshot,
@@ -2697,18 +2702,32 @@ export class FeishuBridge {
               onSnapshot: (snap) => {
                 if (!isCurrentRun() || run.stoppedByUser || abortController.signal.aborted) return;
                 run.evolveSnapshot = snap;
+                if (snap.goal && !run.snapshot.title) {
+                  const evoTitle = summarizeDisplayTitle(snap.goal, {
+                    prefix: snap.mode === "optimize" ? "Optimize" : "Evolve",
+                    fallback: snap.repoLabel || basename(evoRepo),
+                  });
+                  if (evoTitle && evoTitle !== run.title) {
+                    run.title = evoTitle;
+                    if (run.conversationId) {
+                      this.state.upsertSession(run.conversationId, { title: evoTitle });
+                    }
+                  }
+                }
                 const keepActiveDuringResume =
                   run.evolveContext?.isResume &&
                   snap.phase === "STOPPED" &&
                   snap.rev <= (run.evolveContext.resumeStartRev ?? -1);
                 this.state.updateExistingEvolveRun(evoRunId, {
                   mode: snap.mode,
-                  pendingInit: false,
+                  pendingInit: snap.phase === "INITIALIZING",
                   status: keepActiveDuringResume
                     ? "active"
-                    : TERMINAL_EVOLVE_PHASES.has(snap.phase)
-                      ? snap.phase.toLowerCase()
-                      : "active",
+                    : snap.phase === "INITIALIZING"
+                      ? "active"
+                      : TERMINAL_EVOLVE_PHASES.has(snap.phase)
+                        ? snap.phase.toLowerCase()
+                        : "active",
                 });
                 run.refreshDashboard();
               },

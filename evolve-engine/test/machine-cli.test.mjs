@@ -6,7 +6,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { canonical, hash } from "../lib/canonical.mjs";
-import { apply, closeRound, defaultStateRoot, exportReport, openRun, resume, selectTicket, status, stop, submit, vote } from "../lib/machine.mjs";
+import {
+  apply, closeRound, defaultStateRoot, exportReport, openRun, requestResearch, resume,
+  runLog, selectBatch, selectTicket, status, stop, submit, vote,
+} from "../lib/machine.mjs";
 import { currentVotes, signDispatch } from "../lib/verify.mjs";
 import { fixture, proposer, reviewer, unit, veto } from "./fixtures.mjs";
 
@@ -697,4 +700,194 @@ test("v2 credit() awards evaluated reward on non-infra INCOMPLETE (WALL_LIMIT/MO
   const proposerDispatch = run.store.state().dispatches.find(d => d.ticket === sel.ticket.id && d.arm === sel.ticket.arm);
   assert.ok(Number.isSafeInteger(proposerDispatch.reward) && proposerDispatch.reward > 0,
     `Expected positive evaluated reward on post-eval MONEY_LIMIT, got ${proposerDispatch.reward}`);
+});
+
+test("multi-proposer select-batch dispatches diverse parallel slots with isolated workspaces and out-of-order resolution", t => {
+  const armCodex = proposer("reflective_diff", "openai", { model: "gpt-6.2-sol", principal: "codex-worker" });
+  const armGlm = proposer("structural_rewrite", "zhipu", { model: "glm-5.4", principal: "glm-worker" });
+  const armGrok = proposer("pareto_explore", "xai", { model: "grok-4.7", principal: "grok-oauth-worker" });
+  const revA = reviewer("anthropic", 1);
+  const revB = reviewer("google", 2);
+  const run = fixture(t, {
+    arms: [armCodex, armGlm, armGrok],
+    reviewers: [revA, revB],
+    profile: { slots: 3 },
+  });
+
+  const batch = selectBatch(run.store, { ...run.request(), count: 3 });
+  assert.equal(batch.selected.length, 3);
+  assert.equal(batch.activeCount, 3);
+
+  // All 3 slots must get distinct isolated workspaceSeeds and distinct model families.
+  const seeds = new Set(batch.selected.map(s => s.workspaceSeed));
+  const families = new Set(batch.selected.map(s => s.brief.arm.family));
+  assert.equal(seeds.size, 3);
+  assert.equal(families.size, 3);
+  assert.equal(status(run.store).activeTickets.length, 3);
+
+  // close-round must refuse while any active ticket remains unresolved.
+  assert.throws(() => run.close(), /ROUND_UNRESOLVED/);
+
+  // Resolve tickets out of order: slot 2 first (admitted), slot 0 second (rejected on minibatch), slot 1 third (admitted).
+  const [s0, s1, s2] = batch.selected;
+  run.edit(s2, "score 70\nnote slot2\n");
+  const c2 = passPanel(run, run.submit(s2));
+  assert.equal(c2.status, "ADMITTED");
+  assert.equal(c2.isNewBest, true);
+  assert.equal(c2.scoreSummary.validationScalar, 700000);
+
+  run.edit(s0, "score 10\nnote slot0-regress\n");
+  const c0 = run.submit(s0);
+  assert.equal(c0.status, "REJECTED");
+  assert.equal(c0.scoreSummary.minibatchBeforeQ, 200000);
+  assert.equal(c0.scoreSummary.minibatchAfterQ, 100000);
+
+  run.edit(s1, "score 85\nnote slot1-best\n");
+  const c1 = passPanel(run, run.submit(s1));
+  assert.equal(c1.status, "ADMITTED");
+  assert.equal(c1.isNewBest, true);
+
+  const closed = run.close();
+  assert.equal(closed.best, 850000);
+  assert.equal(closed.round, 1);
+  assert.equal(closed.currentTicket, null);
+});
+
+test("any proposer can request on-demand @web-researcher lookups (even in optimize mode) and GEPA logs record full score trajectory", t => {
+  const armCodex = proposer("reflective_diff", "openai", { model: "gpt-6.2-sol", principal: "codex-worker" });
+  const armGlm = proposer("pareto_explore", "zhipu", { model: "glm-5.4", principal: "glm-worker" });
+  const researcher = proposer("research", "google", {
+    provider: "native", model: "gemini-4-hydrogen", principal: "web-researcher", transport: "native",
+  });
+  const revA = reviewer("anthropic", 1);
+  const revB = reviewer("xai", 2);
+  const run = fixture(t, {
+    mode: "optimize",
+    arms: [armCodex, armGlm, researcher],
+    reviewers: [revA, revB],
+    profile: { slots: 2, research: false },
+  });
+
+  // Select 2 parallel proposers in optimize mode (where auto-research is disabled by default).
+  const batch = selectBatch(run.store, { ...run.request(), count: 2 });
+  assert.equal(batch.selected.length, 2);
+  assert.equal(batch.selected[0].researchTask, null);
+  assert.equal(batch.selected[1].researchTask, null);
+
+  // Proposer 0 requests 2 external references on demand from @web-researcher.
+  const req1 = requestResearch(run.store, {
+    ...run.request(), ticket: batch.selected[0].ticket.id, query: "GEPA reflective mutation prompt structure",
+  });
+  assert.equal(req1.activeResearchCount, 1);
+  assert.equal(req1.researchTask.arm.principal, "web-researcher");
+
+  // Submitting before settling pending research must fail closed with RESEARCH_NOT_FROZEN.
+  run.edit(batch.selected[0], "score 75\nnote researched\n");
+  assert.throws(() => run.submit(batch.selected[0]), /RESEARCH_NOT_FROZEN/);
+
+  const card1 = {
+    technique: "Reflective ASI trace compression",
+    source: "https://github.com/gepa-ai/gepa",
+    locator: "src/gepa/core/engine.py",
+    hypothesis: "Include structured per-case failure traces in reflection to raise score",
+  };
+  const rec1 = submit(run.store, {
+    ...run.request(), ticket: batch.selected[0].ticket.id, operation: req1.researchTask.operation, card: card1,
+    dispatchReceipt: run.signed(req1.researchTask.operation, researcher, { card: card1 }),
+  });
+  assert.ok(rec1.researchReceipt);
+
+  // Request a second reference on the same ticket!
+  const req2 = requestResearch(run.store, {
+    ...run.request(), ticket: batch.selected[0].ticket.id, query: "ShinkaEvolve island archive diversity",
+  });
+  assert.equal(req2.activeResearchCount, 2);
+  const card2 = {
+    technique: "Island parent diversity decay",
+    source: "https://arxiv.org/abs/2501.00001",
+    locator: "section-3",
+    hypothesis: "Balance incumbent exploitation with novelty islands",
+  };
+  const rec2 = submit(run.store, {
+    ...run.request(), ticket: batch.selected[0].ticket.id, operation: req2.researchTask.operation, card: card2,
+    dispatchReceipt: run.signed(req2.researchTask.operation, researcher, { card: card2 }),
+  });
+  assert.equal(rec2.researchReceipts.length, 2);
+  assert.equal(rec2.brief.researchCards.length, 2);
+
+  // Proposer 0 submits citing both researchReceipts.
+  const sub0 = submit(run.store, {
+    ...run.request(), ticket: batch.selected[0].ticket.id, workspace: batch.selected[0].workspaceSeed,
+    hypothesis: "Apply GEPA + ShinkaEvolve cards", researchReceipts: rec2.researchReceipts,
+    dispatchReceipt: run.signed(batch.selected[0].brief.operation, batch.selected[0].brief.arm, {
+      workspace: batch.selected[0].workspaceSeed, hypothesis: "Apply GEPA + ShinkaEvolve cards", researchReceipts: rec2.researchReceipts,
+    }),
+  });
+  assert.equal(sub0.status, "VERIFYING");
+  assert.equal(sub0.scoreSummary.validationScalar, 750000);
+  const admitted0 = passPanel(run, sub0);
+  assert.equal(admitted0.status, "ADMITTED");
+
+  // Proposer 1 also requests its own research card in the same round!
+  const reqP1 = requestResearch(run.store, {
+    ...run.request(), ticket: batch.selected[1].ticket.id, query: "Pareto frontier tie-breaking",
+  });
+  const card3 = {
+    technique: "Pareto floor-first tie breaking",
+    source: "https://example.org/pareto",
+    locator: "sec-2",
+    hypothesis: "Focus weak floor metric when gaps tie",
+  };
+  const rec3 = submit(run.store, {
+    ...run.request(), ticket: batch.selected[1].ticket.id, operation: reqP1.researchTask.operation, card: card3,
+    dispatchReceipt: run.signed(reqP1.researchTask.operation, researcher, { card: card3 }),
+  });
+  run.edit(batch.selected[1], "score 55\nnote p1\n");
+  const sub1 = submit(run.store, {
+    ...run.request(), ticket: batch.selected[1].ticket.id, workspace: batch.selected[1].workspaceSeed,
+    hypothesis: "Focus floor metric", researchReceipt: rec3.researchReceipt,
+    dispatchReceipt: run.signed(batch.selected[1].brief.operation, batch.selected[1].brief.arm, {
+      workspace: batch.selected[1].workspaceSeed, hypothesis: "Focus floor metric", researchReceipt: rec3.researchReceipt,
+    }),
+  });
+  passPanel(run, sub1);
+  run.close();
+
+  // Verify GEPA-style run_log.jsonl, progress.log, `log` CLI command, and report enrichment!
+  const logData = runLog(run.store);
+  assert.ok(fs.existsSync(logData.logPath));
+  assert.ok(fs.existsSync(logData.jsonlPath));
+  assert.ok(logData.events.some(e => e.event === "baseline_evaluated"));
+  assert.ok(logData.events.some(e => e.event === "research_requested"));
+  assert.ok(logData.events.some(e => e.event === "research_recorded"));
+  assert.ok(logData.events.some(e => e.event === "candidate_evaluated" && e.scores?.validationScalar === 750000));
+  assert.ok(logData.events.some(e => e.event === "verifier_vote" && e.isNewBest === true));
+  assert.ok(logData.events.some(e => e.event === "round_closed"));
+  assert.match(logData.progressText, /\[Iter 0 \| Baseline\]/);
+  assert.match(logData.progressText, /Subsample:/);
+  assert.match(logData.progressText, /Found a better program/);
+  assert.match(logData.progressText, /\[Round 1 \| Closed\]/);
+
+  // CLI `log --tail 5 --json` works end-to-end.
+  const cliOut = execFileSync(process.execPath, [
+    bin, "log", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--tail", "5", "--json",
+  ], { encoding: "utf8" });
+  const parsedLog = JSON.parse(cliOut);
+  assert.equal(parsedLog.events.length, 5);
+  assert.ok(parsedLog.pareto.bestScalar === 750000);
+
+  const rep = exportReport(run.store);
+  assert.equal(rep.ticketSummary[0].researchCards.length, 2);
+  assert.equal(rep.ticketSummary[1].researchCards.length, 1);
+  assert.ok(rep.gepaLog.totalEvents >= 10);
+  assert.ok(rep.pareto.objectiveFront);
+
+  // Verify live_progress.json structured pipeline state is written cleanly.
+  const liveProgressPath = run.store.file("live_progress.json");
+  assert.ok(fs.existsSync(liveProgressPath));
+  const lp = JSON.parse(fs.readFileSync(liveProgressPath, "utf8"));
+  assert.equal(lp.runId, run.options.run);
+  assert.equal(lp.currentStepId, "done");
+  assert.ok(Array.isArray(lp.steps) && lp.steps.length >= 5);
+  assert.ok(lp.steps.every(s => s.status === "done"));
 });

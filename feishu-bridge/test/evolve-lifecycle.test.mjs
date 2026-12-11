@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { FeishuBridge } from "../lib/bridge.mjs";
 import {
+  buildDashboardCard,
   buildEvolveAlertCard,
   buildEvolveRoundCard,
   buildEvolveRunPickerCard,
@@ -431,15 +432,51 @@ test("Evolve Card 2.0 builders strictly obey <= 24KB & <= 3 tags and protect ful
     tier: "deterministic",
     endpoint: "throughput",
     combinedId: "combined",
-    baseline: { artifact: "0".repeat(64), admitted: true, scalar: 500_000, endpointScore: 450_000 },
-    best: { scalar: 845_000, endpointScore: 880_000, hv: 790_000 },
+    baseline: {
+      artifact: "0".repeat(64),
+      admitted: true,
+      scalar: 500_000,
+      endpointScore: 450_000,
+      objectives: [
+        { id: "combined", q: 500_000, display: "50.00/100" },
+        { id: "throughput", q: 450_000, display: "45.00/100" },
+      ],
+    },
+    best: {
+      tag: "C4",
+      scalar: 845_000,
+      endpointScore: 880_000,
+      hv: 790_000,
+      objectives: [
+        { id: "combined", q: 845_000, display: "84.50/100" },
+        { id: "throughput", q: 880_000, display: "88.00/100" },
+      ],
+    },
     frontierCount: 3,
+    frontierTags: ["C2", "C4"],
     totalAdmitted: 4,
     rounds: [
       { number: 1, best: 600_000, prevBest: 500_000, deltaFromPrev: 100_000, deltaFromBaseline: 100_000, hv: 550_000, material: true, split: false, admittedCount: 1, rejectedCount: 1, vetoedCount: 0, topAdmitted: { artifact: "1".repeat(64), scalar: 600_000, hypothesis: "Fast path " + "x".repeat(300), units: ["a.mjs"] }, vetoReasons: [] },
       { number: 2, best: 720_000, prevBest: 600_000, deltaFromPrev: 120_000, deltaFromBaseline: 220_000, hv: 660_000, material: true, split: false, admittedCount: 1, rejectedCount: 0, vetoedCount: 0, topAdmitted: { artifact: "2".repeat(64), scalar: 720_000, hypothesis: "Inline lexer", units: ["b.mjs"] }, vetoReasons: [] },
       { number: 3, best: 720_000, prevBest: 720_000, deltaFromPrev: 0, deltaFromBaseline: 220_000, hv: 660_000, material: false, split: true, admittedCount: 0, rejectedCount: 1, vetoedCount: 1, topAdmitted: null, vetoReasons: ["INV_SCHEMA: preserve field order"] },
-      { number: 4, best: 845_000, prevBest: 720_000, deltaFromPrev: 125_000, deltaFromBaseline: 345_000, hv: 790_000, material: true, split: false, admittedCount: 2, rejectedCount: 0, vetoedCount: 0, topAdmitted: { artifact: "4".repeat(64), scalar: 845_000, hypothesis: "Zero-copy buffer slicing", units: ["c.mjs"] }, vetoReasons: [] },
+      {
+        number: 4, best: 845_000, prevBest: 720_000, deltaFromPrev: 125_000, deltaFromBaseline: 345_000, hv: 790_000, material: true, split: false, admittedCount: 2, rejectedCount: 0, vetoedCount: 0,
+        topAdmitted: { artifact: "4".repeat(64), tag: "C4", scalar: 845_000, hypothesis: "Zero-copy buffer slicing", units: ["c.mjs"] },
+        ticketDetails: [
+          {
+            ticket: "t4a", ordinal: 6, proposer: "gpt-6.2-sol", intent: "exploit", parentTag: "C2", candidateTag: "C4",
+            parentScalar: 720_000, scalar: 845_000, deltaParent: 125_000, status: "ADMITTED", reason: null,
+            objectives: [{ id: "combined", q: 845_000, display: "84.50/100" }, { id: "throughput", q: 880_000, display: "88.00/100" }],
+            researchCount: 1, votes: [{ seat: 0, verdict: "PASS" }],
+          },
+          {
+            ticket: "t4b", ordinal: 7, proposer: "glm-5.4", intent: "explore", parentTag: "C2", candidateTag: "C5",
+            parentScalar: 720_000, scalar: null, deltaParent: null, status: "REJECTED", reason: "MINIBATCH_NO_GAIN",
+            objectives: [], researchCount: 0, votes: [],
+          },
+        ],
+        vetoReasons: [],
+      },
     ],
     disputedRules: ["INV_SCHEMA"],
     splitStreak: 2,
@@ -463,6 +500,14 @@ test("Evolve Card 2.0 builders strictly obey <= 24KB & <= 3 tags and protect ful
       { kind: "gain", unit: "c.mjs", signal: "throughput", action: "Zero-copy buffer slicing avoided GC churn" },
     ],
   };
+
+  const roundCardJson = JSON.stringify(buildEvolveRoundCard(snap, { missedCount: 2 }));
+  assert.match(roundCardJson, /Step Scores \(GEPA\)/);
+  assert.match(roundCardJson, /C2→C4/);
+  assert.match(roundCardJson, /MINIBATCH_NO_GAIN/);
+  assert.match(roundCardJson, /🔍1/);
+  const startCardJson = JSON.stringify(buildEvolveStartCard(snap));
+  assert.match(startCardJson, /50\.00\/100/);
 
   for (const card of [
     buildEvolveStartCard(snap),
@@ -1127,6 +1172,113 @@ test("Armed `/new --cwd` is honored by `/all-in-1-swarm-evolve` and WAITING_VERI
     assert.equal(activeCapStore.canAcceptNewEvolveRun("evo-act-500"), false);
   } finally {
     await bridge.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("EvolveWatcher streams pre-init live_progress.json (including child-repo runs) and buildDashboardCard renders structured pipeline steps", async () => {
+  const root = makeTempDir("evolve-live-prog-");
+  const parentDir = join(root, "Projects");
+  const childRepo = join(parentDir, "hdw-v2-baseline");
+  const evolveStateDir = join(root, "evolve-state");
+  mkdirSync(childRepo, { recursive: true });
+  mkdirSync(evolveStateDir, { recursive: true });
+
+  try {
+    const runId = "evo-init-live01";
+    const childLoc = computeEvolveProjectDir(evolveStateDir, childRepo);
+    const runDir = join(childLoc.projectDir, runId);
+    mkdirSync(runDir, { recursive: true });
+
+    const contractHash = "c".repeat(64);
+    const config = {
+      version: 2,
+      runId,
+      repo: childLoc.realRepo,
+      mode: "evolve",
+      goal: "Improve novel craft and adaptive interviews",
+      contractHash,
+      baseline: "b".repeat(64),
+      evaluation: {
+        tier: "deterministic",
+        coords: [{ id: "combined_score", source: "combined", field: "combined_score", low: "0", high: "100", direction: "max" }],
+      },
+      release: { endpoint: "combined_score" },
+      limits: { rounds: 16, attempts: 32, evalCalls: 260, dispatches: 320, money: 60000, activeMs: 4000000000, currency: "USD" },
+    };
+    writeFileSync(join(runDir, "config.json"), JSON.stringify(config));
+
+    const nowMs = Date.now();
+    const liveProgress = {
+      version: 1,
+      runId,
+      mode: "evolve",
+      stageGroup: "init",
+      phase: "INITIALIZING",
+      round: 0,
+      maxRounds: 16,
+      updatedAtMs: nowMs,
+      headline: "Full Public Validation",
+      currentStepId: "baseline_validation",
+      currentDetail: "1 validation case(s) · qingshen_blind_10ch",
+      currentStartedAtMs: nowMs - 75_000,
+      steps: [
+        { id: "freeze_baseline", label: "Freeze Baseline Snapshot", status: "done", durationMs: 420, detail: "65 files frozen" },
+        { id: "baseline_screen", label: "Guard & Anchor Screen", status: "done", durationMs: 185_000, detail: "PASS · 56.33/100" },
+        { id: "baseline_validation", label: "Full Public Validation", status: "in_progress", startedAtMs: nowMs - 75_000, detail: "1 validation case(s)" },
+        { id: "baseline_ready", label: "Publish Baseline C0", status: "pending", detail: "" },
+      ],
+      activeProposers: [],
+      lastScoreLine: "",
+    };
+    writeFileSync(join(runDir, "live_progress.json"), JSON.stringify(liveProgress));
+
+    // Notice state.json does NOT exist yet, AND we pass parentDir (not childRepo)!
+    const res = readEvolveRunPublic(evolveStateDir, parentDir, runId);
+    assert.equal(res.ok, true);
+    assert.equal(res.pending, false);
+    assert.equal(res.snapshot.phase, "INITIALIZING");
+    assert.equal(res.snapshot.repoLabel, "hdw-v2-baseline");
+    assert.equal(res.snapshot.liveProgress.steps.length, 4);
+    assert.equal(res.snapshot.liveProgress.currentStepId, "baseline_validation");
+
+    // EvolveWatcher must fire onSnapshot for INITIALIZING progress WITHOUT prematurely firing baseline milestone!
+    const seenSnaps = [];
+    const seenMilestones = [];
+    const watcher = new EvolveWatcher({
+      evolveStateDir,
+      repo: parentDir,
+      runId,
+      pollIntervalMs: 50,
+      onSnapshot: (s) => seenSnaps.push(s),
+      onMilestone: (m) => seenMilestones.push(m.kind),
+    });
+    await watcher.flush({ ignoreBackoff: true });
+    assert.equal(seenSnaps.length, 1);
+    assert.equal(seenSnaps[0].phase, "INITIALIZING");
+    assert.deepEqual(seenMilestones, []);
+    await watcher.stop();
+
+    // Render structured Live Dashboard Card and verify pipeline panel content & Card 2.0 byte budget
+    const dashCard = buildDashboardCard({
+      status: "running",
+      title: "Evolve: hdw-v2-baseline · 冲击 90+ 分",
+      conversationId: "12345678-1234-1234-1234-1234567890ab",
+      cwd: childRepo,
+      elapsedSec: 260,
+      nowMs,
+      evolve: res.snapshot,
+    });
+    assert.ok(measurePatchEnvelopeBytes(dashCard) <= 24_576);
+    assert.ok((dashCard.header?.text_tag_list?.length || 0) <= 3);
+    const jsonStr = JSON.stringify(dashCard);
+    assert.match(jsonStr, /Evolve Pipeline/);
+    assert.match(jsonStr, /Freeze Baseline Snapshot/);
+    assert.match(jsonStr, /Guard & Anchor Screen/);
+    assert.match(jsonStr, /Full Public Validation/);
+    assert.match(jsonStr, /1m 15s/);
+    assert.match(jsonStr, /Publish Baseline C0/);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

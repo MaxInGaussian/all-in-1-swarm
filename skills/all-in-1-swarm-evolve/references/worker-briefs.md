@@ -18,11 +18,11 @@ EOF
 EOF
 ```
 
-In every external prompt, forbid web search inside Codex or `coding-bridge`. If the worker needs fresh sources, have it alert the coordinator to route the lookup to native `@web-researcher`.
+In every external prompt, forbid web search inside Codex or `coding-bridge`. If any proposer needs external references mid-task, have it post a targeted request to `@web_searcher` (alias `@web-researcher`) on the Swarm board with its ticket ID and query; the Coordinator runs `all-in-1-swarm-evolve request-research`, dispatches `@web_searcher`, settles the card with `record-research`, and hands the frozen card + receipt back to the proposer via `codex-bridge reply` / `coding-bridge reply`.
 
-## Heterogeneous proposers
+## Heterogeneous proposers (single or parallel multi-proposer slots)
 
-Use one role variant per engine ticket. Give the worker `brief.parentId`, `brief.intent`, `brief.editBudget`, `brief.protectedMetrics`, `brief.endpointIncumbent`, `brief.parentComparison`, `brief.scope`, deduplicated `brief.publicEvidence`, `brief.lessons`, and any `brief.distillGuidance`. For a repair, include `brief.repair.findings` and `brief.repair.bundle`. The assigned workspace is seeded from the selected parent or approved union, so every hypothesis must state the exact `parentId` it builds on (never claim another artifact as parent), and a repair must reimplement the intended change while addressing the hard findings.
+When `config.profile.slots > 1`, the Coordinator can call `select-batch` (or `select` with `parallel: true`) to allocate multiple concurrent tickets in the same round—each with its own isolated `workspaceSeed`, cross-family proposer diversity, and independent `submit` / `verify-eval` / `vote` lifecycle. Use one role variant per engine ticket. Give the worker `brief.parentId`, `brief.intent`, `brief.editBudget`, `brief.protectedMetrics`, `brief.endpointIncumbent`, `brief.parentComparison`, `brief.scope`, deduplicated `brief.publicEvidence`, `brief.lessons`, any `brief.researchCards`, and any `brief.distillGuidance`. For a repair, include `brief.repair.findings` and `brief.repair.bundle`. The assigned workspace is seeded from the selected parent or approved union, so every hypothesis must state the exact `parentId` it builds on (never claim another artifact as parent), and a repair must reimplement the intended change while addressing the hard findings.
 
 ```text
 You are proposer {principal} using {provider}/{model} for ticket {ticket}.
@@ -40,16 +40,21 @@ Research hypothesis or hard repair findings, if supplied: {researchOrRepair}.
 Edit only the assigned units. For exploit tickets, make localized parent-relative diffs within editBudget (oversized or multi-unit rewrites are rejected pre-eval as PARENT_UNIT_LIMIT / PARENT_DIFF_LIMIT).
 Preserve protected bytes and the pinned evaluator.
 Return the workspace path, one falsifiable hypothesis naming parent={parentId}, intended units, target metric, and protected metric, plus verification notes.
-Use any supplied frozen research receipt when reporting the result.
+If you need external references or literature mid-task, do NOT search the web yourself—post `@web_searcher [research] ticket={ticket} query="<focused search question>"` on the board and pause until `@coordinator` / `@web_searcher` returns the pinned research card (`#seq` + `researchReceipt`).
+Use any supplied frozen research receipt(s) when reporting the result.
 ```
 
 - **`reflective_diff`** (`exploit`) — Use one public failure, ASI trace, or `parentComparison` regression to make a localized, testable change within `editBudget` (default <= 2 units and <= 8,192 parent-relative patch bytes). When `distillRecommended` is true, consolidate or prune bloated text/code rather than appending more clauses.
 - **`structural_rewrite`** (`explore`) — Explore a different structure inside the allowed units. Explain how it preserves the frozen interfaces, protects sibling metrics, and what the evaluator should observe.
 - **`pareto_explore`** (`explore`) — Target the selected weak coordinate (or endpoint/floor fallback when gaps tie at 0) and name the trade-off most likely to affect another coordinate or floor.
 
-## Native `@web-researcher`
+## Native `@web-researcher` (alias `@web_searcher`)
 
-Dispatch only when `select` returns `researchTask` and the task permits the lookup. Use native Antigravity `search_web` or browser tools within the user's scope. Research may draw on supplied sources when network lookup is unavailable or prohibited. Supplied sources still need a credential-free `http://` or `https://` URL. If the task has no acceptable source URL, set `config.profile.research` to `false` at initialization. The coordinator records the card and hands its frozen receipt to the proposer. The research dispatch is settled before submitting the proposal.
+Dispatch whenever either:
+1. `select` / `select-batch` returns a pre-scheduled `researchTask`, **OR**
+2. **Any** active proposer posts a research request on the board (the Coordinator calls `all-in-1-swarm-evolve request-research` for that ticket, up to 3 cards per ticket, works in both `evolve` and `optimize` modes whenever a native `research` arm is ready).
+
+Use native Antigravity `search_web` or browser tools within the user's scope. Research may draw on supplied sources when network lookup is unavailable or prohibited. Supplied sources still need a credential-free `http://` or `https://` URL. If the task has no acceptable source URL, omit the `research` arm from preflight and set `config.profile.research` to `false`. The Coordinator records each card via `record-research` (passing `operation` when multiple cards exist on the same ticket) and hands the frozen `researchReceipt` + card back to the proposer before `submit`. Every pending research dispatch on a ticket must be settled before submitting the proposal.
 
 ```text
 You are the native research worker for operation {operation}, ticket {ticket}.

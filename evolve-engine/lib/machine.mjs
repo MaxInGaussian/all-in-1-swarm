@@ -29,6 +29,13 @@ import {
   splitRound, validateVote, verifierOperation,
 } from "./verify.mjs";
 import { Store, Transaction, atomicWrite, recoverApply, withLock, writeJSON } from "./store.mjs";
+import {
+  buildScoreSummary, createInitProgressTracker, formatCoordDelta, formatCoordValue, logEvent,
+  objectiveBreakdown, paretoSnapshot, readRunLog, researchCardsForTicket, shortCandidateTag,
+  writeRoundProgress,
+} from "./logger.mjs";
+
+const MAX_RESEARCH_PER_TICKET = 3;
 
 const finished = new Set(["RELEASE_READY", "NO_RELEASE", "NO_FINALIST", "APPLIED"]);
 const terminalTicket = new Set(["ADMITTED", "REJECTED", "INCOMPLETE", "CANCELLED"]);
@@ -158,7 +165,26 @@ export function init(options, input) {
     const baseline = candidateRecord(artifactHash(config.baseline, config.baseline), config.baseline);
     const state = initialState(config, ready, baseline);
     const tx = new Transaction(store, state, id, digest);
-    const evaluation = evaluateBaseline(evaluationContext(store, config, privateInputs, tx), baseline);
+    const initTracker = createInitProgressTracker(store, config);
+    initTracker.complete("freeze_baseline", `${frozen.entries.length} files frozen`);
+    const cCoord = combinedCoordOf(config);
+    const cId = combinedId(config);
+    const evaluation = evaluateBaseline(evaluationContext(store, config, privateInputs, tx), baseline, (stage, info) => {
+      if (stage === "baseline_screen_start") {
+        initTracker.start("baseline_screen", `${info.cases.length} anchor case(s) · ${info.cases.slice(0, 2).join(", ")}`);
+      } else if (stage === "baseline_screen_fail") {
+        initTracker.fail("baseline_screen", String(info.error || "FAILED"));
+      } else if (stage === "baseline_screen_done") {
+        const q = info.vector?.[cId];
+        initTracker.complete("baseline_screen", Number.isSafeInteger(q) ? `PASS · ${formatCoordValue(q, cCoord)}` : "PASS");
+      } else if (stage === "baseline_validation_start") {
+        initTracker.start("baseline_validation", `${info.cases.length} validation case(s) · ${info.cases.slice(0, 2).join(", ")}`);
+      } else if (stage === "baseline_validation_done") {
+        const scorePart = Number.isSafeInteger(info.scalar) ? formatCoordValue(info.scalar, cCoord) : info.decision;
+        if (info.decision === "PASS") initTracker.complete("baseline_validation", `PASS · ${scorePart}`);
+        else initTracker.fail("baseline_validation", `${info.decision}`);
+      }
+    });
     requireThat(evaluation.decision === "PASS" && evaluation.correct, evaluation.decision,
       "Baseline did not produce complete, passing public evidence", 4);
     saveEvaluation(store, baseline, evaluation);
@@ -169,11 +195,114 @@ export function init(options, input) {
     state.requests[id] = { inputHash: digest, resultHash: store.putJSON(response) };
     writeJSON(store.file("state.json"), state);
     tx.clean();
+    const baseInstances = extractReceiptInstances(store, evaluation.receipts?.slice(1) ?? []);
+    const baseScores = buildScoreSummary(config, state, baseline, null, { validation: { instances: baseInstances } });
+    const baseObjText = baseScores.objectives.length > 1
+      ? ` · ${baseScores.objectives.filter(o => o.id !== cId).slice(0, 3).map(o => `${o.id}=${o.display}`).join(", ")}`
+      : "";
+    initTracker.finish(`Baseline C0: ${baseScores.validationDisplay}${baseObjText}`);
+    logEvent(store, config, state, {
+      event: "baseline_evaluated",
+      round: 0,
+      iteration: 0,
+      artifact: baseline.artifact,
+      status: "ADMITTED",
+      scores: baseScores,
+      pareto: paretoSnapshot(config, state),
+    });
     return response;
   });
 }
 
 const latest = state => state.readiness.at(-1);
+function activeTicketIds(state) {
+  if (Array.isArray(state.activeTickets) && state.activeTickets.length) {
+    return state.activeTickets.filter(id => Boolean(state.tickets?.[id]));
+  }
+  return state.activeTicket && state.tickets?.[state.activeTicket] ? [state.activeTicket] : [];
+}
+function addActiveTicket(state, id) {
+  const ids = activeTicketIds(state);
+  if (!ids.includes(id)) ids.push(id);
+  state.activeTicket = ids[0] ?? null;
+  if (ids.length > 1) state.activeTickets = ids;
+  else if (Object.hasOwn(state, "activeTickets")) delete state.activeTickets;
+}
+function removeActiveTicket(state, id) {
+  const ids = activeTicketIds(state).filter(x => x !== id);
+  state.activeTicket = ids[0] ?? null;
+  if (ids.length > 1) state.activeTickets = ids;
+  else if (Object.hasOwn(state, "activeTickets")) delete state.activeTickets;
+}
+function ticketResearchIds(ticket) {
+  const ids = [];
+  if (ticket?.researchDispatch) ids.push(ticket.researchDispatch);
+  for (const id of ticket?.researchDispatches ?? []) {
+    if (!ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+function ticketResearchDispatches(state, ticket) {
+  const ids = new Set(ticketResearchIds(ticket));
+  return state.dispatches.filter(item => ids.has(item.id));
+}
+function extractReceiptInstances(store, receiptIds) {
+  const out = record();
+  for (const id of receiptIds ?? []) {
+    try {
+      const rec = store.readReceipt(id);
+      for (const row of rec.results ?? []) {
+        for (const [k, v] of Object.entries(row.instances ?? {})) {
+          if (Number.isSafeInteger(v)) out[k] = v;
+        }
+      }
+    } catch {
+      // ignore unreadable receipts
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+const combinedCoordOf = config => config.evaluation.coords.find(c => c.id === combinedId(config));
+
+function makeEvalProgressWriter(store, config, state, ticket, arm, candTag, cCoord, evalStarted) {
+  const who = arm?.model || arm?.principal || "proposer";
+  return (stage, info) => {
+    if (stage === "guard_start") {
+      writeRoundProgress(store, config, state, {
+        currentStepId: "evaluate",
+        stepStartedAtMs: evalStarted,
+        headline: `Round ${state.round + 1}: Evaluating ${candTag} (${who}) — Guard Invariants`,
+        evalSubstep: `${candTag} (${who}): [1/4] Guard invariants (${info.cases.length} anchor case)`,
+      });
+    } else if (stage === "parent_screen_start") {
+      writeRoundProgress(store, config, state, {
+        currentStepId: "evaluate",
+        stepStartedAtMs: evalStarted,
+        headline: `Round ${state.round + 1}: Evaluating ${candTag} (${who}) — Parent Minibatch`,
+        evalSubstep: `${candTag} (${who}): [2/4] Parent reflection screen (${info.cases.length} case)`,
+      });
+    } else if (stage === "candidate_screen_start") {
+      const pText = Number.isSafeInteger(info.parentScalar) ? ` (parent=${formatCoordValue(info.parentScalar, cCoord)})` : "";
+      writeRoundProgress(store, config, state, {
+        currentStepId: "evaluate",
+        stepStartedAtMs: evalStarted,
+        headline: `Round ${state.round + 1}: Evaluating ${candTag} (${who}) — Candidate Minibatch`,
+        evalSubstep: `${candTag} (${who}): [3/4] Candidate reflection screen${pText}`,
+      });
+    } else if (stage === "validation_start") {
+      const mb = info.minibatch;
+      const mbPart = mb && Number.isSafeInteger(mb.parentScalar) && Number.isSafeInteger(mb.candidateScalar)
+        ? `Subsample ${formatCoordValue(mb.parentScalar, cCoord)} -> ${formatCoordValue(mb.candidateScalar, cCoord)} (${formatCoordDelta(mb.candidateScalar - mb.parentScalar, cCoord)})`
+        : "Subsample PASS";
+      writeRoundProgress(store, config, state, {
+        currentStepId: "evaluate",
+        stepStartedAtMs: evalStarted,
+        headline: `Round ${state.round + 1}: Evaluating ${candTag} (${who}) — Full Public Validation`,
+        evalSubstep: `${candTag} (${who}): [4/4] Full validation (${mbPart})`,
+      });
+    }
+  };
+}
 const ticketArm = (state, ticket) => {
   const dispatch = state.dispatches.find(item => item.ticket === ticket.id && item.arm === ticket.arm);
   return state.readiness.find(item => item.epoch === dispatch.epoch).arms.find(item => item.id === dispatch.arm);
@@ -300,8 +429,9 @@ function fundedPlan(config, state, author, room, initial = zeroBudget()) {
   return allowed.panel.length ? { ...allowed, need: budgetAdd(initial, panelBudget(allowed.panel, timeout)) } : null;
 }
 
-function dispatch(state, ticket, arm) {
-  const item = { id: hash("dispatch", [ticket.id, arm.id]), ticket: ticket.id, ordinal: ticket.ordinal,
+function dispatch(state, ticket, arm, seq = 0) {
+  const id = seq === 0 ? hash("dispatch", [ticket.id, arm.id]) : hash("dispatch", [ticket.id, arm.id, seq]);
+  const item = { id, ticket: ticket.id, ordinal: ticket.ordinal,
     arm: arm.id, epoch: state.readyEpoch, status: "pending", reward: null, ms: 0, money: 0, card: null };
   state.dispatches.push(item);
   return item;
@@ -392,7 +522,9 @@ function proposalBrief(store, config, state, ticket) {
   const { snapshot, permitted } = startingPoint(store, config, state, ticket);
   const arm = ticketArm(state, ticket);
   const repair = ticket.repairOf ? state.history[ticket.repairOf] : null;
-  const prior = state.dispatches.find(item => item.id === ticket.researchDispatch);
+  const researchList = ticketResearchDispatches(state, ticket);
+  const prior = researchList.findLast(item => item.status === "pending") ?? researchList.at(-1) ?? null;
+  const settledCards = researchList.filter(item => item.card).map(item => ({ receipt: item.card, ...store.json(item.card) }));
   const proposer = state.dispatches.find(item => item.ticket === ticket.id && item.arm === ticket.arm);
   const parents = ticket.parents.map(id => state.history[id]);
   const primary = primaryOf(state, ticket);
@@ -413,8 +545,9 @@ function proposalBrief(store, config, state, ticket) {
       repair: repair ? { artifact: repair.artifact, bundle: repair.bundle,
         findings: state.ledger.filter(vote => vote.bundle === repair.bundle && vote.verdict === "VETO")
           .flatMap(vote => vote.findings.filter(item => item.kind === "hard")) } : null,
-      research: prior?.card ? store.json(prior.card) : null,
+      research: settledCards.length ? store.json(settledCards.at(-1).receipt) : null,
       ...(isV2 ? {
+        researchCards: settledCards,
         parentId: primary.artifact,
         intent: ticket.intent,
         editBudget: ticket.editBudget,
@@ -436,9 +569,10 @@ function proposalBrief(store, config, state, ticket) {
   };
 }
 
-function selectTransition(store, config, state, tx) {
-  if (state.activeTicket) {
-    const ticket = state.tickets[state.activeTicket];
+function selectTransition(store, config, state, tx, { parallel = false } = {}) {
+  const inFlightIds = activeTicketIds(state);
+  if (!parallel && inFlightIds.length) {
+    const ticket = state.tickets[inFlightIds[0]];
     return ticket.status === "SELECTED" && state.phase === "ACTIVE" ? proposalBrief(store, config, state, ticket) :
       ticketResult(ticket, { seat: expectedSeat(state, ticket), phase: state.phase });
   }
@@ -489,9 +623,13 @@ function selectTransition(store, config, state, tx) {
   }
   if (!choice) {
     const historicalArms = state.readiness.flatMap(ready => ready.arms);
+    const inFlightTickets = inFlightIds.map(id => state.tickets[id]).filter(Boolean);
+    const inFlightArms = inFlightTickets.map(t => t.arm);
+    const inFlightFamilies = inFlightTickets.map(t => ticketArm(state, t)?.family).filter(Boolean);
     choice = chooseOperators({ arms, historicalArms, dispatches: state.dispatches, tickets: state.tickets,
       rounds: state.rounds, ordinal: state.nextAttempt, round: state.round, profile: config.profile,
-      pair: bestPair(store, config, state), affordable, version: config.version, forceExploit });
+      pair: bestPair(store, config, state), affordable, version: config.version, forceExploit,
+      inFlightArms, inFlightFamilies });
   }
   if (!choice) return { phase: state.phase, reason: arms.some(arm => !["research", "combine"].includes(arm.role))
     ? "UNFUNDED_PATH" : "NO_READY_PROPOSER", closeRound: arms.some(arm => !["research", "combine"].includes(arm.role)) };
@@ -533,13 +671,96 @@ function selectTransition(store, config, state, tx) {
   if (research) ticket.researchDispatch = dispatch(state, ticket, research).id;
   dispatch(state, ticket, arm);
   state.tickets[id] = ticket;
-  state.activeTicket = id;
+  addActiveTicket(state, id);
+  const slotNum = current.filter(t => !t.repairOf).length + (repairing ? 0 : 1);
+  logEvent(store, config, state, {
+    event: "ticket_selected",
+    ticketObj: ticket,
+    parentLabels: parents.map(pid => shortCandidateTag(state, pid)),
+    parentScoreDisplay: formatCoordValue(parent?.scalar, combinedCoordOf(config)),
+    slotInfo: repairing ? "repair" : `${slotNum}/${config.profile.slots}`,
+    researchScheduled: Boolean(research),
+  });
+  writeRoundProgress(store, config, state, {
+    currentStepId: "propose",
+    headline: `Round ${state.round + 1}: Proposers working (${activeTicketIds(state).length}/${config.profile.slots} slot${config.profile.slots === 1 ? "" : "s"})`,
+    currentDetail: research
+      ? `Slot ${slotNum}: awaiting @web-researcher before ${arm.model || arm.principal}`
+      : `Slot ${slotNum}: ${arm.model || arm.principal} (${intent ?? arm.role}) editing isolated workspace`,
+  });
   return proposalBrief(store, config, state, ticket);
 }
 
 export function selectTicket(store, input) {
   return store.mutate(requestId(input), ["select", input],
-    (config, state, tx) => selectTransition(store, config, state, tx));
+    (config, state, tx) => selectTransition(store, config, state, tx, { parallel: input.parallel === true }));
+}
+
+export function selectBatch(store, input) {
+  return store.mutate(requestId(input), ["select-batch", input], (config, state, tx) => {
+    const requested = input.count === undefined ? config.profile.slots : input.count;
+    requireThat(Number.isSafeInteger(requested) && requested >= 1 && requested <= config.profile.slots,
+      "INVALID_BATCH_COUNT");
+    const selected = [];
+    let stopInfo = null;
+    for (let i = 0; i < requested; i++) {
+      const res = selectTransition(store, config, state, tx, { parallel: true });
+      if (res.ticket) selected.push(res);
+      else {
+        stopInfo = res;
+        break;
+      }
+    }
+    return {
+      round: state.round,
+      slots: config.profile.slots,
+      activeCount: activeTicketIds(state).length,
+      selected,
+      ...(stopInfo ? { stopped: stopInfo } : {}),
+    };
+  });
+}
+
+export function requestResearch(store, input) {
+  return store.mutate(requestId(input), ["request-research", input], (config, state, tx) => {
+    const ticket = state.tickets[input.ticket];
+    requireThat(ticket && activeTicketIds(state).includes(ticket.id) && ticket.status === "SELECTED" &&
+      state.phase === "ACTIVE", "UNEXPECTED_TICKET", undefined, 3);
+    const query = typeof input.query === "string" ? input.query.trim() : "";
+    requireThat(query.length > 0 && Buffer.byteLength(query) <= 2048, "INVALID_RESEARCH_QUERY");
+    const existing = ticketResearchDispatches(state, ticket);
+    requireThat(existing.length < MAX_RESEARCH_PER_TICKET, "RESEARCH_LIMIT_PER_TICKET", undefined, 3);
+    const readyArms = latest(state).arms.filter(arm => arm.role === "research" && arm.transport === "native");
+    requireThat(readyArms.length > 0, "NO_RESEARCH_ARM", "No native @web-researcher arm in current preflight", 3);
+    const remaining = available(config, state);
+    const chosen = (input.arm ? readyArms.find(arm => arm.id === input.arm) : null) ??
+      readyArms.find(arm => fits(armNeed(arm), remaining));
+    requireThat(chosen && fits(armNeed(chosen), remaining), "UNFUNDED_PATH", undefined, 5);
+    const item = dispatch(state, ticket, chosen, existing.length);
+    track(state, ticket, armNeed(chosen));
+    if (!ticket.researchDispatch) ticket.researchDispatch = item.id;
+    else {
+      ticket.researchDispatches = [...new Set([...ticketResearchIds(ticket), item.id])];
+    }
+    const bottleneck = typeof input.bottleneck === "string" && input.bottleneck.trim()
+      ? input.bottleneck.trim() : ticket.target;
+    logEvent(store, config, state, {
+      event: "research_requested",
+      ticketObj: ticket,
+      query,
+      bottleneck,
+    });
+    writeRoundProgress(store, config, state, {
+      currentStepId: "propose",
+      headline: `Round ${state.round + 1}: @web-researcher searching external references`,
+      currentDetail: `Ticket #${ticket.ordinal + 1} lookup: "${query.slice(0, 80)}"`,
+    });
+    return {
+      ticket: ticket.id,
+      researchTask: { operation: item.id, arm: chosen, bottleneck, query },
+      activeResearchCount: existing.length + 1,
+    };
+  });
 }
 
 function settle(tx, state, ticket, item, arm, receipt, response) {
@@ -553,7 +774,7 @@ function settle(tx, state, ticket, item, arm, receipt, response) {
 
 function credit(config, state, ticket, candidate, status = null) {
   const proposer = state.dispatches.find(d => d.ticket === ticket.id && d.arm === ticket.arm);
-  const researcher = state.dispatches.find(d => d.id === ticket.researchDispatch);
+  const researchers = ticketResearchDispatches(state, ticket);
   const evaluated = ticket.artifact ? state.history[ticket.artifact] : null;
   const infraIncomplete = status === "INCOMPLETE" && (
     !evaluated || !Number.isSafeInteger(evaluated.scalar) ||
@@ -561,15 +782,24 @@ function credit(config, state, ticket, candidate, status = null) {
   );
   if (config.version === 2 && infraIncomplete) {
     if (proposer) proposer.reward = null;
-    if (researcher) researcher.reward = null;
+    for (const r of researchers) r.reward = null;
     return;
   }
   const scored = status === "ADMITTED" ? candidate :
     (config.version === 2 && status === "INCOMPLETE" && !infraIncomplete ? evaluated : null);
   const amount = reward(scored, ticket.parents.map(id => state.history[id]), baselineOf(state), config);
-  const shares = assignCredit(amount, Boolean(researcher?.card));
+  const assistedList = researchers.filter(r => Boolean(r.card));
+  const shares = assignCredit(amount, assistedList.length > 0);
   if (proposer && ["ok", "invalid"].includes(proposer.status)) proposer.reward = shares.proposer;
-  if (researcher && ["ok", "invalid"].includes(researcher.status)) researcher.reward = shares.research;
+  const eligible = researchers.filter(r => ["ok", "invalid"].includes(r.status));
+  if (eligible.length) {
+    const perResearcher = assistedList.length > 0
+      ? Math.floor(shares.research / assistedList.length)
+      : 0;
+    for (const r of eligible) {
+      r.reward = r.card ? perResearcher : 0;
+    }
+  }
 }
 
 function finish(config, state, tx, ticket, status, reason, candidate = null, extra = {}) {
@@ -578,8 +808,10 @@ function finish(config, state, tx, ticket, status, reason, candidate = null, ext
   ticket.reason = reason;
   if (candidate) candidate.status = status;
   credit(config, state, ticket, status === "ADMITTED" ? candidate : null, status);
-  state.activeTicket = null;
-  if (state.phase === "WAITING_VERIFIER") state.phase = "ACTIVE";
+  removeActiveTicket(state, ticket.id);
+  if (state.phase === "WAITING_VERIFIER" && !activeTicketIds(state).some(id => state.tickets[id]?.status === "VERIFYING")) {
+    state.phase = "ACTIVE";
+  }
   return ticketResult(ticket, extra);
 }
 
@@ -657,11 +889,14 @@ function candidateGuard(store, config, state, ticket, workspace) {
 export function submit(store, input) {
   return store.mutate(requestId(input), ["submit", input], (config, state, tx) => {
     const ticket = state.tickets[input.ticket];
-    requireThat(ticket && ticket.id === state.activeTicket && ticket.status === "SELECTED" && state.phase === "ACTIVE",
+    requireThat(ticket && activeTicketIds(state).includes(ticket.id) && ticket.status === "SELECTED" && state.phase === "ACTIVE",
       "UNEXPECTED_TICKET", undefined, 3);
     const arm = ticketArm(state, ticket);
-    const researcher = state.dispatches.find(item => item.id === ticket.researchDispatch);
+    const researchList = ticketResearchDispatches(state, ticket);
     if (Object.hasOwn(input, "card")) {
+      const researcher = (input.operation
+        ? researchList.find(item => item.id === input.operation)
+        : researchList.findLast(item => item.status === "pending")) ?? researchList.at(-1);
       requireThat(researcher, "UNEXPECTED_RESEARCH", undefined, 3);
       const worker = state.readiness.find(x => x.epoch === researcher.epoch).arms.find(x => x.id === researcher.arm);
       settle(tx, state, ticket, researcher, worker, input.dispatchReceipt, { card: input.card });
@@ -671,18 +906,54 @@ export function submit(store, input) {
         researcher.status = "invalid";
         researcher.reward = 0;
       }
-      return { ticket: ticket.id, researchReceipt: researcher.card, ...proposalBrief(store, config, state, ticket) };
+      logEvent(store, config, state, {
+        event: "research_recorded",
+        ticketObj: ticket,
+        status: researcher.status,
+        researchCard: card ? { receipt: researcher.card, ...card } : null,
+      });
+      writeRoundProgress(store, config, state, {
+        currentStepId: "propose",
+        headline: `Round ${state.round + 1}: Research card pinned — proposer resuming`,
+        currentDetail: card?.technique ? `Pinned "${card.technique}" for Ticket #${ticket.ordinal + 1}` : `Research settled (${researcher.status})`,
+      });
+      const researchReceipts = researchList.map(item => item.card).filter(Boolean);
+      return {
+        ticket: ticket.id,
+        researchReceipt: researcher.card,
+        ...(researchReceipts.length > 1 ? { researchReceipts } : {}),
+        ...proposalBrief(store, config, state, ticket),
+      };
     }
-    requireThat(!researcher || researcher.status !== "pending", "RESEARCH_NOT_FROZEN", undefined, 3);
-    requireThat((input.researchReceipt ?? null) === (researcher?.card ?? null), "RESEARCH_RECEIPT_MISMATCH", undefined, 3);
+    requireThat(!researchList.some(item => item.status === "pending"), "RESEARCH_NOT_FROZEN", undefined, 3);
+    const settledReceipts = researchList.map(item => item.card).filter(Boolean);
+    const latestReceipt = settledReceipts.at(-1) ?? null;
+    if (input.researchReceipts !== undefined) {
+      requireThat(Array.isArray(input.researchReceipts) &&
+        canonical(input.researchReceipts) === canonical(settledReceipts), "RESEARCH_RECEIPT_MISMATCH", undefined, 3);
+    } else if (settledReceipts.length <= 1) {
+      requireThat((input.researchReceipt ?? null) === latestReceipt, "RESEARCH_RECEIPT_MISMATCH", undefined, 3);
+    } else {
+      requireThat(input.researchReceipt === undefined || input.researchReceipt === latestReceipt,
+        "RESEARCH_RECEIPT_MISMATCH", undefined, 3);
+    }
     requireThat(typeof input.hypothesis === "string" && Buffer.byteLength(input.hypothesis) <= 4096 &&
       (input.workspace === null || typeof input.workspace === "string"), "INVALID_SUBMISSION");
     const proposer = state.dispatches.find(item => item.ticket === ticket.id && item.arm === ticket.arm);
+    const receiptField = input.researchReceipts !== undefined
+      ? { researchReceipts: input.researchReceipts }
+      : { researchReceipt: input.researchReceipt ?? null };
     settle(tx, state, ticket, proposer, arm, input.dispatchReceipt, { workspace: input.workspace, hypothesis: input.hypothesis,
-      researchReceipt: input.researchReceipt ?? null });
+      ...receiptField });
     ticket.hypothesis = input.hypothesis;
-    if (proposer.status !== "ok") return finish(config, state, tx, ticket,
-      proposer.status === "infra" ? "INCOMPLETE" : "REJECTED", proposer.status === "infra" ? "PROVIDER_FAILURE" : "INVALID_PROPOSAL");
+    if (proposer.status !== "ok") {
+      const out = finish(config, state, tx, ticket,
+        proposer.status === "infra" ? "INCOMPLETE" : "REJECTED", proposer.status === "infra" ? "PROVIDER_FAILURE" : "INVALID_PROPOSAL");
+      logEvent(store, config, state, {
+        event: "candidate_evaluated", ticketObj: ticket, status: out.status, reason: out.reason,
+      });
+      return out;
+    }
     let guarded;
     try {
       const assigned = store.workspace(ticket.id, startingPoint(store, config, state, ticket).snapshot);
@@ -691,7 +962,11 @@ export function submit(store, input) {
     } catch (error) {
       if (!(error instanceof EngineError) && !error.code) throw error;
       store.receipt({ ticket: ticket.id, stage: "guard", decision: error.code });
-      return finish(config, state, tx, ticket, "REJECTED", error.code);
+      const out = finish(config, state, tx, ticket, "REJECTED", error.code);
+      logEvent(store, config, state, {
+        event: "candidate_evaluated", ticketObj: ticket, status: out.status, reason: out.reason,
+      });
+      return out;
     }
     const { candidate, inspection, start, units, reason } = guarded;
     const prior = state.history[candidate.artifact];
@@ -700,7 +975,11 @@ export function submit(store, input) {
         state.history[candidate.artifact] = candidate;
         candidate.eval = store.receipt({ ticket: ticket.id, stage: "guard", decision: reason });
       }
-      return finish(config, state, tx, ticket, "REJECTED", reason ?? "EXACT_DUPLICATE", prior ? null : candidate);
+      const out = finish(config, state, tx, ticket, "REJECTED", reason ?? "EXACT_DUPLICATE", prior ? null : candidate);
+      logEvent(store, config, state, {
+        event: "candidate_evaluated", ticketObj: ticket, artifact: candidate.artifact, status: out.status, reason: out.reason,
+      });
+      return out;
     }
     const parent = primaryOf(state, ticket);
     const baselineUnits = unitMap(store, config, config.baseline);
@@ -713,13 +992,22 @@ export function submit(store, input) {
     state.history[candidate.artifact] = candidate;
     if (!novelty.allowed) {
       candidate.eval = store.receipt({ ticket: ticket.id, stage: "novelty", decision: "STRUCTURAL_DUPLICATE" });
-      return finish(config, state, tx, ticket, "REJECTED", "STRUCTURAL_DUPLICATE", candidate);
+      const out = finish(config, state, tx, ticket, "REJECTED", "STRUCTURAL_DUPLICATE", candidate);
+      logEvent(store, config, state, {
+        event: "candidate_evaluated", ticketObj: ticket, artifact: candidate.artifact, status: out.status, reason: out.reason,
+      });
+      return out;
     }
     const control = [baselineOf(state), ...ticket.parents.map(id => state.history[id])]
       .sort((a, b) => b.vector[ticket.target] - a.vector[ticket.target] || compare(a.artifact, b.artifact))[0];
     ticket.status = "EVALUATING";
+    const prevBest = progress(state.archive, state.history, config).best;
     const context = evaluationContext(store, config, store.inputs(), tx, ticket.id);
-    const { evaluation, asi } = evaluateCandidate(context, candidate, parent, control, ticket, novelty, small);
+    const evalStarted = Date.now();
+    const cCoord = combinedCoordOf(config);
+    const candTag = shortCandidateTag(state, candidate.artifact);
+    const onEvalProgress = makeEvalProgressWriter(store, config, state, ticket, arm, candTag, cCoord, evalStarted);
+    const { evaluation, asi, stages } = evaluateCandidate(context, candidate, parent, control, ticket, novelty, small, "", onEvalProgress);
     release(tx, ticket, publicNeed(config));
     const route = evaluation.decision === "PASS"
       ? classifyAdmissionRoute(state.archive, state.history, config, candidateWith(candidate, evaluation), parent)
@@ -732,10 +1020,29 @@ export function submit(store, input) {
       candidate.evalFailure = evaluation.failure ?? null;
     }
     saveEvaluation(store, candidate, evaluation);
+    const scoreSummary = buildScoreSummary(config, state, candidate, parent, stages);
     if (evaluation.decision !== "PASS") {
       const incomplete = /^(EVALUATOR_|RUNNER_|INTERRUPTED|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(evaluation.decision);
-      const extra = config.version === 2 && evaluation.failure ? { failure: evaluation.failure } : {};
-      return finish(config, state, tx, ticket, incomplete ? "INCOMPLETE" : "REJECTED", evaluation.decision, candidate, extra);
+      const extra = {
+        ...(config.version === 2 && evaluation.failure ? { failure: evaluation.failure } : {}),
+        ...(config.version === 2 ? { scoreSummary } : {}),
+      };
+      const out = finish(config, state, tx, ticket, incomplete ? "INCOMPLETE" : "REJECTED", evaluation.decision, candidate, extra);
+      logEvent(store, config, state, {
+        event: "candidate_evaluated",
+        ticketObj: ticket,
+        artifact: candidate.artifact,
+        status: out.status,
+        reason: out.reason,
+        admissionRoute: route,
+        scores: scoreSummary,
+      });
+      writeRoundProgress(store, config, state, {
+        currentStepId: activeTicketIds(state).length ? "propose" : "close_round",
+        headline: `Round ${state.round + 1}: ${candTag} ${out.status} (${out.reason})`,
+        evalSubstep: `${candTag} ${out.status}: ${out.reason}${scoreSummary.minibatchAfterDisplay ? ` (Subsample ${scoreSummary.minibatchBeforeDisplay} -> ${scoreSummary.minibatchAfterDisplay})` : ""}`,
+      });
+      return out;
     }
     ticket.bundle = published(store, config, state, ticket, candidate, evaluation, inspection, asi);
     candidate.bundle = ticket.bundle;
@@ -745,17 +1052,36 @@ export function submit(store, input) {
       state.phase = "WAITING_VERIFIER";
       ticket.reason = "WAITING_VERIFIER";
     }
-    return ticketResult(ticket, { seat: ticket.panel.length ? 0 : null });
+    logEvent(store, config, state, {
+      event: "candidate_evaluated",
+      ticketObj: ticket,
+      artifact: candidate.artifact,
+      status: ticket.status,
+      admissionRoute: route,
+      panelSize: ticket.panel.length,
+      isBetterThanBest: Number.isSafeInteger(candidate.scalar) && candidate.scalar > prevBest,
+      scores: scoreSummary,
+    });
+    writeRoundProgress(store, config, state, {
+      currentStepId: "verify",
+      headline: `Round ${state.round + 1}: ${candTag} passed validation (${scoreSummary.validationDisplay}) — awaiting verifier panel`,
+      evalSubstep: `${candTag} Valset ${scoreSummary.validationDisplay} (Δparent ${scoreSummary.deltaParentDisplay})`,
+      verifyDetail: `Panel: ${ticket.panel.length} seat(s) · awaiting Stage 0 replay`,
+    });
+    return ticketResult(ticket, {
+      seat: ticket.panel.length ? 0 : null,
+      ...(config.version === 2 ? { scoreSummary } : {}),
+    });
   });
 }
 
 export function retryEval(store, input) {
   return store.mutate(requestId(input), ["retry-eval", input], (config, state, tx) => {
     requireThat(config.version === 2, "RETRY_UNSUPPORTED_VERSION", undefined, 3);
-    requireThat(state.phase === "ACTIVE" && !state.activeTicket, "RUN_NOT_ACTIVE", state.phase, 3);
+    requireThat(state.phase === "ACTIVE", "RUN_NOT_ACTIVE", state.phase, 3);
     const ticket = state.tickets[input.ticket];
-    requireThat(ticket && ticket.round === state.round && ticket.status === "INCOMPLETE" &&
-      /^EVALUATOR_/.test(ticket.reason ?? ""), "UNEXPECTED_TICKET", undefined, 3);
+    requireThat(ticket && !activeTicketIds(state).includes(ticket.id) && ticket.round === state.round &&
+      ticket.status === "INCOMPLETE" && /^EVALUATOR_/.test(ticket.reason ?? ""), "UNEXPECTED_TICKET", undefined, 3);
     const retries = ticket.evalRetries ?? 0;
     requireThat(retries < config.profile.maxEvalRetries, "EVAL_RETRY_EXHAUSTED", undefined, 3);
     const candidate = state.history[ticket.artifact];
@@ -770,7 +1096,7 @@ export function retryEval(store, input) {
     ticket.reason = null;
     ticket.status = "EVALUATING";
     candidate.status = "PENDING";
-    state.activeTicket = ticket.id;
+    addActiveTicket(state, ticket.id);
     track(state, ticket, plan.need);
     const start = startingPoint(store, config, state, ticket);
     const baselineUnits = unitMap(store, config, config.baseline);
@@ -787,8 +1113,13 @@ export function retryEval(store, input) {
       .sort((a, b) => b.vector[ticket.target] - a.vector[ticket.target] || compare(a.artifact, b.artifact))[0];
     const inspection = inspectChanges(config.scope, store.snapshot(config.baseline), store.snapshot(candidate.snapshot),
       id => store.blob(id), { newModes: store.inputs().newModes });
+    const prevBest = progress(state.archive, state.history, config).best;
     const context = evaluationContext(store, config, store.inputs(), tx, ticket.id);
-    const { evaluation, asi } = evaluateCandidate(context, candidate, parent, control, ticket, novelty, small, `retry-${ticket.evalRetries}`);
+    const evalStarted = Date.now();
+    const cCoord = combinedCoordOf(config);
+    const candTag = shortCandidateTag(state, candidate.artifact);
+    const onEvalProgress = makeEvalProgressWriter(store, config, state, ticket, arm, candTag, cCoord, evalStarted);
+    const { evaluation, asi, stages } = evaluateCandidate(context, candidate, parent, control, ticket, novelty, small, `retry-${ticket.evalRetries}`, onEvalProgress);
     release(tx, ticket, publicNeed(config));
     const route = evaluation.decision === "PASS"
       ? classifyAdmissionRoute(state.archive, state.history, config, candidateWith(candidate, evaluation), parent)
@@ -797,10 +1128,21 @@ export function retryEval(store, input) {
     candidate.admissionRoute = evaluation.decision === "PASS" ? route : "none";
     candidate.evalFailure = evaluation.failure ?? null;
     saveEvaluation(store, candidate, evaluation);
+    const scoreSummary = buildScoreSummary(config, state, candidate, parent, stages);
     if (evaluation.decision !== "PASS") {
       const incomplete = /^(EVALUATOR_|RUNNER_|INTERRUPTED|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(evaluation.decision);
-      const extra = { evalRetries: ticket.evalRetries, ...(evaluation.failure ? { failure: evaluation.failure } : {}) };
-      return finish(config, state, tx, ticket, incomplete ? "INCOMPLETE" : "REJECTED", evaluation.decision, candidate, extra);
+      const extra = { evalRetries: ticket.evalRetries, scoreSummary, ...(evaluation.failure ? { failure: evaluation.failure } : {}) };
+      const out = finish(config, state, tx, ticket, incomplete ? "INCOMPLETE" : "REJECTED", evaluation.decision, candidate, extra);
+      logEvent(store, config, state, {
+        event: "candidate_evaluated",
+        ticketObj: ticket,
+        artifact: candidate.artifact,
+        status: out.status,
+        reason: out.reason,
+        admissionRoute: route,
+        scores: scoreSummary,
+      });
+      return out;
     }
     ticket.bundle = published(store, config, state, ticket, candidate, evaluation, inspection, asi);
     candidate.bundle = ticket.bundle;
@@ -810,7 +1152,17 @@ export function retryEval(store, input) {
       state.phase = "WAITING_VERIFIER";
       ticket.reason = "WAITING_VERIFIER";
     }
-    return ticketResult(ticket, { seat: ticket.panel.length ? 0 : null, evalRetries: ticket.evalRetries });
+    logEvent(store, config, state, {
+      event: "candidate_evaluated",
+      ticketObj: ticket,
+      artifact: candidate.artifact,
+      status: ticket.status,
+      admissionRoute: route,
+      panelSize: ticket.panel.length,
+      isBetterThanBest: Number.isSafeInteger(candidate.scalar) && candidate.scalar > prevBest,
+      scores: scoreSummary,
+    });
+    return ticketResult(ticket, { seat: ticket.panel.length ? 0 : null, evalRetries: ticket.evalRetries, scoreSummary });
   });
 }
 
@@ -853,6 +1205,22 @@ export function verifyEval(store, input) {
         state.phase = "WAITING_VERIFIER";
         ticket.reason = response.error;
       }
+      const seatReviewer = reviewers(state, ticket)[input.seat];
+      logEvent(store, config, state, {
+        event: "verifier_replay",
+        ticketObj: ticket,
+        verifier: {
+          seat: input.seat,
+          reviewer: seatReviewer?.model ?? seatReviewer?.principal ?? `seat-${input.seat}`,
+          replayPassed: response.passed,
+          error: response.error ?? null,
+        },
+      });
+      writeRoundProgress(store, config, state, {
+        currentStepId: "verify",
+        headline: `Round ${state.round + 1}: Replay seat ${input.seat} ${response.passed ? "PASS" : "FAIL"}`,
+        verifyDetail: `Seat ${input.seat} (${seatReviewer?.model ?? seatReviewer?.principal ?? "reviewer"}): replay ${response.passed ? "PASS — awaiting vote" : `FAIL (${response.error})`}`,
+      });
     }
     const receipt = found.evaluation;
     const retry = currentVotes(state, ticket).filter(vote => vote.seat === input.seat && vote.verdict === "INCOMPLETE").length;
@@ -868,7 +1236,7 @@ function verifyingTicket(state, input, forVote = false) {
     isNatural(input.seat) && input.seat < ticket.panel.length, "STALE_VERIFICATION", undefined, 3);
   const existing = currentVotes(state, ticket).filter(vote => vote.seat === input.seat);
   requireThat(!forVote || !existing.some(vote => vote.verdict !== "INCOMPLETE"), "CONFLICT", "Seat already voted", 3);
-  requireThat(state.activeTicket === ticket.id && ticket.status === "VERIFYING" &&
+  requireThat(activeTicketIds(state).includes(ticket.id) && ticket.status === "VERIFYING" &&
     ["ACTIVE", "WAITING_VERIFIER"].includes(state.phase) && expectedSeat(state, ticket) === input.seat &&
     existing.length < 2, "UNEXPECTED_VERIFIER_SEAT", undefined, 3);
   return ticket;
@@ -908,6 +1276,13 @@ export function vote(store, input) {
       const reason = previous.length ? "WAITING_VERIFIER" : "VERIFIER_RETRY";
       ticket.reason = reason;
       if (previous.length) state.phase = "WAITING_VERIFIER";
+      logEvent(store, config, state, {
+        event: "verifier_vote",
+        ticketObj: ticket,
+        ticketStatus: ticket.status,
+        reason,
+        verifier: { seat: input.seat, reviewer: reviewer.model ?? reviewer.principal, verdict: decision.verdict, findingsCount: decision.findings.length },
+      });
       return ticketResult(ticket, { seat: input.seat, phase: state.phase });
     }
     if (decision.verdict === "VETO") {
@@ -915,17 +1290,73 @@ export function vote(store, input) {
       if (!ticket.repairOf && !state.repairUsed.includes(ticket.root) && !stopReason(config, state) &&
           repairFunded(config, state, ticket)) {
         ticket.status = "REPAIRABLE";
+        logEvent(store, config, state, {
+          event: "verifier_vote",
+          ticketObj: ticket,
+          ticketStatus: "REPAIRABLE",
+          reason: "HARD_VETO",
+          verifier: { seat: input.seat, reviewer: reviewer.model ?? reviewer.principal, verdict: "VETO", findingsCount: decision.findings.length },
+        });
         return ticketResult(ticket);
       }
+      logEvent(store, config, state, {
+        event: "verifier_vote",
+        ticketObj: ticket,
+        ticketStatus: "REJECTED",
+        reason: "HARD_VETO",
+        verifier: { seat: input.seat, reviewer: reviewer.model ?? reviewer.principal, verdict: "VETO", findingsCount: decision.findings.length },
+      });
       return result;
     }
     const next = expectedSeat(state, ticket);
-    if (next !== null) return ticketResult(ticket, { seat: next, reason: null });
+    if (next !== null) {
+      logEvent(store, config, state, {
+        event: "verifier_vote",
+        ticketObj: ticket,
+        ticketStatus: ticket.status,
+        verifier: { seat: input.seat, reviewer: reviewer.model ?? reviewer.principal, verdict: "PASS", findingsCount: decision.findings.length },
+      });
+      return ticketResult(ticket, { seat: next, reason: null });
+    }
     requireThat(!state.ledger.some(item => item.bundle === ticket.bundle && item.verdict === "VETO"),
       "BUNDLE_VETOED", undefined, 3);
-    if (hardStop(config, state)) return finish(config, state, tx, ticket, "INCOMPLETE", hardStop(config, state), candidate);
+    if (hardStop(config, state)) {
+      const out = finish(config, state, tx, ticket, "INCOMPLETE", hardStop(config, state), candidate);
+      logEvent(store, config, state, {
+        event: "verifier_vote",
+        ticketObj: ticket,
+        ticketStatus: out.status,
+        reason: out.reason,
+        verifier: { seat: input.seat, reviewer: reviewer.model ?? reviewer.principal, verdict: "PASS", findingsCount: decision.findings.length },
+      });
+      return out;
+    }
+    const prevFront = [...state.archive.front];
+    const prevProg = progress(state.archive, state.history, config);
     admit(state.archive, state.history, config, candidate);
-    return finish(config, state, tx, ticket, "ADMITTED", null, candidate);
+    const parent = primaryOf(state, ticket);
+    const scoreSummary = buildScoreSummary(config, state, candidate, parent);
+    const pareto = paretoSnapshot(config, state, prevFront, prevProg.hv);
+    const isNewBest = Number.isSafeInteger(candidate.scalar) && candidate.scalar > prevProg.best;
+    const out = finish(config, state, tx, ticket, "ADMITTED", null, candidate,
+      config.version === 2 ? { scoreSummary, pareto, isNewBest } : {});
+    logEvent(store, config, state, {
+      event: "verifier_vote",
+      ticketObj: ticket,
+      artifact: candidate.artifact,
+      ticketStatus: "ADMITTED",
+      isNewBest,
+      scores: scoreSummary,
+      pareto,
+      verifier: { seat: input.seat, reviewer: reviewer.model ?? reviewer.principal, verdict: "PASS", findingsCount: decision.findings.length },
+    });
+    writeRoundProgress(store, config, state, {
+      currentStepId: activeTicketIds(state).length ? "propose" : "close_round",
+      headline: `Round ${state.round + 1}: ${shortCandidateTag(state, candidate.artifact)} ADMITTED (${scoreSummary.validationDisplay}${isNewBest ? " ★ NEW BEST" : ""})`,
+      verifyDetail: `All ${ticket.panel.length} seat(s) PASS -> ADMITTED`,
+      lastScoreLine: `Best ${pareto.bestTag} ${pareto.bestDisplay} | Front [${pareto.frontier.join(", ")}] | HV ${pareto.hv}`,
+    });
+    return out;
   });
 }
 
@@ -961,9 +1392,10 @@ function lessonsFrom(store, config, state) {
     if (impact <= 0) continue;
     events.push({ kind: "gain", unit, signal, action: ticket.hypothesis, evidence: child.eval, round: child.round, impact,
       ...(attribution !== undefined ? { attribution } : {}) });
-    const card = state.dispatches.find(item => item.id === ticket.researchDispatch)?.card;
-    if (card) events.push({ kind: "research", unit, signal, action: store.json(card).hypothesis,
-      evidence: card, round: child.round, impact, ...(attribution !== undefined ? { attribution } : {}) });
+    for (const r of ticketResearchDispatches(state, ticket)) {
+      if (r.card) events.push({ kind: "research", unit, signal, action: store.json(r.card).hypothesis,
+        evidence: r.card, round: child.round, impact, ...(attribution !== undefined ? { attribution } : {}) });
+    }
   }
   return distill(events);
 }
@@ -1006,6 +1438,12 @@ function completeRelease(store, originalId) {
       state.reason = "RELEASE_BUDGET_EXHAUSTED";
       return statusOf(config, state);
     }
+    writeRoundProgress(store, config, state, {
+      currentStepId: "hidden_release",
+      stageGroup: "release",
+      headline: "Finalizing: Running sealed release evaluation",
+      releaseDetail: "Evaluating finalist on sealed holdout split",
+    });
     const result = evaluateRelease(evaluationContext(store, config, store.inputs(), tx), candidate, baselineOf(state));
     state.hiddenReceipt = store.receipt({ version: 1, bundle: candidate.bundle, finalist: candidate.artifact,
       contract: config.contractHash, evaluation: result, passed: result.decision === "PASS" && result.correct }, true);
@@ -1013,6 +1451,22 @@ function completeRelease(store, originalId) {
     state.phase = result.decision === "PASS" && result.correct ? "RELEASE_READY" : "NO_RELEASE";
     if (state.phase === "NO_RELEASE") state.reason = result.decision === "EVALUATOR_BOUNDARY_UNAVAILABLE"
       ? result.decision : "HIDDEN_RELEASE_FAILED";
+    const relPareto = paretoSnapshot(config, state);
+    logEvent(store, config, state, {
+      event: "release_evaluated",
+      artifact: candidate.artifact,
+      phase: state.phase,
+      passed: state.phase === "RELEASE_READY",
+      reason: state.reason,
+      pareto: relPareto,
+    });
+    writeRoundProgress(store, config, state, {
+      currentStepId: "done",
+      stageGroup: "done",
+      headline: state.phase === "RELEASE_READY" ? "Release Ready — awaiting apply confirmation" : `Release closed (${state.reason})`,
+      releaseDetail: state.phase === "RELEASE_READY" ? "Sealed release PASS" : `Sealed release FAIL (${state.reason})`,
+      lastScoreLine: `Finalist ${shortCandidateTag(state, candidate.artifact)} | Best ${relPareto.bestDisplay}`,
+    });
     return statusOf(config, state);
   });
 }
@@ -1022,7 +1476,7 @@ export function closeRound(store, input) {
   const result = store.mutate(id, ["close-round", input], (config, state, tx) => {
     if (state.phase === "FINALIZING") return statusOf(config, state);
     requireThat(state.phase === "ACTIVE", "RUN_NOT_ACTIVE", state.phase, 3);
-    requireThat(!state.activeTicket, "ROUND_UNRESOLVED", undefined, 3);
+    requireThat(activeTicketIds(state).length === 0, "ROUND_UNRESOLVED", undefined, 3);
     const tickets = roundTickets(state);
     const reason = stopReason(config, state);
     const funded = hasFundedPath(config, state);
@@ -1035,6 +1489,10 @@ export function closeRound(store, input) {
     const ready = latest(state).arms.some(arm => !["research", "combine"].includes(arm.role));
     requireThat(full || reason || ready && !funded, "ROUND_HAS_AVAILABLE_SLOTS", undefined, 3);
     if (tickets.length) {
+      const prevRoundBest = state.rounds.length
+        ? state.rounds.at(-1).best
+        : baselineOf(state)?.scalar ?? 0;
+      const baseScalar = baselineOf(state)?.scalar ?? 0;
       const number = state.rounds.length + 1;
       rebuild(state.archive, state.history, config, number % config.profile.migration === 0);
       state.lessons = lessonsFrom(store, config, state);
@@ -1047,6 +1505,33 @@ export function closeRound(store, input) {
       const split = splitRound(state.ledger, ids).length > 0;
       state.splitStreak = split ? state.splitStreak + 1 : 0;
       state.rounds.push({ number: state.round, tickets: ids, ...summary, material, split });
+      const cCoord = combinedCoordOf(config);
+      logEvent(store, config, state, {
+        event: "round_closed",
+        round: state.round,
+        pareto: paretoSnapshot(config, state),
+        roundSummary: {
+          number,
+          prevBest: prevRoundBest,
+          prevBestDisplay: formatCoordValue(prevRoundBest, cCoord),
+          best: summary.best,
+          bestDisplay: formatCoordValue(summary.best, cCoord),
+          deltaRoundDisplay: formatCoordDelta(summary.best - prevRoundBest, cCoord),
+          deltaBaseDisplay: formatCoordDelta(summary.best - baseScalar, cCoord),
+          hv: summary.hv,
+          material,
+          split,
+          ticketCount: tickets.length,
+          admitted: tickets.filter(t => t.status === "ADMITTED").length,
+          rejected: tickets.filter(t => t.status === "REJECTED").length,
+          vetoed: tickets.filter(t => t.reason === "HARD_VETO").length,
+        },
+      });
+      writeRoundProgress(store, config, state, {
+        currentStepId: "done",
+        headline: `Round ${number} closed — Best ${formatCoordValue(summary.best, cCoord)} (${formatCoordDelta(summary.best - baseScalar, cCoord)} vs base)`,
+        closeDetail: `${tickets.filter(t => t.status === "ADMITTED").length} admitted · ${tickets.filter(t => t.status === "REJECTED").length} rejected · HV ${summary.hv}`,
+      });
       state.round++;
     }
     const stop = stopReason(config, state) ?? (ready && !funded ? "UNFUNDED_PATH" : null);
@@ -1060,11 +1545,13 @@ export function closeRound(store, input) {
 }
 
 function cancelOutstanding(config, state, tx, ticket) {
+  const researchIds = new Set(ticketResearchIds(ticket));
+  const pendingResearch = state.dispatches.some(d => researchIds.has(d.id) && d.status === "pending");
   for (const item of state.dispatches.filter(item => item.ticket === ticket.id && item.status === "pending")) {
     const arm = state.readiness.find(ready => ready.epoch === item.epoch).arms.find(arm => arm.id === item.arm);
     // A selected researcher runs first. If it is unfinished, its child could not have begun.
-    const research = state.dispatches.find(dispatch => dispatch.id === ticket.researchDispatch);
-    const charge = !research || item.id === research.id || research.status !== "pending" && research.id !== item.id;
+    const isResearch = researchIds.has(item.id);
+    const charge = isResearch || !pendingResearch;
     if (charge) {
       const { dispatches, activeMs, money } = armNeed(arm);
       item.ms = activeMs;
@@ -1072,9 +1559,7 @@ function cancelOutstanding(config, state, tx, ticket) {
       tx.charge({ dispatches, activeMs, money });
     }
     item.status = "infra";
-    if (research?.id === item.id) break;
   }
-  for (const item of state.dispatches.filter(item => item.ticket === ticket.id && item.status === "pending")) item.status = "infra";
   finish(config, state, tx, ticket, "CANCELLED", "USER_STOP");
 }
 
@@ -1082,10 +1567,18 @@ export function stop(store, input) {
   return store.mutate(requestId(input), ["stop", input], (config, state, tx) => {
     if (finished.has(state.phase)) return statusOf(config, state);
     requireThat(state.phase !== "FINALIZING", "RELEASE_FINALIZING", undefined, 3);
-    const ticket = state.tickets[state.activeTicket];
-    if (ticket?.status === "SELECTED") cancelOutstanding(config, state, tx, ticket);
+    for (const id of [...activeTicketIds(state)]) {
+      const ticket = state.tickets[id];
+      if (ticket?.status === "SELECTED") cancelOutstanding(config, state, tx, ticket);
+    }
     state.reason = state.phase === "PAUSED_DEADLOCK" ? "SPLIT_GENERATIONS" : "USER_STOP";
     state.phase = "STOPPED";
+    logEvent(store, config, state, {
+      event: "run_stopped",
+      phase: state.phase,
+      reason: state.reason,
+      pareto: paretoSnapshot(config, state),
+    });
     return statusOf(config, state);
   });
 }
@@ -1147,10 +1640,12 @@ export function resume(store, input) {
     state.readiness.push(ready);
     state.phase = "ACTIVE";
     state.reason = null;
-    const ticket = state.tickets[state.activeTicket];
-    if (ticket?.status === "VERIFYING") refreshPanel(config, state, tx, ticket);
-    else if (ticket?.status === "SELECTED" && !ready.arms.some(item => item.id === ticket.arm &&
-        item.principal === ticketArm(state, ticket).principal)) cancelOutstanding(config, state, tx, ticket);
+    for (const tid of [...activeTicketIds(state)]) {
+      const ticket = state.tickets[tid];
+      if (ticket?.status === "VERIFYING") refreshPanel(config, state, tx, ticket);
+      else if (ticket?.status === "SELECTED" && !ready.arms.some(item => item.id === ticket.arm &&
+          item.principal === ticketArm(state, ticket).principal)) cancelOutstanding(config, state, tx, ticket);
+    }
     return statusOf(config, state);
   });
   return result.phase === "FINALIZING" ? completeRelease(store, id) : result;
@@ -1161,10 +1656,13 @@ function disputedRules(state) {
 }
 
 function statusOf(config, state) {
-  const ticket = state.tickets[state.activeTicket];
+  const activeIds = activeTicketIds(state);
+  const ticket = state.tickets[activeIds[0]];
   return { run: config.runId, contract: config.contractHash, mode: config.mode, phase: state.phase,
     reason: state.reason, round: state.round, attempts: state.nextAttempt, ...progress(state.archive, state.history, config),
-    frontierCount: state.archive.front.length, currentTicket: ticket?.id ?? null, tier: ticket?.tier ?? null,
+    frontierCount: state.archive.front.length, currentTicket: ticket?.id ?? null,
+    ...(activeIds.length > 1 ? { activeTickets: activeIds } : {}),
+    tier: ticket?.tier ?? null,
     missingEvidence: ticket?.status === "VERIFYING" ? ticket.panel.length ? expectedSeat(state, ticket) : "verifier-panel" : null,
     disputedRules: state.splitStreak >= 2 ? disputedRules(state) : [], usage: state.usage, remaining: available(config, state),
     reserved: state.reserved, release: { phase: state.phase, bundle: state.history[state.finalist]?.bundle ?? null },
@@ -1173,6 +1671,20 @@ function statusOf(config, state) {
 
 export function status(store) {
   return statusOf(store.config(), store.state());
+}
+
+export function runLog(store, { tail = 0 } = {}) {
+  const config = store.config();
+  const state = store.state();
+  const data = readRunLog(store, { tail });
+  return {
+    run: config.runId,
+    mode: config.mode,
+    phase: state.phase,
+    round: state.round,
+    pareto: paretoSnapshot(config, state),
+    ...data,
+  };
 }
 
 export function exportReport(store) {
@@ -1228,6 +1740,12 @@ export function exportReport(store) {
       archiveContribution,
       admissionRoute: route,
     };
+    const cCoord = combinedCoordOf(config);
+    const parentDisplay = parent ? formatCoordValue(parent.scalar, cCoord) : null;
+    const candidateDisplay = candidate ? formatCoordValue(candidate.scalar, cCoord) : null;
+    const deltaDisplay = candidate && parent && Number.isSafeInteger(candidate.scalar) && Number.isSafeInteger(parent.scalar)
+      ? formatCoordDelta(candidate.scalar - parent.scalar, cCoord) : null;
+    const researchCards = researchCardsForTicket(store, state, ticket);
     enrichedTickets.push({ ...ticket, ...derived });
     ticketSummary.push({
       ticket: ticket.id,
@@ -1236,18 +1754,32 @@ export function exportReport(store) {
       status: ticket.status,
       reason: ticket.reason,
       arm: ticket.arm,
+      proposer: arm ? { principal: arm.principal, provider: arm.provider, model: arm.model, role: arm.role } : null,
       ...derived,
+      parentDisplay,
+      candidateDisplay,
+      deltaDisplay,
+      objectives: candidate?.vector ? objectiveBreakdown(config, candidate.vector, parent?.vector) : [],
+      researchCards,
       parentUnits: candidate?.parentUnits ?? null,
       parentPatchBytes: candidate?.parentPatchBytes ?? null,
       evalRetries: ticket.evalRetries ?? 0,
       evalFailure: candidate?.evalFailure ?? null,
     });
   }
+  const gepaLog = readRunLog(store, { tail: 40 });
   return { ...statusOf(config, state), profile: config.profile, baseline: baselineOf(state),
     endpointIncumbent: {
       artifact: currentIncumbent.artifact,
       scalar: currentIncumbent.scalar,
       endpointScore: currentIncumbent.vector[endpoint],
+    },
+    pareto: paretoSnapshot(config, state),
+    gepaLog: {
+      logPath: gepaLog.logPath,
+      jsonlPath: gepaLog.jsonlPath,
+      totalEvents: gepaLog.totalEvents,
+      progressText: gepaLog.progressText,
     },
     finalist: state.history[state.finalist] ?? null, frontier: archive.front.map(id => state.history[id]),
     islands: archive.islands, lineage: historySorted(state), rounds: state.rounds,
