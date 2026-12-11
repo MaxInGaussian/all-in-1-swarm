@@ -11,27 +11,15 @@
  *   help     Print CLI usage
  */
 
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { discoverSessions } from "../lib/agy.mjs";
+import { checkAgyExecutable, discoverSessions } from "../lib/agy.mjs";
 import { FeishuBridge } from "../lib/bridge.mjs";
-import { BRIDGE_VERSION, CLI_TIMEOUT_MS, loadConfig } from "../lib/config.mjs";
+import { BRIDGE_VERSION, loadConfig } from "../lib/config.mjs";
 import { LarkClient } from "../lib/lark.mjs";
 import { inspectAgyHeadlessSettings } from "../lib/setup-helpers.mjs";
-
-function checkAgyExecutable(agyBin) {
-  return new Promise((resolve) => {
-    execFile(agyBin, ["--version"], { timeout: CLI_TIMEOUT_MS }, (err, stdout, stderr) => {
-      if (err) {
-        resolve({ ok: false, error: err.message || stderr.trim() || "agy unavailable" });
-        return;
-      }
-      resolve({ ok: true, version: (stdout || stderr || "").trim().split("\n")[0] || "ok" });
-    });
-  });
-}
 
 function inspectEventBus(evStatus) {
   const apps = Array.isArray(evStatus?.apps) ? evStatus.apps : [];

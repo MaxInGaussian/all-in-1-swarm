@@ -71,6 +71,7 @@ export function extractLarkMessageId(parsed) {
 }
 
 export function isRateLimitOrTransientError(err) {
+  if (err?.code === "LARK_CLI_TIMEOUT") return false;
   const msg = String(err?.message || "").toLowerCase();
   const subtype = String(err?.larkError?.subtype || "").toLowerCase();
   const type = String(err?.larkError?.type || "").toLowerCase();
@@ -282,7 +283,9 @@ function runLarkCli(
         return;
       }
       if (timedOut) {
-        rejectPromise(new Error(`lark-cli timed out after ${timeoutMs}ms`));
+        const err = new Error(`lark-cli timed out after ${timeoutMs}ms`);
+        err.code = "LARK_CLI_TIMEOUT";
+        rejectPromise(err);
         return;
       }
       const parsedOut = parseJsonLoose(stdout);
@@ -481,7 +484,7 @@ export class LarkClient {
     };
   }
 
-  async patchCard({ messageId, card }) {
+  async patchCard({ messageId, card, signal = null }) {
     const args = [
       "im",
       "messages",
@@ -494,7 +497,7 @@ export class LarkClient {
       "-",
     ];
     const body = JSON.stringify({ content: JSON.stringify(card) });
-    const res = await this.#execWithRetry(args, { stdinData: body });
+    const res = await this.#execWithRetry(args, { stdinData: body, signal });
     return { ok: true, raw: res.json };
   }
 

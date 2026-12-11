@@ -87,6 +87,7 @@ global.setTimeout = (callback, ms, ...args) => {
     def test_claude_request_deadline(self):
         for value, override, expected in [
             (None, "", "86400000"), (172800, "", "172800000"),
+            (None, "0x10", "86400000"), (None, "1e3", "86400000"),
             (None, "invalid", "86400000"), (None, "12345678", "12345678"),
             (None, "99999999999", "2147483647"),
         ]:
@@ -119,7 +120,7 @@ AbortSignal.timeout = (ms) => {
 };
 global.fetch = async (url, {signal}) => ({
   ok: true, status: 200,
-  body: {cancel: async () => {}},
+  body: {cancel: async () => { throw new Error("stream already closed"); }},
   text: () => new Promise((_, reject) => {
     signal.addEventListener("abort", () => reject(signal.reason), {once: true});
   }),
@@ -130,6 +131,7 @@ global.fetch = async (url, {signal}) => ({
                               check=True)
         provider = json.loads(proc.stdout)["providers"]["glm"]
         self.assertTrue(provider["ping"]["reachable"])
+        self.assertEqual(provider["ping"]["http_status"], 200)
         self.assertEqual(provider["anthropic_check"]["error"], "Request timed out after 120000ms")
 
     def test_delayed_optional_status_stdin(self):

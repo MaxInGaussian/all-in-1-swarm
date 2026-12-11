@@ -76,12 +76,14 @@ function sha256(str) {
 class DashboardCardController {
   constructor({
     larkClient,
+    signal,
     chatId,
     intervalMs = 1600,
     onRotateCard = () => {},
     onLog = () => {},
   }) {
     this.larkClient = larkClient;
+    this.signal = signal;
     this.chatId = chatId;
     this.intervalMs = intervalMs;
     this.onRotateCard = onRotateCard;
@@ -102,6 +104,7 @@ class DashboardCardController {
     const res = await this.larkClient.sendCard({
       chatId: this.chatId,
       card: initialCard,
+      signal: this.signal,
       idempotencyKey: idempotencyKey || makeIdempotencyKey("dash"),
     });
     this.messageId = res.messageId || "";
@@ -127,7 +130,8 @@ class DashboardCardController {
     this.#pump();
   }
 
-  async flush(finalCard = null) {
+  async flush(finalCard, signal) {
+    this.closed = true;
     if (finalCard && this.messageId) {
       const hash = sha256(JSON.stringify(finalCard));
       this.pendingCard = { card: finalCard, hash };
@@ -140,10 +144,9 @@ class DashboardCardController {
       await new Promise((r) => setTimeout(r, 30));
     }
     if (this.pendingCard && this.messageId) {
-      await this.#executePatch(this.pendingCard);
+      await this.#executePatch(this.pendingCard, signal);
       this.pendingCard = null;
     }
-    this.closed = true;
   }
 
   #pump() {
@@ -168,34 +171,36 @@ class DashboardCardController {
     }
   }
 
-  async #executePatch({ card, hash }) {
-    if (!this.messageId || hash === this.lastPatchHash) return;
+  async #executePatch({ card, hash }, signal = this.signal) {
+    if (signal.aborted || !this.messageId || hash === this.lastPatchHash) return;
     this.inFlight = true;
     try {
       const tooOld = this.createdAt > 0 && Date.now() - this.createdAt > MAX_PATCH_AGE_MS;
       if (tooOld && !this.rotatedFallback) {
-        await this.#rotate(card, hash);
+        await this.#rotate(card, hash, signal);
         return;
       }
-      await this.larkClient.patchCard({ messageId: this.messageId, card });
+      await this.larkClient.patchCard({ messageId: this.messageId, card, signal });
       this.lastPatchAt = Date.now();
       this.lastPatchHash = hash;
     } catch (err) {
+      if (signal.aborted) return;
       this.onLog("warn", `Dashboard card patch failed: ${err.message}`);
       if (!this.rotatedFallback) {
-        await this.#rotate(card, hash);
+        await this.#rotate(card, hash, signal);
       }
     } finally {
       this.inFlight = false;
     }
   }
 
-  async #rotate(card, hash) {
+  async #rotate(card, hash, signal) {
     this.rotatedFallback = true;
     try {
       const res = await this.larkClient.sendCard({
         chatId: this.chatId,
         card,
+        signal,
         idempotencyKey: makeIdempotencyKey("rot"),
       });
       if (res.messageId) {
@@ -268,6 +273,7 @@ export class FeishuBridge {
     this.scopeStopEpoch = new Map();
     this.scopeStopIngestSeq = new Map();
     this.supervisor = null;
+    this.shutdownController = new AbortController();
     this.stopped = false;
   }
 
@@ -282,6 +288,7 @@ export class FeishuBridge {
     // Acquire single-instance lock FIRST, then reload latest state.json from disk and recover!
     this.lock.acquire();
     this.state.reloadAndRecover();
+    if (this.shutdownController.signal.aborted) this.shutdownController = new AbortController();
     this.stopped = false;
 
     const makeSupervisor =
@@ -331,6 +338,7 @@ export class FeishuBridge {
   async stop() {
     if (this.stopped) return;
     this.stopped = true;
+    this.shutdownController.abort();
     this.logger("info", "Shutting down Feishu bridge...");
 
     // 1. Synchronously abort ALL active runs, live watchers, and post-turn watchers FIRST
@@ -678,7 +686,7 @@ export class FeishuBridge {
           allowWorkspaces: this.config.allowedWorkspaces.length > 0,
           maxCardBytes: this.config.maxCardBytes,
         });
-        await this.lark.sendCard({ chatId, card });
+        await this.lark.sendCard({ chatId, card, signal: this.shutdownController.signal });
         return;
       }
 
@@ -729,6 +737,7 @@ export class FeishuBridge {
       default:
         await this.lark.sendCard({
           chatId,
+          signal: this.shutdownController.signal,
           card: buildHelpCard({
             allowWorkspaces: this.config.allowedWorkspaces.length > 0,
             maxCardBytes: this.config.maxCardBytes,
@@ -1042,7 +1051,7 @@ export class FeishuBridge {
       permissionPrompt: run?.permissionPrompt || "",
       maxCardBytes: this.config.maxCardBytes,
     });
-    await this.lark.sendCard({ chatId: event.chat_id, card });
+    await this.lark.sendCard({ chatId: event.chat_id, card, signal: this.shutdownController.signal });
   }
 
   async #handleBoard(scopeKey, event, limit) {
@@ -1065,7 +1074,7 @@ export class FeishuBridge {
       entries,
       maxCardBytes: this.config.maxCardBytes,
     });
-    await this.lark.sendCard({ chatId: event.chat_id, card });
+    await this.lark.sendCard({ chatId: event.chat_id, card, signal: this.shutdownController.signal });
   }
 
   async #discoverVisibleSessions(scopeKey, event, limit) {
@@ -1096,7 +1105,7 @@ export class FeishuBridge {
       maxCardBytes: this.config.maxCardBytes,
     });
 
-    const sent = await this.lark.sendCard({ chatId: event.chat_id, card });
+    const sent = await this.lark.sendCard({ chatId: event.chat_id, card, signal: this.shutdownController.signal });
     if (displayedItems.length > 0) {
       this.state.savePickerSnapshot(scopeKey, {
         messageId: sent.messageId,
@@ -1324,7 +1333,7 @@ export class FeishuBridge {
       note: "Session attached. Send plain text directly to iterate on this session.",
       maxCardBytes: this.config.maxCardBytes,
     });
-    await this.lark.sendCard({ chatId: event.chat_id, card });
+    await this.lark.sendCard({ chatId: event.chat_id, card, signal: this.shutdownController.signal });
   }
 
   async #handleNew(
@@ -1607,7 +1616,7 @@ export class FeishuBridge {
    * Feishu JSON envelope bytes so no path is ever silently truncated. Throws AbortError if
    * aborted mid-pagination so callers never mark an incomplete preview as delivered.
    */
-  async #sendEvolveOverflowPaths(chatId, runId, allFiles, { keyPrefix = "evp", signal = null } = {}) {
+  async #sendEvolveOverflowPaths(chatId, runId, allFiles, { keyPrefix = "evp", signal = this.shutdownController.signal } = {}) {
     if (!Array.isArray(allFiles) || allFiles.length === 0) return;
     // Reserve room for the worst-case pagination header (`part 9999999/9999999`).
     const maxHeader = `**Changed Files (${allFiles.length}, part 9999999/9999999) for \`${runId}\`:**\n`;
@@ -1684,6 +1693,7 @@ export class FeishuBridge {
       await this.lark.sendCard({
         chatId,
         card,
+        signal: this.shutdownController.signal,
         idempotencyKey: idempotencyKey || makeIdempotencyKey("evs"),
       });
       if (pathsTruncated && allFiles.length > 0) {
@@ -1701,6 +1711,7 @@ export class FeishuBridge {
       await this.lark.sendCard({
         chatId,
         card,
+        signal: this.shutdownController.signal,
         idempotencyKey: idempotencyKey || makeIdempotencyKey("eva"),
       });
       return;
@@ -1713,6 +1724,7 @@ export class FeishuBridge {
       await this.lark.sendCard({
         chatId,
         card,
+        signal: this.shutdownController.signal,
         idempotencyKey: idempotencyKey || makeIdempotencyKey("evr"),
       });
       return;
@@ -1721,6 +1733,7 @@ export class FeishuBridge {
     await this.lark.sendCard({
       chatId,
       card,
+      signal: this.shutdownController.signal,
       idempotencyKey: idempotencyKey || makeIdempotencyKey("evb"),
     });
   }
@@ -1853,7 +1866,7 @@ export class FeishuBridge {
             action: "status",
             maxCardBytes: this.config.maxCardBytes,
           });
-          await this.lark.sendCard({ chatId, card });
+          await this.lark.sendCard({ chatId, card, signal: this.shutdownController.signal });
           return;
         }
         await this.#sendNoticeSafe(chatId, {
@@ -1951,7 +1964,7 @@ export class FeishuBridge {
             action: parsed.subcommand,
             maxCardBytes: this.config.maxCardBytes,
           });
-          await this.lark.sendCard({ chatId, card });
+          await this.lark.sendCard({ chatId, card, signal: this.shutdownController.signal });
           return;
         }
         await this.#sendNoticeSafe(chatId, {
@@ -2442,6 +2455,7 @@ export class FeishuBridge {
 
     const dashboard = new DashboardCardController({
       larkClient: this.lark,
+      signal: abortController.signal,
       chatId,
       intervalMs: this.config.cardPatchIntervalMs,
       onRotateCard: (newMsgId, createdAt) => {
@@ -2911,7 +2925,8 @@ export class FeishuBridge {
                     ? "Waiting for your reply or confirmation."
                     : "Turn finished.",
           { isFinal: true }
-        )
+        ),
+        this.shutdownController.signal
       );
 
       // Detect actual truncation at ANY maxCardBytes (including 4096B) and separate sendCard / sendMarkdown try-catches!
@@ -2932,6 +2947,7 @@ export class FeishuBridge {
         await this.lark.sendCard({
           chatId,
           card: finalCard,
+          signal: this.shutdownController.signal,
           idempotencyKey: makeIdempotencyKey(`fin_${runId.slice(0, 8)}`),
         });
       } catch (err) {
@@ -2947,6 +2963,7 @@ export class FeishuBridge {
               OVERFLOW_POST_MAX_BYTES,
               "\n… *(truncated)*"
             ),
+            signal: this.shutdownController.signal,
             idempotencyKey: makeIdempotencyKey(`md_${runId.slice(0, 8)}`),
           });
         } catch (err) {
@@ -3468,7 +3485,7 @@ export class FeishuBridge {
   async #sendNoticeSafe(chatId, opts) {
     try {
       const card = buildNoticeCard({ ...opts, maxCardBytes: this.config.maxCardBytes });
-      await this.lark.sendCard({ chatId, card });
+      await this.lark.sendCard({ chatId, card, signal: this.shutdownController.signal });
     } catch (err) {
       this.logger("warn", `Notice card send failed: ${err.message}`);
     }

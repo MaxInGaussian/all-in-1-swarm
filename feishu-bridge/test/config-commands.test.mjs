@@ -95,6 +95,23 @@ test("loadConfig enforces fail-closed allowlists, group bot open_id, env perms, 
   }
 });
 
+test("loadConfig clamps positive timeouts and preserves disabled and invalid settings", () => {
+  for (const [ready, watch, expectedReady, expectedWatch] of [
+    ["1200000", "172800000", 900_000, 86_400_000],
+    ["1", "1", 2_000, 1],
+    ["+30000", "1h", 30_000, 21_600_000],
+    ["0", "0", 120_000, 0],
+    ["-1", "invalid", 120_000, 21_600_000],
+  ]) {
+    const config = loadConfig({
+      env: { FEISHU_READY_TIMEOUT_MS: ready, FEISHU_POST_TURN_WATCH_MS: watch },
+      envFile: join(tmpdir(), "unused-swarm-config-for-timeout-test.env"),
+    });
+    assert.equal(config.readyTimeoutMs, expectedReady);
+    assert.equal(config.postTurnWatchMs, expectedWatch);
+  }
+});
+
 test("workspace containment blocks symlink escapes and disables remote switching when unset", () => {
   const root = mkdtempSync(join(tmpdir(), "feishu-ws-"));
   const allowed = join(root, "allowed");

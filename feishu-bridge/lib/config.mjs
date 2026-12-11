@@ -81,10 +81,11 @@ export function parsePositiveInt(
   defaultValue,
   { min = 1, max = Number.MAX_SAFE_INTEGER } = {}
 ) {
-  if (value === undefined || value === null || value === "") return defaultValue;
-  const parsed = Number.parseInt(String(value).trim(), 10);
-  if (!Number.isFinite(parsed) || parsed < min || parsed > max) return defaultValue;
-  return parsed;
+  const digits = String(value ?? "").trim();
+  if (!/^\+?\d+$/.test(digits)) return defaultValue;
+  const parsed = Number(digits);
+  if (parsed === 0 && min > 0) return defaultValue;
+  return Math.min(max, Math.max(min, parsed));
 }
 
 export function expandTilde(inputPath, homeDir = homedir()) {

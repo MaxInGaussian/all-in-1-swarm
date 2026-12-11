@@ -448,7 +448,7 @@ test("loadConfig parses FEISHU_STREAM_STEPS on/off and FeishuBridge patches live
       message_type: "text",
       content: "/new check status",
     });
-    const run = bridge.activeRuns.get("p2p:oc_dm_1");
+    const run = bridge.activeRuns.get("default:oc_dm_1:ou_test_user");
     if (run?.completionPromise) await run.completionPromise;
     await bridge.stop();
 
@@ -500,10 +500,11 @@ test("loadConfig parses FEISHU_STREAM_STEPS on/off and FeishuBridge patches live
       message_type: "text",
       content: "/new hello",
     });
-    const runOff = bridgeOff.activeRuns.get("p2p:oc_dm_2");
+    const runOff = bridgeOff.activeRuns.get("default:oc_dm_2:ou_test_user");
     if (runOff?.completionPromise) await runOff.completionPromise;
     await bridgeOff.stop();
 
+    assert.ok(fakeLarkOff.patchedCards.length > 0, "expected a final dashboard update");
     for (const p of fakeLarkOff.patchedCards) {
       const hasPanel = p.card?.body?.elements?.some((e) => e.tag === "collapsible_panel");
       assert.equal(hasPanel, false, "FEISHU_STREAM_STEPS=off should not render collapsible_panel");

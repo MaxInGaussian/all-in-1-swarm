@@ -3,6 +3,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { FeishuBridge } from "../lib/bridge.mjs";
 import { loadConfig } from "../lib/config.mjs";
@@ -54,6 +55,48 @@ function createFakeLark({ failPatchOnce = false, failThread = false } = {}) {
     },
   };
 }
+
+test("turn stop cancels the live patch and bridge shutdown cancels the final patch", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "feishu-patch-stop-"));
+  const cfg = loadConfig({
+    env: { FEISHU_ALLOWED_OPEN_IDS: "ou_patch1", FEISHU_STATE_DIR: join(root, "state") },
+    homeDir: root, cwd: root,
+  });
+  const lark = createFakeLark();
+  lark.patchCard = async (opts) => {
+    lark.calls.patchCard.push(opts);
+    await delay(5000, null, { signal: opts.signal });
+  };
+  const bridge = new FeishuBridge({ ...cfg, cardPatchIntervalMs: 1 }, {
+    larkClient: lark, includeCliTitles: false, logger: () => {},
+    runAgyTurnImpl: async ({ onPermissionRequest, signal }) => {
+      onPermissionRequest({ step_type: "ask_permission", text_delta: "test" });
+      await delay(5000, null, { signal });
+    },
+  });
+  t.after(async () => {
+    await bridge.stop();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const event = { chat_id: "oc_dm1", chat_type: "p2p", sender_id: "ou_patch1",
+    sender_type: "user", message_type: "text" };
+  const waitForPatch = async (index) => {
+    const deadline = Date.now() + 2000;
+    while (!lark.calls.patchCard[index] && Date.now() < deadline) await sleep(10);
+    const patch = lark.calls.patchCard[index];
+    assert.ok(patch?.signal && !patch.signal.aborted, "patch must receive a live cancellation signal");
+    return patch;
+  };
+  await bridge.handleIncomingEvent({ ...event, message_id: "om_new", content: "/new test" });
+  const live = await waitForPatch(0);
+  await bridge.handleIncomingEvent({ ...event, message_id: "om_stop", content: "/stop" });
+  assert.ok(live.signal.aborted);
+  const final = await waitForPatch(1);
+  await bridge.stop();
+  assert.ok(final.signal.aborted);
+  assert.equal(bridge.activeRuns.size, 0);
+  assert.ok(!lark.calls.sendCard.some(call => call.idempotencyKey?.startsWith("rot_")));
+});
 
 test("FeishuBridge enforces auth, bot/edit filtering, group @bot mention (with CJK name), and atomic dedup", async () => {
   const root = mkdtempSync(join(tmpdir(), "feishu-e2e-auth-"));

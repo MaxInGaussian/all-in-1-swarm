@@ -187,30 +187,61 @@ export function parseConversationsListOutput(stdout) {
   return byId;
 }
 
+function runAgyProbe(agyBin, args, { timeoutMs = CLI_TIMEOUT_MS, killGraceMs = KILL_GRACE_MS, ...options } = {}) {
+  return new Promise((resolve, reject) => {
+    let deadline;
+    let killTimer;
+    let timedOut = false;
+    const child = execFile(agyBin, args, options, (err, stdout, stderr) => {
+      clearTimeout(deadline);
+      clearTimeout(killTimer);
+      if (timedOut) reject(new Error(`agy ${args[0]} timed out after ${timeoutMs}ms`));
+      else if (err) reject(err);
+      else resolve({ stdout, stderr });
+    });
+    if (timeoutMs > 0) {
+      deadline = setTimeout(() => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        timedOut = true;
+        child.kill("SIGTERM");
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        }, killGraceMs);
+        killTimer.unref();
+      }, timeoutMs);
+      deadline.unref();
+    }
+  });
+}
+
+export async function checkAgyExecutable(agyBin, options) {
+  try {
+    const { stdout, stderr } = await runAgyProbe(agyBin, ["--version"], options);
+    return { ok: true, version: (stdout || stderr || "").trim().split("\n")[0] || "ok" };
+  } catch (err) {
+    return { ok: false, error: err.message || "agy unavailable" };
+  }
+}
+
 /**
  * Best-effort call to `agy conversations list --limit 0 --sort age` for title enrichment.
  */
-export function fetchAgyConversationTitles({
+export async function fetchAgyConversationTitles({
   agyBin = "agy",
   agyHome = "",
   env = process.env,
   timeoutMs = CLI_TIMEOUT_MS,
+  killGraceMs = KILL_GRACE_MS,
 } = {}) {
-  const childEnv = agyHome ? { ...env, AGY_HOME: agyHome } : env;
-  return new Promise((resolvePromise) => {
-    execFile(
-      agyBin,
-      ["conversations", "list", "--limit", "0", "--sort", "age"],
-      { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, env: childEnv },
-      (err, stdout) => {
-        if (err || !stdout) {
-          resolvePromise(new Map());
-          return;
-        }
-        resolvePromise(parseConversationsListOutput(stdout));
-      }
-    );
-  });
+  try {
+    const { stdout } = await runAgyProbe(agyBin, ["conversations", "list", "--limit", "0", "--sort", "age"], {
+      timeoutMs, killGraceMs, maxBuffer: 2 * 1024 * 1024,
+      env: agyHome ? { ...env, AGY_HOME: agyHome } : env,
+    });
+    return parseConversationsListOutput(stdout);
+  } catch {
+    return new Map();
+  }
 }
 
 /**

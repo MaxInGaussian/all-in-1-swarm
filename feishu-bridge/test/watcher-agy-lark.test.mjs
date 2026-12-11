@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { buildAgyArgs, discoverSessions, normalizeAgyOutcome, runAgyTurn } from "../lib/agy.mjs";
+import { buildAgyArgs, checkAgyExecutable, discoverSessions, fetchAgyConversationTitles, normalizeAgyOutcome, runAgyTurn } from "../lib/agy.mjs";
 import { EventConsumerSupervisor, LarkClient, TokenBucket } from "../lib/lark.mjs";
 import { SwarmWatcher } from "../lib/swarm-watcher.mjs";
 
@@ -319,6 +319,31 @@ test("discoverSessions sorts by .db mtime descending, badges busy wal, and enric
   }
 });
 
+test("agy version and conversation probes reap a process that ignores SIGTERM", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "feishu-agy-probe-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const agyBin = join(root, "agy.mjs");
+  const log = join(root, "signals");
+  writeFileSync(agyBin, `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+const log = ${JSON.stringify(log)};
+process.on("SIGTERM", () => appendFileSync(log, process.argv[2] + " " + process.pid + "\\n"));
+// Bound the fixture lifetime if escalation regresses.
+setTimeout(() => { appendFileSync(log, "survived\\n"); process.exit(42); }, 5000);
+`, { mode: 0o755 });
+  const options = { timeoutMs: 2000, killGraceMs: 250 };
+  const [version, titles] = await Promise.all([
+    checkAgyExecutable(agyBin, options),
+    fetchAgyConversationTitles({ agyBin, ...options }),
+  ]);
+  assert.equal(version.ok, false);
+  assert.match(version.error, /timed out after 2000ms/);
+  assert.deepEqual(titles, new Map());
+  const lines = readFileSync(log, "utf8").trim().split("\n");
+  assert.deepEqual(lines.map(line => line.split(" ")[0]).sort(), ["--version", "conversations"]);
+  for (const line of lines) assert.equal(isPidAlive(Number(line.split(" ")[1])), false);
+});
+
 test("LarkClient verifies argv/stdin JSON, reuses idempotency-key on 429 retry, and SIGKILLs hung CLI", async () => {
   const root = mkdtempSync(join(tmpdir(), "feishu-lark-cli-"));
   const fakeLark = join(root, "fake-lark-im.mjs");
@@ -388,11 +413,23 @@ if (process.env.FAKE_LARK_HANG === "1") {
     const hungClient = new LarkClient({
       larkBin: fakeLark,
       env: { ...process.env, FAKE_LARK_HANG: "1" },
-      maxRetries: 0,
-      timeoutMs: 120,
+      timeoutMs: 2000,
       killGraceMs: 120,
     });
-    await assert.rejects(() => hungClient.patchCard({ messageId: "om_1", card }), /timed out/);
+    const callCount = () => readFileSync(logFile, "utf8").trim().split("\n").length;
+    await assert.rejects(hungClient.patchCard({ messageId: "om_1", card }), { code: "LARK_CLI_TIMEOUT" });
+    assert.equal(callCount(), 4, "local deadline must end the retry loop after one attempt");
+
+    const controller = new AbortController();
+    const aborted = assert.rejects(
+      hungClient.patchCard({ messageId: "om_1", card, signal: controller.signal }),
+      { name: "AbortError" }
+    );
+    const deadline = Date.now() + 1800;
+    while (callCount() === 4 && Date.now() < deadline) await sleep(10);
+    controller.abort();
+    await aborted;
+    assert.equal(callCount(), 5, "the in-flight patch must be cancelled without retry");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

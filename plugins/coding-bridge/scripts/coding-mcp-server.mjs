@@ -1106,8 +1106,9 @@ function buildBasePathEnv() {
 }
 
 function buildProviderEnv({ authMode, baseUrl, apiKey, model, timeoutSec }) {
-  const configuredMs = Number(pickConfigValue(["API_TIMEOUT_MS"], parseDotEnvFile(getEnvFilePath())));
-  const apiTimeoutMs = Number.isInteger(configuredMs) && configuredMs > 0
+  const rawTimeout = pickConfigValue(["API_TIMEOUT_MS"], parseDotEnvFile(getEnvFilePath()));
+  const configuredMs = /^\d+$/.test(rawTimeout) ? Number(rawTimeout) : 0;
+  const apiTimeoutMs = configuredMs > 0
     ? Math.min(configuredMs, MAX_TIMER_MS)
     : Math.max(MAX_MCP_TIMEOUT_SEC, timeoutSec) * 1000;
   const env = mergeEnvWithPath(process.env, buildBasePathEnv(), {
@@ -1702,7 +1703,11 @@ async function pingEndpoint(baseUrl) {
       body: "{}",
       signal: AbortSignal.timeout(PROBE_TIMEOUT_SEC * 1000),
     });
-    await resp.body?.cancel();
+    try {
+      await resp.body?.cancel();
+    } catch {
+      // Receiving headers already established reachability.
+    }
     return {
       reachable: true,
       http_status: resp.status,
