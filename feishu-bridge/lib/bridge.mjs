@@ -702,6 +702,10 @@ export class FeishuBridge {
         await this.#handleCwd(scopeKey, event, parsed.path);
         return;
 
+      case "model":
+        await this.#handleModel(scopeKey, event, parsed);
+        return;
+
       case "new":
         await this.#handleNew(scopeKey, event, parsed, stopEpoch, { ingressAt, ingressEventSeq });
         return;
@@ -879,6 +883,97 @@ export class FeishuBridge {
       title: "📁 Workspace Updated",
       template: "green",
       body: `Active workspace set to \`${basename(check.path)}\`.`,
+    });
+  }
+
+  #resolveScopeModel(scope) {
+    const hasModelOverride = Boolean(scope?.activeModel);
+    const hasEffortOverride = scope?.activeEffort !== null && scope?.activeEffort !== undefined;
+    const model = hasModelOverride ? scope.activeModel : this.config.agyModel || "";
+    const effort = hasEffortOverride ? scope.activeEffort : this.config.agyEffort || "";
+    return {
+      model,
+      effort,
+      hasOverride: hasModelOverride || hasEffortOverride,
+    };
+  }
+
+  async #handleModel(scopeKey, event, parsed) {
+    const scope = this.state.getScope(scopeKey, this.config.defaultCwd);
+    if (parsed.error) {
+      await this.#sendNoticeSafe(event.chat_id, {
+        title: "⚠️ Invalid /model Command",
+        template: "red",
+        body: parsed.error,
+        hint: "Examples: `/model gemini-4-hydrogen medium`, `/model gemini-4-hydrogen-medium`, `/model --effort low`, `/model reset`",
+      });
+      return;
+    }
+
+    if (parsed.reset) {
+      this.state.resetScopeModel(scopeKey);
+      const effective = this.#resolveScopeModel(this.state.getScope(scopeKey, this.config.defaultCwd));
+      const modelLabel = effective.model || "(agy CLI default)";
+      const effortLabel = effective.effort || "(default)";
+      await this.#sendNoticeSafe(event.chat_id, {
+        title: "🎛️ Coordinator Model Reset",
+        template: "green",
+        body: `Restored default coordinator model:\n- **Model**: \`${modelLabel}\`\n- **Effort**: \`${effortLabel}\``,
+        hint: this.activeRuns.has(scopeKey)
+          ? "A turn is currently running; this takes effect on the next turn (send `/stop` first to interrupt now)."
+          : "Takes effect immediately on your next message or `/new` session.",
+      });
+      return;
+    }
+
+    if (!parsed.model && !parsed.effortExplicit) {
+      const effective = this.#resolveScopeModel(scope);
+      const modelLabel = effective.model || "(agy CLI default)";
+      const effortLabel = effective.effort || "(default)";
+      const sourceLabel = effective.hasOverride ? "chat override" : "bridge `.env` default";
+      await this.#sendNoticeSafe(event.chat_id, {
+        title: "🎛️ Current Coordinator Model",
+        template: "blue",
+        body: [
+          `- **Model**: \`${modelLabel}\``,
+          `- **Effort**: \`${effortLabel}\``,
+          `- **Source**: ${sourceLabel}`,
+        ].join("\n"),
+        hint: [
+          "Switch manually anytime:",
+          "- `/model gemini-4-hydrogen medium` (or `/model gemini-4-hydrogen-medium`)",
+          "- `/model gemini-4-neon low` / `/model --effort high`",
+          "- `/model reset` — restore `.env` default",
+        ].join("\n"),
+      });
+      return;
+    }
+
+    const patch = {};
+    if (parsed.model) {
+      patch.model = parsed.model;
+      if (parsed.effortExplicit) {
+        patch.effort = parsed.effort;
+      } else if (/(?:-(?:none|low|medium|high|xhigh|max))$/.test(parsed.model)) {
+        // Full variant slug (e.g. gemini-4-hydrogen-medium) carries its own effort; clear any stale effort override.
+        patch.effort = "";
+      }
+    } else if (parsed.effortExplicit) {
+      patch.effort = parsed.effort;
+    }
+
+    this.state.setScopeModel(scopeKey, patch);
+    const updated = this.#resolveScopeModel(this.state.getScope(scopeKey, this.config.defaultCwd));
+    const modelLabel = updated.model || "(agy CLI default)";
+    const effortLabel = updated.effort || "(default)";
+
+    await this.#sendNoticeSafe(event.chat_id, {
+      title: "🎛️ Coordinator Model Updated",
+      template: "green",
+      body: `- **Model**: \`${modelLabel}\`\n- **Effort**: \`${effortLabel}\``,
+      hint: this.activeRuns.has(scopeKey)
+        ? "A turn is currently running; this takes effect on the next turn (send `/stop` first if you want to abort now)."
+        : "Takes effect immediately on your next message, `/resume`, or `/new` session.",
     });
   }
 
@@ -2625,6 +2720,9 @@ export class FeishuBridge {
           }, 15_000);
           heartbeat.unref?.();
 
+          const effectiveModelCfg = this.#resolveScopeModel(
+            this.state.getScope(scopeKey, this.config.defaultCwd)
+          );
           result = await this.runAgyTurnImpl({
             agyBin: this.config.agyBin,
             prompt,
@@ -2632,8 +2730,8 @@ export class FeishuBridge {
             cwd: preSpawnCheck.path,
             mode: this.config.agyMode,
             dangerouslySkipPermissions: this.config.agyDangerouslySkipPermissions,
-            model: this.config.agyModel,
-            effort: this.config.agyEffort,
+            model: effectiveModelCfg.model,
+            effort: effectiveModelCfg.effort,
             printTimeout: this.config.agyPrintTimeout,
             maxPromptBytes: this.config.maxPromptBytes,
             signal: abortController.signal,

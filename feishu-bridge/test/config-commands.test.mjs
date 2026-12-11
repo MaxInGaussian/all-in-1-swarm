@@ -323,3 +323,50 @@ test("hasStructuredBotMention fails closed without botOpenId and rejects colleag
   assert.equal(dmKey, "default:oc_dm1:ou_user1");
   assert.notEqual(groupKeyA, groupKeyB);
 });
+
+test("parseCommand parses /model (/模型) with model slug, effort level, flags, natural spaces, and reset", () => {
+  const show = parseCommand("/model");
+  assert.equal(show.type, "model");
+  assert.equal(show.model, "");
+  assert.equal(show.effort, "");
+  assert.equal(show.reset, false);
+  assert.equal(show.error, "");
+
+  const zhShow = parseCommand("／模型");
+  assert.equal(zhShow.type, "model");
+  assert.equal(zhShow.model, "");
+
+  const withEffort = parseCommand("/model gemini-4-hydrogen medium");
+  assert.equal(withEffort.type, "model");
+  assert.equal(withEffort.model, "gemini-4-hydrogen");
+  assert.equal(withEffort.effort, "medium");
+  assert.equal(withEffort.effortExplicit, true);
+
+  const spaced = parseCommand("/模型 gemini 4 hydrogen high");
+  assert.equal(spaced.type, "model");
+  assert.equal(spaced.model, "gemini-4-hydrogen");
+  assert.equal(spaced.effort, "high");
+
+  const withFlag = parseCommand("/model gemini-4-hydrogen —effort xhigh");
+  assert.equal(withFlag.type, "model");
+  assert.equal(withFlag.model, "gemini-4-hydrogen");
+  assert.equal(withFlag.effort, "xhigh");
+
+  const effortOnly = parseCommand("/model --effort=low");
+  assert.equal(effortOnly.type, "model");
+  assert.equal(effortOnly.model, "");
+  assert.equal(effortOnly.effort, "low");
+  assert.equal(effortOnly.effortExplicit, true);
+
+  const variantSlug = parseCommand("/model gemini-4-hydrogen-medium");
+  assert.equal(variantSlug.type, "model");
+  assert.equal(variantSlug.model, "gemini-4-hydrogen-medium");
+  assert.equal(variantSlug.effort, "");
+  assert.equal(variantSlug.effortExplicit, false);
+
+  assert.equal(parseCommand("/model reset").reset, true);
+  assert.equal(parseCommand("/模型 默认").reset, true);
+
+  assert.match(parseCommand("/model --effort ultra").error, /Invalid effort/i);
+  assert.match(parseCommand("/model --unknown foo").error, /Unknown option/i);
+});

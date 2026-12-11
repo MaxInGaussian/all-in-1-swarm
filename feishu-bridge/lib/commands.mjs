@@ -24,6 +24,8 @@ const COMMAND_ALIASES = new Map([
   ["取消", "cancel"],
   ["cwd", "cwd"],
   ["目录", "cwd"],
+  ["model", "model"],
+  ["模型", "model"],
   ["help", "help"],
   ["帮助", "help"],
 ]);
@@ -371,6 +373,106 @@ function extractFirstToken(str) {
   return { token: s.slice(0, space), rest: s.slice(space + 1).trimStart() };
 }
 
+const SAFE_MODEL_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const VALID_MODEL_EFFORTS = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
+const MODEL_RESET_TOKENS = new Set(["reset", "default", "默认", "重置"]);
+
+function parseModelArgs(rest) {
+  const trimmed = String(rest || "").trim();
+  if (!trimmed) {
+    return { model: "", effort: "", effortExplicit: false, reset: false, error: "" };
+  }
+
+  let remainder = trimmed;
+  let explicitEffort = "";
+  let effortExplicit = false;
+  const positional = [];
+
+  while (remainder) {
+    const { token, rest: nextRest } = extractFirstToken(remainder);
+    if (!token) break;
+    const normalized = normalizeLeadingFlagToken(token);
+
+    if (normalized.startsWith("--")) {
+      const eqIdx = normalized.indexOf("=");
+      const flagName = (eqIdx >= 0 ? normalized.slice(0, eqIdx) : normalized).toLowerCase();
+      const inlineVal = eqIdx >= 0 ? normalized.slice(eqIdx + 1) : null;
+      if (flagName !== "--effort") {
+        return {
+          model: "",
+          effort: "",
+          effortExplicit: false,
+          reset: false,
+          error: `Unknown option \`${flagName}\` for \`/model\`. Supported: \`--effort <none|low|medium|high|xhigh|max>\`.`,
+        };
+      }
+      let val = "";
+      if (inlineVal !== null) {
+        val = inlineVal.trim().toLowerCase();
+        remainder = nextRest;
+      } else {
+        const valTok = extractFirstToken(nextRest);
+        if (!valTok.token || normalizeLeadingFlagToken(valTok.token).startsWith("--")) {
+          return {
+            model: "",
+            effort: "",
+            effortExplicit: false,
+            reset: false,
+            error: "Missing value after `--effort`. Expected one of: `none`, `low`, `medium`, `high`, `xhigh`, `max`.",
+          };
+        }
+        val = valTok.token.trim().toLowerCase();
+        remainder = valTok.rest;
+      }
+      if (!VALID_MODEL_EFFORTS.has(val)) {
+        return {
+          model: "",
+          effort: "",
+          effortExplicit: false,
+          reset: false,
+          error: `Invalid effort \`${val}\`. Expected one of: \`none\`, \`low\`, \`medium\`, \`high\`, \`xhigh\`, \`max\`.`,
+        };
+      }
+      explicitEffort = val;
+      effortExplicit = true;
+      continue;
+    }
+
+    positional.push(token.trim());
+    remainder = nextRest;
+  }
+
+  if (positional.length === 1 && !effortExplicit && MODEL_RESET_TOKENS.has(positional[0].toLowerCase())) {
+    return { model: "", effort: "", effortExplicit: false, reset: true, error: "" };
+  }
+
+  let model = "";
+  let effort = explicitEffort;
+
+  if (positional.length > 0) {
+    // Allow trailing effort token (e.g. `/model gemini-4-hydrogen medium` or `/model gemini 4 hydrogen medium`).
+    const lastLower = positional[positional.length - 1].toLowerCase();
+    if (!effortExplicit && positional.length >= 2 && VALID_MODEL_EFFORTS.has(lastLower)) {
+      effort = lastLower;
+      effortExplicit = true;
+      positional.pop();
+    }
+    // Join multi-token natural model names like `gemini 4 hydrogen` -> `gemini-4-hydrogen`.
+    model = positional.join("-").replace(/-+/g, "-").toLowerCase();
+    if (!SAFE_MODEL_SLUG_RE.test(model)) {
+      return {
+        model: "",
+        effort: "",
+        effortExplicit: false,
+        reset: false,
+        error: `Invalid model identifier \`${model}\`. Example: \`/model gemini-4-hydrogen medium\` or \`/model gemini-4-hydrogen-medium\`.`,
+      };
+    }
+  }
+
+  return { model, effort, effortExplicit, reset: false, error: "" };
+}
+
 function parseNewArgs(rest) {
   const trimmed = rest.trim();
   if (!trimmed) return { cwd: "", task: "", cwdError: "" };
@@ -454,6 +556,10 @@ export function parseCommand(rawText) {
           case "cwd": {
             const { token } = extractFirstToken(rest);
             return { type: "cwd", path: token, raw: text };
+          }
+          case "model": {
+            const parsedModel = parseModelArgs(rest);
+            return { type: "model", ...parsedModel, raw: text };
           }
           default:
             return { type: canonical, args: rest, raw: text };

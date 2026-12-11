@@ -522,6 +522,8 @@ export class StateStore {
         armedUntil: 0,
         armedCwd: "",
         activeCwd: defaultCwd,
+        activeModel: "",
+        activeEffort: null,
         activeEvolveRunId: "",
         activeEvolveMode: "",
         activeEvolveRepo: "",
@@ -535,6 +537,8 @@ export class StateStore {
     if (!Array.isArray(scope.knownPickerIds)) {
       scope.knownPickerIds = [];
     }
+    if (typeof scope.activeModel !== "string") scope.activeModel = "";
+    if (scope.activeEffort !== null && typeof scope.activeEffort !== "string") scope.activeEffort = null;
     if (typeof scope.activeEvolveRunId !== "string") scope.activeEvolveRunId = "";
     if (typeof scope.activeEvolveMode !== "string") scope.activeEvolveMode = "";
     if (typeof scope.activeEvolveRepo !== "string") scope.activeEvolveRepo = "";
@@ -635,6 +639,26 @@ export class StateStore {
       this.data.sessions[scope.activeConversationId].cwd = cwd;
       this.data.sessions[scope.activeConversationId].updatedAt = this.now();
     }
+    this.save();
+    return scope;
+  }
+
+  setScopeModel(scopeKey, { model, effort } = {}) {
+    const scope = this.getScope(scopeKey);
+    if (model !== undefined) {
+      scope.activeModel = typeof model === "string" ? model.trim() : "";
+    }
+    if (effort !== undefined) {
+      scope.activeEffort = effort === null ? null : String(effort).trim();
+    }
+    this.save();
+    return scope;
+  }
+
+  resetScopeModel(scopeKey) {
+    const scope = this.getScope(scopeKey);
+    scope.activeModel = "";
+    scope.activeEffort = null;
     this.save();
     return scope;
   }

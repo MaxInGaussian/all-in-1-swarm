@@ -26,7 +26,7 @@ const DURATION_RE = /^\d+(?:ms|s|m|h)$/;
 const VALID_STREAM_MODES = new Set(["skip", "compact", "full"]);
 const VALID_BUSY_POLICIES = new Set(["queue", "reject"]);
 const VALID_AGY_MODES = new Set(["", "accept-edits", "auto", "plan"]);
-const VALID_EFFORTS = new Set(["", "low", "medium", "high", "xhigh", "max"]);
+const VALID_EFFORTS = new Set(["", "none", "low", "medium", "high", "xhigh", "max"]);
 
 /**
  * Parse a .env file cleanly without mutating process.env.

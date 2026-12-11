@@ -1023,3 +1023,137 @@ test("FeishuBridge surfaces TIMEOUT clearly on final card and /status instead of
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("FeishuBridge /model switches coordinator model and effort per chat, clears stale effort on variant slugs, and resets to .env default", async () => {
+  const root = mkdtempSync(join(tmpdir(), "feishu-e2e-model-"));
+  const agyHome = join(root, "agy");
+  const cid = "77777777-1111-2222-3333-444444444444";
+  mkdirSync(join(agyHome, "conversations"), { recursive: true });
+
+  const lark = createFakeLark();
+  const seenSpawns = [];
+
+  const cfg = loadConfig({
+    env: {
+      FEISHU_ALLOWED_OPEN_IDS: "ou_dev1",
+      FEISHU_STATE_DIR: join(root, "state"),
+      FEISHU_AGY_MODEL: "gemini-4-neon-high",
+      FEISHU_AGY_EFFORT: "high",
+      AGY_HOME: agyHome,
+    },
+    cwd: root,
+    homeDir: root,
+  });
+
+  const bridge = new FeishuBridge(cfg, {
+    larkClient: lark,
+    includeCliTitles: false,
+    logger: () => {},
+    runAgyTurnImpl: async (opts) => {
+      seenSpawns.push({ model: opts.model, effort: opts.effort });
+      opts.onInit?.({ conversationId: cid, cwd: opts.cwd });
+      return { conversationId: cid, status: "SUCCESS", response: "ok", durationSeconds: 1 };
+    },
+  });
+
+  const waitIdle = async () => {
+    const end = Date.now() + 2000;
+    while (bridge.activeRuns.size > 0 && Date.now() < end) await sleep(20);
+  };
+
+  try {
+    // 1. Switch to gemini-4-hydrogen medium
+    await bridge.handleIncomingEvent({
+      message_id: "om_m1",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_dev1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/model gemini-4-hydrogen medium",
+    });
+    assert.ok(JSON.stringify(lark.calls.sendCard.at(-1).card).includes("gemini-4-hydrogen"));
+    assert.ok(JSON.stringify(lark.calls.sendCard.at(-1).card).includes("medium"));
+
+    await bridge.handleIncomingEvent({
+      message_id: "om_m2",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_dev1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/new First task",
+    });
+    await waitIdle();
+    assert.deepEqual(seenSpawns.at(-1), { model: "gemini-4-hydrogen", effort: "medium" });
+
+    // 2. Switch to full variant slug `gemini-4-hydrogen-low` — clears stale `effort: "medium"`
+    await bridge.handleIncomingEvent({
+      message_id: "om_m3",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_dev1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/模型 gemini-4-hydrogen-low",
+    });
+    await bridge.handleIncomingEvent({
+      message_id: "om_m4",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_dev1",
+      sender_type: "user",
+      message_type: "text",
+      content: "Follow up on low",
+    });
+    await waitIdle();
+    assert.deepEqual(seenSpawns.at(-1), { model: "gemini-4-hydrogen-low", effort: "" });
+
+    // 3. Effort-only update
+    await bridge.handleIncomingEvent({
+      message_id: "om_m5",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_dev1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/model --effort xhigh",
+    });
+    await bridge.handleIncomingEvent({
+      message_id: "om_m6",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_dev1",
+      sender_type: "user",
+      message_type: "text",
+      content: "Follow up on xhigh",
+    });
+    await waitIdle();
+    assert.deepEqual(seenSpawns.at(-1), { model: "gemini-4-hydrogen-low", effort: "xhigh" });
+
+    // 4. Reset restores .env default
+    await bridge.handleIncomingEvent({
+      message_id: "om_m7",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_dev1",
+      sender_type: "user",
+      message_type: "text",
+      content: "/model reset",
+    });
+    await bridge.handleIncomingEvent({
+      message_id: "om_m8",
+      chat_id: "oc_dm1",
+      chat_type: "p2p",
+      sender_id: "ou_dev1",
+      sender_type: "user",
+      message_type: "text",
+      content: "Follow up on default",
+    });
+    await waitIdle();
+    assert.deepEqual(seenSpawns.at(-1), { model: "gemini-4-neon-high", effort: "high" });
+  } finally {
+    await bridge.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -46,6 +46,8 @@ honoring explicit `--run ID`). Changing the mode of an existing contract
 requires a new run.
 
 
+- **HARD RULE — Zero autonomous model switching**: Follow `/all-in-1-swarm` and `/all-in-1-swarm-evolve`: **NEVER** call `swarm(action="model", ...)` on the Coordinator or any worker in response to `[quota]` low-quota warnings (and never autonomously switch to Claude Opus/Sonnet). If quota is truly exhausted, pause and let the user switch manually (e.g. `/model <model> [effort]` in Feishu).
+
 ## Proposer web research (board-routed)
 
 - Every proposer may request web research (novel craft, prompt/context engineering, Grill-Me harness patterns) whenever needed during evolution.

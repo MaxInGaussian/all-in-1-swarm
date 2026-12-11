@@ -819,6 +819,7 @@ export function buildHelpCard({ allowWorkspaces = false, maxCardBytes = DEFAULT_
     "- `/board [N]` (`/看板`) — Show latest N Swarm board messages",
     "- `/stop` (`/停止`) — Abort running turn & clear queue (session stays resumable)",
     "- `/cancel` (`/取消`) — Drop queued follow-up without stopping current turn",
+    "- `/model [model] [effort]` (`/模型`) — Show or switch coordinator model & effort (`/model reset` restores default)",
   ];
   if (allowWorkspaces) {
     lines.push("- `/cwd [path]` (`/目录`) — Show or switch workspace (within allowed roots)");
