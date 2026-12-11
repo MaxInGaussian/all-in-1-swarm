@@ -16,9 +16,18 @@ const SERVER_INFO = {
 };
 
 const IS_CLI_MODE = process.argv[2] === "--cli";
-const DEFAULT_MCP_TIMEOUT_SEC = 900;
-const MAX_MCP_TIMEOUT_SEC = 3600;
+const DEFAULT_MCP_TIMEOUT_SEC = 6 * 60 * 60;
+const MAX_MCP_TIMEOUT_SEC = 24 * 60 * 60;
 const DEFAULT_CLI_TIMEOUT_SEC = 0; // 0 = no timeout in --cli mode
+// Node schedules delays above its signed 32-bit timer limit after just 1 ms.
+const MAX_TIMER_MS = 2_147_483_647;
+const PROBE_TIMEOUT_SEC = 120;
+const KILL_GRACE_MS = 30_000;
+const TIMEOUT_SCHEMA = {
+  type: "number",
+  default: DEFAULT_MCP_TIMEOUT_SEC,
+  description: `Worker timeout in seconds. MCP defaults to ${DEFAULT_MCP_TIMEOUT_SEC} (also for 0) and clamps positive values to 10–${MAX_MCP_TIMEOUT_SEC}. CLI defaults to 0 (unlimited) and clamps positive values to 10–${Math.floor(MAX_TIMER_MS / 1000)}.`,
+};
 const MAX_MESSAGE_CHARS = 32000;
 
 function isExecutableFile(candidate) {
@@ -133,7 +142,7 @@ function clampTimeoutSec(val, { cliMode = IS_CLI_MODE } = {}) {
     return cliMode ? 0 : DEFAULT_MCP_TIMEOUT_SEC;
   }
   const clampedMin = Math.max(10, Math.floor(val));
-  return cliMode ? clampedMin : Math.min(clampedMin, MAX_MCP_TIMEOUT_SEC);
+  return Math.min(clampedMin, cliMode ? Math.floor(MAX_TIMER_MS / 1000) : MAX_MCP_TIMEOUT_SEC);
 }
 
 function truncateText(str, maxChars = MAX_MESSAGE_CHARS) {
@@ -202,17 +211,18 @@ function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let killTimer;
 
     const timer =
       typeof timeoutSec === "number" && timeoutSec > 0
         ? setTimeout(() => {
             timedOut = true;
             terminateChildProcess(child, false);
-            setTimeout(() => {
-              if (!child.killed) {
+            killTimer = setTimeout(() => {
+              if (child.exitCode === null && child.signalCode === null) {
                 terminateChildProcess(child, true);
               }
-            }, 5000).unref();
+            }, KILL_GRACE_MS).unref();
           }, timeoutSec * 1000)
         : null;
 
@@ -225,7 +235,8 @@ function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
     });
 
     child.on("error", (err) => {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      clearTimeout(killTimer);
       resolve({
         exitCode: -1,
         stdout,
@@ -235,7 +246,8 @@ function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
     });
 
     child.on("close", (code, signal) => {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      clearTimeout(killTimer);
       resolve({
         exitCode: code ?? (signal ? -1 : 0),
         signal: signal || null,
@@ -415,7 +427,7 @@ async function probeImageInfo(filePath) {
     const res = await runProcess(
       "/usr/bin/sips",
       ["-g", "pixelWidth", "-g", "pixelHeight", "-g", "format", "-g", "hasAlpha", filePath],
-      { cwd: dirname(filePath), timeoutSec: 10 }
+      { cwd: dirname(filePath), timeoutSec: PROBE_TIMEOUT_SEC }
     );
     if (res.exitCode === 0) {
       const w = res.stdout.match(/pixelWidth:\s*(\d+)/);
@@ -457,8 +469,8 @@ function readCachedCodexModels() {
 async function handleCodexStatus() {
   const bin = resolveCodexBin();
   const [ver, login] = await Promise.all([
-    runProcess(bin, ["--version"], { cwd: homedir(), timeoutSec: 15 }),
-    runProcess(bin, ["login", "status"], { cwd: homedir(), timeoutSec: 15 }),
+    runProcess(bin, ["--version"], { cwd: homedir(), timeoutSec: PROBE_TIMEOUT_SEC }),
+    runProcess(bin, ["login", "status"], { cwd: homedir(), timeoutSec: PROBE_TIMEOUT_SEC }),
   ]);
 
   const statusText = (login.stdout || login.stderr).trim();
@@ -839,12 +851,7 @@ const TOOLS = [
           description:
             "Optional image file paths (absolute or relative to `cwd`) attached via `codex exec -i` for visual inspection, reference, or editing.",
         },
-        timeout_seconds: {
-          type: "number",
-          default: DEFAULT_MCP_TIMEOUT_SEC,
-          description:
-            "Execution timeout in seconds (MCP mode: 10 to 3600, default 900; --cli mode: 0 = unlimited default, or >= 10).",
-        },
+        timeout_seconds: TIMEOUT_SCHEMA,
       },
       required: ["prompt", "cwd"],
       additionalProperties: false,
@@ -884,12 +891,7 @@ const TOOLS = [
           description:
             "Optional image file paths (absolute or relative to `cwd`) attached via `codex exec resume -i`.",
         },
-        timeout_seconds: {
-          type: "number",
-          default: DEFAULT_MCP_TIMEOUT_SEC,
-          description:
-            "Execution timeout in seconds (MCP mode: 10 to 3600, default 900; --cli mode: 0 = unlimited default, or >= 10).",
-        },
+        timeout_seconds: TIMEOUT_SCHEMA,
       },
       required: ["thread_id", "prompt", "cwd"],
       additionalProperties: false,
@@ -952,12 +954,7 @@ const TOOLS = [
           description:
             "Optional Codex reasoning effort override (defaults to 'low' for fast image generation).",
         },
-        timeout_seconds: {
-          type: "number",
-          default: DEFAULT_MCP_TIMEOUT_SEC,
-          description:
-            "Execution timeout in seconds (MCP mode: 10 to 3600, default 900; --cli mode: 0 = unlimited default, or >= 10).",
-        },
+        timeout_seconds: TIMEOUT_SCHEMA,
       },
       required: ["prompt", "cwd", "output_path"],
       additionalProperties: false,
@@ -1002,12 +999,7 @@ const TOOLS = [
           enum: ["low", "medium", "high", "xhigh", "max", "ultra"],
           description: "Optional Codex reasoning effort override.",
         },
-        timeout_seconds: {
-          type: "number",
-          default: DEFAULT_MCP_TIMEOUT_SEC,
-          description:
-            "Execution timeout in seconds (MCP mode: 10 to 3600, default 900; --cli mode: 0 = unlimited default, or >= 10).",
-        },
+        timeout_seconds: TIMEOUT_SCHEMA,
       },
       required: ["cwd"],
       additionalProperties: false,

@@ -11,6 +11,8 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 
+import { CLI_TIMEOUT_MS, DEFAULT_READY_TIMEOUT_MS, KILL_GRACE_MS } from "./config.mjs";
+
 const MAX_EVENT_LINE_BYTES = 1024 * 1024;
 const MAX_INMEMORY_EVENT_QUEUE = 256;
 const MAX_CONCURRENT_HANDLERS = 16;
@@ -192,7 +194,7 @@ export function makeIdempotencyKey(prefix = "swm") {
 function runLarkCli(
   larkBin,
   args,
-  { stdinData = null, timeoutMs = 20_000, killGraceMs = 2_000, signal = null, env = process.env } = {}
+  { stdinData = null, timeoutMs = CLI_TIMEOUT_MS, killGraceMs = KILL_GRACE_MS, signal = null, env = process.env } = {}
 ) {
   return new Promise((resolvePromise, rejectPromise) => {
     if (signal?.aborted) {
@@ -322,8 +324,8 @@ export class LarkClient {
     burst = 5,
     maxRetries = 3,
     retryBaseMs = 400,
-    timeoutMs = 20_000,
-    killGraceMs = 2_000,
+    timeoutMs = CLI_TIMEOUT_MS,
+    killGraceMs = KILL_GRACE_MS,
   } = {}) {
     this.larkBin = larkBin;
     this.env = env;
@@ -498,7 +500,8 @@ export class LarkClient {
 
   async doctor() {
     const res = await runLarkCli(this.larkBin, ["doctor"], {
-      timeoutMs: 15_000,
+      timeoutMs: this.timeoutMs,
+      killGraceMs: this.killGraceMs,
       env: this.env,
     });
     return res.json;
@@ -525,7 +528,7 @@ export class LarkClient {
         "-",
         "--dry-run",
       ],
-      { stdinData: JSON.stringify(probeCard), timeoutMs: 15_000, env: this.env }
+      { stdinData: JSON.stringify(probeCard), timeoutMs: this.timeoutMs, killGraceMs: this.killGraceMs, env: this.env }
     );
     return res.json;
   }
@@ -534,7 +537,7 @@ export class LarkClient {
     const res = await runLarkCli(
       this.larkBin,
       ["event", "consume", eventKey, "--as", "bot", "--dry-run"],
-      { timeoutMs: 15_000, env: this.env }
+      { timeoutMs: this.timeoutMs, killGraceMs: this.killGraceMs, env: this.env }
     );
     return res.json;
   }
@@ -543,7 +546,7 @@ export class LarkClient {
     const res = await runLarkCli(
       this.larkBin,
       ["event", "status", "--current", "--json", "--fail-on-orphan"],
-      { timeoutMs: 10_000, env: this.env }
+      { timeoutMs: this.timeoutMs, killGraceMs: this.killGraceMs, env: this.env }
     );
     return res.json;
   }
@@ -563,9 +566,9 @@ export class EventConsumerSupervisor {
     larkBin = "lark-cli",
     eventKey = "im.message.receive_v1",
     env = process.env,
-    readyTimeoutMs = 20_000,
+    readyTimeoutMs = DEFAULT_READY_TIMEOUT_MS,
     watchdogIntervalMs = 60_000,
-    killGraceMs = 5_000,
+    killGraceMs = KILL_GRACE_MS,
     minBackoffMs = 1_000,
     maxBackoffMs = 30_000,
     maxConcurrentHandlers = MAX_CONCURRENT_HANDLERS,
@@ -643,8 +646,10 @@ export class EventConsumerSupervisor {
 
   #startWatchdog() {
     if (!this.watchdogIntervalMs) return;
+    let checking = false;
     this.watchdogTimer = setInterval(async () => {
-      if (this.stopping) return;
+      if (this.stopping || checking) return;
+      checking = true;
       try {
         const status = await this.larkClient.eventStatus();
         const apps = Array.isArray(status?.apps) ? status.apps : [];
@@ -663,6 +668,8 @@ export class EventConsumerSupervisor {
         }
       } catch (err) {
         this.onLog("warn", `Event bus watchdog check failed: ${err.message}`);
+      } finally {
+        checking = false;
       }
     }, this.watchdogIntervalMs);
     this.watchdogTimer.unref?.();
@@ -804,7 +811,7 @@ export class EventConsumerSupervisor {
             // ignore
           }
         }
-      }, 500);
+      }, Math.min(5_000, this.killGraceMs / 2));
       sigtermTimer.unref?.();
 
       const sigkillTimer = setTimeout(() => {

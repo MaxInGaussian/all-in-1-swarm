@@ -82,6 +82,14 @@ test("loadConfig enforces fail-closed allowlists, group bot open_id, env perms, 
     assert.equal(valid.agyDangerouslySkipPermissions, false);
     assert.equal(valid.agyMode, "");
     assert.equal(valid.agyPrintTimeout, "0s");
+    assert.equal(valid.readyTimeoutMs, 120_000);
+    assert.equal(valid.postTurnWatchMs, 6 * 60 * 60 * 1000);
+    const extended = loadConfig({
+      env: { FEISHU_READY_TIMEOUT_MS: "600000", FEISHU_POST_TURN_WATCH_MS: "86400000" },
+      envFile: envPath, cwd: dir, homeDir: dir,
+    });
+    assert.equal(extended.readyTimeoutMs, 600_000);
+    assert.equal(extended.postTurnWatchMs, 86_400_000);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

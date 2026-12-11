@@ -510,9 +510,9 @@ all-in-1-swarm/
         └── skills/coding-swarm/SKILL.md
 ```
 
-**Plugin layout notes.** `mcp_config.json` registers a stdio MCP server namespaced as `<plugin-name>_<server-key>`. Supported variables: `${PLUGIN_ROOT}` (absolute plugin dir) and `${PLUGIN_DATA}` (`~/.gemini/antigravity/plugin_data/<plugin-name>`, ideal for `probe-cache.json`). Set `timeoutSeconds: 960` so long coding runs (900s default in MCP mode; unlimited `0` in `--cli` mode) never time out early.
+**Plugin layout notes.** `mcp_config.json` registers a stdio MCP server namespaced as `<plugin-name>_<server-key>`. Supported variables: `${PLUGIN_ROOT}` (absolute plugin dir) and `${PLUGIN_DATA}` (`~/.gemini/antigravity/plugin_data/<plugin-name>`, ideal for `probe-cache.json`). Both bridges give MCP workers 6 hours by default. Set `timeout_seconds` up to 86400 for a 24-hour run. The host allows 90000 seconds (25 hours) for preflight, execution, and cleanup. CLI workers default to unlimited (`timeout_seconds: 0`). Claude Code API requests default to at least 24 hours and accept an `API_TIMEOUT_MS` override in `coding-bridge.env`.
 
-**Zero-dependency stdio MCP pattern.** Newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`; all diagnostics to `stderr`. Implement `initialize` (echo the client's `protocolVersion`), `ping`, `tools/list`, `tools/call`; never reply to notifications (messages without `id`). Track in-flight async calls and exit on `rl.on("close")` only when idle. Guard every spawned CLI with `SIGTERM` → 5 s grace → `SIGKILL`.
+**Zero-dependency stdio MCP pattern.** Newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`; all diagnostics to `stderr`. Implement `initialize` (echo the client's `protocolVersion`), `ping`, `tools/list`, `tools/call`; never reply to notifications (messages without `id`). Track in-flight async calls and exit on `rl.on("close")` only when idle. Guard every spawned CLI with `SIGTERM` → 30 s grace → `SIGKILL`.
 
 **Build your own bridge.** Mirror `plugins/coding-bridge/`: a manifest, an `mcp_config.json`, a 128×128 `logo.svg` legible on light and dark themes, an executable (`0755`) single-file ESM server, and a progressive-disclosure `SKILL.md`. Then validate with `agy plugin validate --strict` and the stdio smoke test above.
 

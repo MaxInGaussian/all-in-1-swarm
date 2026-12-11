@@ -7,6 +7,8 @@ description: Delegate coding, investigation, or independent code review to the l
 
 Use the `codex-bridge` MCP tools (`codex_status`, `codex_run`, `codex_reply`, `codex_review`) to delegate heavy coding, debugging, or cross-model review to the user's local OpenAI Codex CLI authenticated via ChatGPT OAuth.
 
+MCP worker calls default to 6 hours. For a longer generation or tool session, pass `timeout_seconds` up to 86400 (24 hours). The local CLI shim defaults to unlimited worker execution.
+
 ## Available Tools
 
 - `codex_status`: Verify Codex CLI binary, version, OAuth login status, and list available Codex model slugs + supported `reasoning_effort` levels from `~/.codex/models_cache.json`.

@@ -106,7 +106,7 @@ jobs:
               for (const toolDef of tools) {
                 const ts = toolDef.inputSchema?.properties?.timeout_seconds;
                 if (ts) {
-                  assert.equal(ts.default, 900, name + "." + toolDef.name + " timeout_seconds default");
+                  assert.equal(ts.default, 21600, name + "." + toolDef.name + " timeout_seconds default");
                 }
               }
             } finally {
@@ -115,6 +115,9 @@ jobs:
             assert.deepEqual(await closed, [0, null], name);
           }
           JS
+
+      - name: Test bridge timeout behavior
+        run: python3 tests/test_bridge_timeouts.py
 
       - name: Smoke test CLI status
         run: |
@@ -557,6 +560,7 @@ jobs:
           for bridge in codex-bridge coding-bridge; do
             test -f "$config_dir/plugins/$bridge/plugin.json"
             test -f "$config_dir/plugins/$bridge/mcp_config.json"
+            node -e 'const servers = require(process.argv[1]).mcpServers; require("node:assert/strict").equal(Object.values(servers)[0].timeoutSeconds, 90000)' "$config_dir/plugins/$bridge/mcp_config.json"
             test -x "$TEMP_HOME/.local/bin/$bridge"
           done
           test -f "$config_dir/feishu-bridge/bin/all-in-1-swarm-feishu.mjs"
@@ -860,6 +864,10 @@ jobs:
             foreach ($bridge in @('codex-bridge', 'coding-bridge')) {
               if (-not (Test-Path (Join-Path $configDir "plugins\$bridge\plugin.json"))) { throw "Missing $bridge plugin.json" }
               if (-not (Test-Path (Join-Path $configDir "plugins\$bridge\mcp_config.json"))) { throw "Missing $bridge mcp_config.json" }
+              $config = Get-Content -Raw (Join-Path $configDir "plugins\$bridge\mcp_config.json") | ConvertFrom-Json
+              foreach ($server in $config.mcpServers.PSObject.Properties) {
+                if ($server.Value.timeoutSeconds -ne 90000) { throw "Incorrect MCP host timeout for $bridge" }
+              }
               if (-not (Test-Path (Join-Path $binDir "$bridge.cmd"))) { throw "Missing $bridge.cmd shim" }
             }
             if (-not (Test-Path (Join-Path $binDir 'all-in-1-swarm-feishu.cmd'))) { throw 'Missing feishu shim' }

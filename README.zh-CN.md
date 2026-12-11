@@ -544,13 +544,13 @@ all-in-1-swarm/
 
 **插件布局要点。** `mcp_config.json` 注册一个 stdio MCP 服务器，命名空间为
 `<plugin-name>_<server-key>`。可用变量：`${PLUGIN_ROOT}`（插件绝对路径）与 `${PLUGIN_DATA}`
-（`~/.gemini/antigravity/plugin_data/<plugin-name>`，适合存放 `probe-cache.json`）。建议把
-`timeoutSeconds` 设为 `960`（MCP 模式默认 `900s`，`--cli` 模式默认 `0` 不限时），避免长任务过早超时。
+（`~/.gemini/antigravity/plugin_data/<plugin-name>`，适合存放 `probe-cache.json`）。
+两个桥接插件的 MCP worker 默认可运行 6 小时，设置 `timeout_seconds: 86400` 可延长至 24 小时。宿主的 `timeoutSeconds` 为 `90000`（25 小时），为预检、执行与清理留出时间。CLI worker 默认不限时（`timeout_seconds: 0`）。Claude Code 的单次 API 请求默认至少可等待 24 小时，可在 `coding-bridge.env` 中通过 `API_TIMEOUT_MS` 覆盖。
 
 **零依赖 stdio MCP 范式。** 在 `stdin`/`stdout` 上使用按行分隔的 JSON-RPC 2.0；所有诊断信息写到
 `stderr`。实现 `initialize`（回显客户端 `protocolVersion`）、`ping`、`tools/list`、`tools/call`；
 绝不回复通知（不带 `id` 的消息）。跟踪在途异步调用，仅当空闲时才在 `rl.on("close")` 时退出。每个
-子进程都要做 `SIGTERM` → 5 秒宽限 → `SIGKILL` 的守护。
+子进程都要做 `SIGTERM` → 30 秒宽限 → `SIGKILL` 的守护。
 
 **编写你自己的桥接。** 参照 `plugins/coding-bridge/`：一个清单文件、一个 `mcp_config.json`、一个
 在明暗主题下都清晰的 128×128 `logo.svg`、一个可执行（`0755`）单文件 ESM 服务器，以及一份渐进式

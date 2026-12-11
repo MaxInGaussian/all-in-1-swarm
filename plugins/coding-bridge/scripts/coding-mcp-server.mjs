@@ -39,9 +39,18 @@ const SERVER_INFO = {
 };
 
 const IS_CLI_MODE = process.argv[2] === "--cli";
-const DEFAULT_MCP_TIMEOUT_SEC = 900;
-const MAX_MCP_TIMEOUT_SEC = 3600;
+const DEFAULT_MCP_TIMEOUT_SEC = 6 * 60 * 60;
+const MAX_MCP_TIMEOUT_SEC = 24 * 60 * 60;
 const DEFAULT_CLI_TIMEOUT_SEC = 0; // 0 = no timeout in --cli mode
+// Node schedules delays above its signed 32-bit timer limit after just 1 ms.
+const MAX_TIMER_MS = 2_147_483_647;
+const PROBE_TIMEOUT_SEC = 120;
+const KILL_GRACE_MS = 30_000;
+const TIMEOUT_SCHEMA = {
+  type: "number",
+  default: DEFAULT_MCP_TIMEOUT_SEC,
+  description: `Worker timeout in seconds. MCP defaults to ${DEFAULT_MCP_TIMEOUT_SEC} (also for 0) and clamps positive values to 10–${MAX_MCP_TIMEOUT_SEC}. CLI defaults to 0 (unlimited) and clamps positive values to 10–${Math.floor(MAX_TIMER_MS / 1000)}.`,
+};
 const MAX_MESSAGE_CHARS = 32000;
 const VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const DEFAULT_ENV_FILE = join(homedir(), ".config", "coding-bridge.env");
@@ -615,7 +624,7 @@ function writeProbeCache(cache) {
   }
 }
 
-async function probeAnthropicEndpoint(cfg, { timeoutMs = 15000 } = {}) {
+async function probeAnthropicEndpoint(cfg, { timeoutMs = PROBE_TIMEOUT_SEC * 1000 } = {}) {
   const targetUrl = `${cfg.baseUrl.replace(/\/+$/, "")}/v1/messages`;
   const start = Date.now();
   const headers = {
@@ -629,8 +638,6 @@ async function probeAnthropicEndpoint(cfg, { timeoutMs = 15000 } = {}) {
   }
 
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
     const resp = await fetch(targetUrl, {
       method: "POST",
       headers,
@@ -639,12 +646,11 @@ async function probeAnthropicEndpoint(cfg, { timeoutMs = 15000 } = {}) {
         max_tokens: 16,
         messages: [{ role: "user", content: "Reply with OK" }],
       }),
-      signal: controller.signal,
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    clearTimeout(timer);
 
-    const latencyMs = Date.now() - start;
     const rawText = await resp.text();
+    const latencyMs = Date.now() - start;
     let json = null;
     try {
       json = JSON.parse(rawText);
@@ -693,7 +699,7 @@ async function probeAnthropicEndpoint(cfg, { timeoutMs = 15000 } = {}) {
       latency_ms: Date.now() - start,
       endpoint_tested: targetUrl,
       error:
-        err.name === "AbortError"
+        err.name === "TimeoutError" || err.name === "AbortError"
           ? `Request timed out after ${timeoutMs}ms`
           : err.message,
       checked_at: new Date().toISOString(),
@@ -710,7 +716,7 @@ async function checkClaudeOAuthStatus(claudeBin) {
   const res = await runProcess(claudeBin, ["auth", "status"], {
     cwd: homedir(),
     env,
-    timeoutSec: 15,
+    timeoutSec: PROBE_TIMEOUT_SEC,
   });
 
   if (res.exitCode !== 0) {
@@ -880,7 +886,7 @@ async function checkGrokOAuthStatus(grokBin) {
   const instructions = "Run `grok login` or `grok login --device-auth`.";
   if (!grokBin) return { logged_in: false, status: "not_installed", instructions };
   const res = await runProcess(grokBin, ["models"], {
-    cwd: homedir(), env: buildGrokEnv(), timeoutSec: 15,
+    cwd: homedir(), env: buildGrokEnv(), timeoutSec: PROBE_TIMEOUT_SEC,
   });
   if (res.exitCode === -1 && /Process spawn error/.test(res.stderr)) {
     return { logged_in: false, status: "not_installed", instructions, error: res.stderr.trim() };
@@ -904,7 +910,7 @@ async function checkCursorOAuthStatus(cursorBin) {
   const res = await runProcess(cursorBin, ["status"], {
     cwd: homedir(),
     env: buildCursorEnv(),
-    timeoutSec: 15,
+    timeoutSec: PROBE_TIMEOUT_SEC,
   });
   if (res.exitCode === -1 && /Process spawn error/.test(res.stderr)) {
     return { logged_in: false, status: "not_installed", instructions, error: res.stderr.trim() };
@@ -968,7 +974,7 @@ async function listCursorModels(cursorBin) {
   const res = await runProcess(cursorBin, ["models"], {
     cwd: homedir(),
     env: buildCursorEnv(),
-    timeoutSec: 15,
+    timeoutSec: PROBE_TIMEOUT_SEC,
   });
   if (res.exitCode !== 0 || res.timedOut) return [];
   const clean = stripAnsi(res.stdout);
@@ -990,7 +996,7 @@ async function checkDevinOAuthStatus(devinBin) {
   const res = await runProcess(devinBin, ["auth", "status"], {
     cwd: homedir(),
     env: buildDevinEnv(),
-    timeoutSec: 20,
+    timeoutSec: PROBE_TIMEOUT_SEC,
   });
   if (res.exitCode === -1 && /Process spawn error/.test(res.stderr)) {
     return { logged_in: false, status: "not_installed", instructions, error: res.stderr.trim() };
@@ -1047,7 +1053,7 @@ async function listDevinModels(devinBin) {
   const res = await runProcess(devinBin, ["models"], {
     cwd: homedir(),
     env: buildDevinEnv(),
-    timeoutSec: 20,
+    timeoutSec: PROBE_TIMEOUT_SEC,
   });
   if (res.exitCode !== 0 || res.timedOut) return [];
   const families = [];
@@ -1099,10 +1105,14 @@ function buildBasePathEnv() {
   return parts.join(delimiter);
 }
 
-function buildProviderEnv({ authMode, baseUrl, apiKey, model }) {
+function buildProviderEnv({ authMode, baseUrl, apiKey, model, timeoutSec }) {
+  const configuredMs = Number(pickConfigValue(["API_TIMEOUT_MS"], parseDotEnvFile(getEnvFilePath())));
+  const apiTimeoutMs = Number.isInteger(configuredMs) && configuredMs > 0
+    ? Math.min(configuredMs, MAX_TIMER_MS)
+    : Math.max(MAX_MCP_TIMEOUT_SEC, timeoutSec) * 1000;
   const env = mergeEnvWithPath(process.env, buildBasePathEnv(), {
     NO_COLOR: "1",
-    API_TIMEOUT_MS: "600000",
+    API_TIMEOUT_MS: String(apiTimeoutMs),
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
   });
 
@@ -1207,7 +1217,7 @@ function clampTimeoutSec(val, { cliMode = IS_CLI_MODE } = {}) {
     return cliMode ? 0 : DEFAULT_MCP_TIMEOUT_SEC;
   }
   const clampedMin = Math.max(10, Math.floor(val));
-  return cliMode ? clampedMin : Math.min(clampedMin, MAX_MCP_TIMEOUT_SEC);
+  return Math.min(clampedMin, cliMode ? Math.floor(MAX_TIMER_MS / 1000) : MAX_MCP_TIMEOUT_SEC);
 }
 
 function truncateText(str, maxChars = MAX_MESSAGE_CHARS) {
@@ -1276,17 +1286,18 @@ function runProcess(bin, args, { cwd, env, stdinText, timeoutSec }) {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let killTimer;
 
     const timer =
       typeof timeoutSec === "number" && timeoutSec > 0
         ? setTimeout(() => {
             timedOut = true;
             terminateChildProcess(child, false);
-            setTimeout(() => {
+            killTimer = setTimeout(() => {
               if (child.exitCode === null && child.signalCode === null) {
                 terminateChildProcess(child, true);
               }
-            }, 5000).unref();
+            }, KILL_GRACE_MS).unref();
           }, timeoutSec * 1000)
         : null;
 
@@ -1299,7 +1310,8 @@ function runProcess(bin, args, { cwd, env, stdinText, timeoutSec }) {
     });
 
     child.on("error", (err) => {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      clearTimeout(killTimer);
       resolve({
         exitCode: -1,
         stdout,
@@ -1309,7 +1321,8 @@ function runProcess(bin, args, { cwd, env, stdinText, timeoutSec }) {
     });
 
     child.on("close", (code, signal) => {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      clearTimeout(killTimer);
       resolve({
         exitCode: code ?? (signal ? -1 : 0),
         signal: signal || null,
@@ -1683,15 +1696,13 @@ async function pingEndpoint(baseUrl) {
   const targetUrl = `${baseUrl.replace(/\/+$/, "")}/v1/messages`;
   const start = Date.now();
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
     const resp = await fetch(targetUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: "{}",
-      signal: controller.signal,
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_SEC * 1000),
     });
-    clearTimeout(timer);
+    await resp.body?.cancel();
     return {
       reachable: true,
       http_status: resp.status,
@@ -1713,14 +1724,14 @@ async function handleBridgeStatus(input) {
   const devinBin = resolveDevinBin();
   const devinDisabled = Boolean(discoverAllProviders().get("devin-oauth")?.disabledByConfig);
   const [ver, oauthStatus, grokVer, grokStatus, cursorVer, cursorStatus, devinVer, devinStatus] = await Promise.all([
-    runProcess(claudeBin, ["--version"], { cwd: homedir(), timeoutSec: 15 }),
+    runProcess(claudeBin, ["--version"], { cwd: homedir(), timeoutSec: PROBE_TIMEOUT_SEC }),
     checkClaudeOAuthStatus(claudeBin),
-    grokBin ? runProcess(grokBin, ["--version"], { cwd: homedir(), env: buildGrokEnv(), timeoutSec: 15 }) : null,
+    grokBin ? runProcess(grokBin, ["--version"], { cwd: homedir(), env: buildGrokEnv(), timeoutSec: PROBE_TIMEOUT_SEC }) : null,
     checkGrokOAuthStatus(grokBin),
-    cursorBin ? runProcess(cursorBin, ["--version"], { cwd: homedir(), env: buildCursorEnv(), timeoutSec: 15 }) : null,
+    cursorBin ? runProcess(cursorBin, ["--version"], { cwd: homedir(), env: buildCursorEnv(), timeoutSec: PROBE_TIMEOUT_SEC }) : null,
     checkCursorOAuthStatus(cursorBin),
     devinBin && !devinDisabled
-      ? runProcess(devinBin, ["--version"], { cwd: homedir(), env: buildDevinEnv(), timeoutSec: 15 })
+      ? runProcess(devinBin, ["--version"], { cwd: homedir(), env: buildDevinEnv(), timeoutSec: PROBE_TIMEOUT_SEC })
       : null,
     devinDisabled
       ? Promise.resolve({ logged_in: false, status: "disabled" })
@@ -2002,6 +2013,7 @@ async function handleAgentRun(input) {
       baseUrl: cfg.baseUrl,
       apiKey: cfg.apiKey,
       model,
+      timeoutSec,
     }),
     stdinText: input.prompt,
     timeoutSec,
@@ -2075,6 +2087,7 @@ async function handleAgentReply(input) {
       baseUrl: cfg.baseUrl,
       apiKey: cfg.apiKey,
       model,
+      timeoutSec,
     }),
     stdinText: input.prompt,
     timeoutSec,
@@ -2098,7 +2111,7 @@ async function handleAgentReply(input) {
 // terminal commands, so collect the requested Git changes before starting the reviewer.
 async function collectReviewDiff(cwd, target, input, label = "Grok") {
   async function git(args) {
-    const result = await runProcess("git", args, { cwd, timeoutSec: 15 });
+    const result = await runProcess("git", args, { cwd, timeoutSec: 300 });
     if (result.exitCode !== 0 || result.timedOut) {
       throw new Error(`Unable to prepare ${label} review: ${result.stderr.trim() || "git command failed"}`);
     }
@@ -2203,6 +2216,7 @@ async function handleAgentReview(input) {
       baseUrl: cfg.baseUrl,
       apiKey: cfg.apiKey,
       model,
+      timeoutSec,
     }),
     stdinText: reviewPrompt,
     timeoutSec,
@@ -2303,12 +2317,7 @@ const TOOLS = [
           description:
             "Keep false (default) so web search stays on Antigravity's native Google Search via Swarm board messages instead of external providers. Set true only if explicitly requested.",
         },
-        timeout_seconds: {
-          type: "number",
-          default: DEFAULT_MCP_TIMEOUT_SEC,
-          description:
-            "Execution timeout in seconds (MCP mode: 10 to 3600, default 900; --cli mode: 0 = unlimited default, or >= 10).",
-        },
+        timeout_seconds: TIMEOUT_SCHEMA,
       },
       required: ["provider", "prompt", "cwd"],
       additionalProperties: false,
@@ -2359,12 +2368,7 @@ const TOOLS = [
           description:
             "Keep false (default) so web search stays on Antigravity's native Google Search.",
         },
-        timeout_seconds: {
-          type: "number",
-          default: DEFAULT_MCP_TIMEOUT_SEC,
-          description:
-            "Execution timeout in seconds (MCP mode: 10 to 3600, default 900; --cli mode: 0 = unlimited default, or >= 10).",
-        },
+        timeout_seconds: TIMEOUT_SCHEMA,
       },
       required: ["provider", "session_id", "prompt", "cwd"],
       additionalProperties: false,
@@ -2415,12 +2419,7 @@ const TOOLS = [
           description:
             "Optional reasoning effort override (low, medium, high, xhigh, max; Grok also supports none and minimal; Cursor and Devin encode effort in the model slug and ignore this). Defaults to `<PREFIX>_MODEL_EFFORT` if set.",
         },
-        timeout_seconds: {
-          type: "number",
-          default: DEFAULT_MCP_TIMEOUT_SEC,
-          description:
-            "Execution timeout in seconds (MCP mode: 10 to 3600, default 900; --cli mode: 0 = unlimited default, or >= 10).",
-        },
+        timeout_seconds: TIMEOUT_SCHEMA,
       },
       required: ["provider", "cwd"],
       additionalProperties: false,
@@ -2514,7 +2513,7 @@ async function handleRequest(msg) {
   }
 }
 
-async function readOptionalStdin(firstByteTimeoutMs = 250) {
+async function readOptionalStdin(firstByteTimeoutMs = 5_000) {
   return new Promise((resolve) => {
     const chunks = [];
     let gotData = false;
@@ -2572,7 +2571,7 @@ async function runCliMode(cliArgs) {
     rawJson = readFileSync(cliArgs[fileIdx + 1], "utf8");
   } else if (!process.stdin.isTTY) {
     if (isOptionalArgsTool) {
-      rawJson = await readOptionalStdin(250);
+      rawJson = await readOptionalStdin();
     } else {
       const chunks = [];
       for await (const chunk of process.stdin) {

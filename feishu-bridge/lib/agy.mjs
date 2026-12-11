@@ -11,6 +11,8 @@ import { execFile, spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
+import { CLI_TIMEOUT_MS, KILL_GRACE_MS } from "./config.mjs";
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_LINE_BYTES = 2 * 1024 * 1024;
 const PERMISSION_STEP_TYPES = new Set([
@@ -192,7 +194,7 @@ export function fetchAgyConversationTitles({
   agyBin = "agy",
   agyHome = "",
   env = process.env,
-  timeoutMs = 8000,
+  timeoutMs = CLI_TIMEOUT_MS,
 } = {}) {
   const childEnv = agyHome ? { ...env, AGY_HOME: agyHome } : env;
   return new Promise((resolvePromise) => {
@@ -460,7 +462,7 @@ export function runAgyTurn({
   effort = "",
   printTimeout = "0s",
   maxPromptBytes = 64 * 1024,
-  killGraceMs = 5000,
+  killGraceMs = KILL_GRACE_MS,
   signal,
   env = process.env,
   onInit,

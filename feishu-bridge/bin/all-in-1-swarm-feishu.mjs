@@ -17,13 +17,13 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discoverSessions } from "../lib/agy.mjs";
 import { FeishuBridge } from "../lib/bridge.mjs";
-import { BRIDGE_VERSION, loadConfig } from "../lib/config.mjs";
+import { BRIDGE_VERSION, CLI_TIMEOUT_MS, loadConfig } from "../lib/config.mjs";
 import { LarkClient } from "../lib/lark.mjs";
 import { inspectAgyHeadlessSettings } from "../lib/setup-helpers.mjs";
 
 function checkAgyExecutable(agyBin) {
   return new Promise((resolve) => {
-    execFile(agyBin, ["--version"], { timeout: 8000 }, (err, stdout, stderr) => {
+    execFile(agyBin, ["--version"], { timeout: CLI_TIMEOUT_MS }, (err, stdout, stderr) => {
       if (err) {
         resolve({ ok: false, error: err.message || stderr.trim() || "agy unavailable" });
         return;

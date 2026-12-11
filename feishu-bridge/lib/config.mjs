@@ -7,6 +7,9 @@ import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "nod
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
+export const CLI_TIMEOUT_MS = 120_000;
+export const KILL_GRACE_MS = 30_000;
+export const DEFAULT_READY_TIMEOUT_MS = 120_000;
 export const BRIDGE_VERSION = "0.1.0";
 
 export const DEFAULT_ENV_FILE = join(homedir(), ".config", "feishu-bridge.env");
@@ -426,17 +429,17 @@ export function loadConfig({
       min: 200,
       max: 30_000,
     }),
-    postTurnWatchMs: parsePositiveInt(merged.FEISHU_POST_TURN_WATCH_MS, 10 * 60 * 1000, {
+    postTurnWatchMs: parsePositiveInt(merged.FEISHU_POST_TURN_WATCH_MS, 6 * 60 * 60 * 1000, {
       min: 0,
-      max: 60 * 60 * 1000,
+      max: 24 * 60 * 60 * 1000,
     }),
     watchdogIntervalMs: parsePositiveInt(merged.FEISHU_WATCHDOG_MS, 60_000, {
       min: 5_000,
       max: 600_000,
     }),
-    readyTimeoutMs: parsePositiveInt(merged.FEISHU_READY_TIMEOUT_MS, 20_000, {
+    readyTimeoutMs: parsePositiveInt(merged.FEISHU_READY_TIMEOUT_MS, DEFAULT_READY_TIMEOUT_MS, {
       min: 2_000,
-      max: 120_000,
+      max: 15 * 60 * 1000,
     }),
     maxPromptBytes: parsePositiveInt(merged.FEISHU_MAX_PROMPT_BYTES, 64 * 1024, {
       min: 1024,

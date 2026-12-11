@@ -3119,7 +3119,7 @@ export class FeishuBridge {
     const postAbortController = new AbortController();
     let maxTimer = null;
     let boardMissingSince = 0;
-    const missingBoardGraceMs = Math.max(3000, this.config.boardPollIntervalMs * 2);
+    const missingBoardGraceMs = Math.max(30_000, this.config.boardPollIntervalMs * 2);
 
     const watcher = new SwarmWatcher({
       agyHome: this.config.agyHome,

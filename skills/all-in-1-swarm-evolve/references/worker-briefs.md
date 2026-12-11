@@ -6,7 +6,7 @@ The coordinator signs each submitted worker response using `responseHash` and `s
 
 ## Bridge dispatch
 
-Child Swarm workers must never call `call_mcp_tool`. For an external-backed proposer or combiner, invoke the assigned provider and model through the local bridge CLI using `run_command` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 900`. Pass JSON on stdin with a quoted heredoc. JSON-encode the filled prompt so quotes and newlines survive intact.
+Child Swarm workers must never call `call_mcp_tool`. For an external-backed proposer or combiner, invoke the assigned provider and model through the local bridge CLI using `run_command` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 86400`. Leave CLI execution unlimited. If a notification window expires, check the original command handle and keep waiting while it runs. Evaluator subprocesses follow the frozen runner budget. Pass JSON on stdin with a quoted heredoc. JSON-encode the filled prompt so quotes and newlines survive intact.
 
 ```sh
 ~/.local/bin/codex-bridge run <<'EOF'
@@ -122,7 +122,7 @@ The coordinator binds the verdict to the replay's `receipt` and identity. Sign t
 
 ```text
 You monitor Swarm progress for run {runId}. Load swarm_monitor when available.
-Read the board and engine status for stalls or a missing handoff.
+Read the board and engine status for stalls or a missing handoff. Check the original command handle before reporting a quiet generation as stalled.
 Notify @coordinator with the run, ticket, last completed step, and blocker.
 Keep the run read-only and leave dispatch, adjudication, and apply to the coordinator.
 Go dormant after a final [done] handoff.

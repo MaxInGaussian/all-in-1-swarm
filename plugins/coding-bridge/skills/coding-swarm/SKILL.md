@@ -15,6 +15,8 @@ Use the `coding-bridge` MCP tools (`coding_bridge_status`, `coding_agent_run`, `
 - **OpenRouter (`openrouter`)** — Bearer auth mode (`https://openrouter.ai/api`), routing any OpenRouter model slug over Anthropic Messages API
 - **Any custom `<PREFIX>_*` Anthropic-compatible provider** added to `~/.config/coding-bridge.env` (`_BASE_URL`, `_API_KEY`, `_MODEL`, optional `_MODEL_EFFORT`, `_AUTH_MODE=api_key|bearer`, `_ROLE`)
 
+MCP worker calls default to 6 hours. For a longer generation or tool session, pass `timeout_seconds` up to 86400 (24 hours). The local CLI shim defaults to unlimited worker execution.
+
 ## Available Tools
 
 - `coding_bridge_status`: Checks `claude auth status` (for `claude-oauth`), `grok models` without API keys (for `grok-oauth`), `cursor-agent status` + `cursor-agent models` without API keys (for `cursor-oauth`), and `devin auth status` + `devin models` (for `devin-oauth`; surfaces `devin_bin`, `devin_version`, `oauth_status`, `available_models`), and hot-discovers all built-in and custom `<PREFIX>_*` providers from `~/.config/coding-bridge.env`. By default (`verify_new: true`), runs a fast 16-token Anthropic `/v1/messages` handshake once for any newly added or changed API provider (cached on success).

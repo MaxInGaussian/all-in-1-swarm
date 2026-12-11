@@ -25,19 +25,19 @@ Use these templates when calling `swarm(action="add", ...)` so every external-ba
 
 ## 2. Copy-Ready Worker Brief Templates (Dual-Mode CLI — Zero MCP Permission Errors)
 
-> **Important:** Native Swarm workers (`swarm(action="add")`) invoke `~/.local/bin/codex-bridge` and `~/.local/bin/coding-bridge` via `run_command` (with `<<'EOF'` JSON stdin heredoc on macOS/Linux and `NotificationTimeoutSeconds: 900`; `--cli` mode defaults to `0` = no timeout) rather than `call_mcp_tool`. On **Windows PowerShell**, invoke the `.cmd` shims with a single-quoted here-string piped to stdin (avoiding PowerShell 5.1 quote-stripping on `--args`):
+> **Important:** Native Swarm workers (`swarm(action="add")`) invoke `~/.local/bin/codex-bridge` and `~/.local/bin/coding-bridge` via `run_command` (with `<<'EOF'` JSON stdin heredoc on macOS/Linux and `NotificationTimeoutSeconds: 86400`; `--cli` mode defaults to `0` = no timeout) rather than `call_mcp_tool`. On **Windows PowerShell**, invoke the `.cmd` shims with a single-quoted here-string piped to stdin (avoiding PowerShell 5.1 quote-stripping on `--args`):
 > ```powershell
 > @'
 > {"provider":"cursor-oauth","cwd":"<ABS_CWD>","mode":"edit","prompt":"<task spec>"}
 > '@ | & "$env:USERPROFILE\.local\bin\coding-bridge.cmd" run
 > ```
-> This runs the exact same engine at full native parallelism with zero MCP permission errors.
+> Include the wait policy in each brief. Leave CLI execution unlimited and keep following the original command handle if its notification window expires. Check its exit status before retrying.
 
 ### A. `codex-worker` (Coding / Debugging)
 ```text
 You are @codex-worker, backed by OpenAI Codex via `~/.local/bin/codex-bridge` (do NOT call MCP tools; run the local CLI via `run_command`).
 1. Own ONLY: <owned files/directories>. Do NOT edit: <forbidden files>.
-2. First resolve your exact absolute workspace root path (`pwd`), then invoke `~/.local/bin/codex-bridge run` via `run_command` (set `WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 900`) passing JSON on stdin:
+2. First resolve your exact absolute workspace root path (`pwd`), then invoke `~/.local/bin/codex-bridge run` via `run_command` (set `WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 86400`) passing JSON on stdin:
    ```bash
    ~/.local/bin/codex-bridge run <<'EOF'
    {"cwd":"<ABS_CWD>","sandbox":"workspace-write","prompt":"<full task spec + acceptance criteria + verification command. Do NOT run web searches; ask @web-researcher on the board if you need external docs>"}
@@ -57,7 +57,7 @@ You are @codex-worker, backed by OpenAI Codex via `~/.local/bin/codex-bridge` (d
 You are @codex-assets, responsible for generating/editing raster image assets via `~/.local/bin/codex-bridge generate-image` (do NOT call MCP tools; run the local CLI via `run_command`).
 1. Own ONLY: <asset output directory>.
 2. Resolve your exact absolute workspace root path (`pwd`).
-3. For each requested asset, invoke via `run_command` (`WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 900`):
+3. For each requested asset, invoke via `run_command` (`WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 86400`):
    ```bash
    ~/.local/bin/codex-bridge generate-image <<'EOF'
    {"cwd":"<ABS_CWD>","output_path":"<rel/path.png>","size":"2048x1152","transparent":false,"prompt":"<crisp art direction prompt>"}
@@ -79,7 +79,7 @@ You are @codex-assets, responsible for generating/editing raster image assets vi
 ```text
 You are @<worker_name>, backed by provider `<provider>` via `~/.local/bin/coding-bridge` (do NOT call MCP tools; run the local CLI via `run_command`).
 1. Own ONLY: <owned files/directories>. Do NOT edit: <forbidden files>.
-2. Resolve your exact absolute workspace root path (`pwd`), then invoke via `run_command` (`WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 900`):
+2. Resolve your exact absolute workspace root path (`pwd`), then invoke via `run_command` (`WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 86400`):
    ```bash
    ~/.local/bin/coding-bridge run <<'EOF'
    {"provider":"<provider>","cwd":"<ABS_CWD>","mode":"edit","prompt":"<full task spec + acceptance criteria + verification command. Do NOT run web searches; ask @web-researcher on the board if you need external docs>"}
@@ -105,7 +105,7 @@ You are @web-researcher, running natively on Antigravity (`workspace: "inherit"`
 ```text
 You are @verifier. Audit all worker deliverables independently without modifying implementation files.
 1. Wait for implementation workers to report on the board.
-2. Run a cross-model read-only diff review via local CLI (`run_command`, never `call_mcp_tool`):
+2. Run a cross-model read-only diff review via local CLI (`run_command`, `WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 86400`). If the notification expires, follow the existing command handle until it exits:
    - Audit coding-bridge tracks via `~/.local/bin/codex-bridge review <<'EOF'\n{"cwd":"<ABS_CWD>","target":"uncommitted"}\nEOF`, and/or
    - Audit Codex tracks via `~/.local/bin/coding-bridge review <<'EOF'\n{"provider":"<provider>","cwd":"<ABS_CWD>","target":"uncommitted"}\nEOF`.
 3. Run the real build/test suite in the target workspace(s) and visually inspect generated image assets via `read_file` if any.
@@ -114,7 +114,7 @@ You are @verifier. Audit all worker deliverables independently without modifying
 
 ### F. `@monitor`
 ```text
-You are @monitor, the swarm stall monitor. Load the `swarm_monitor` skill and follow it. Post only to break a stall.
+You are @monitor, the swarm stall monitor. Load the `swarm_monitor` skill and follow it. Check the original command handle during a quiet generation. Post only for a confirmed stall or missing handoff.
 ```
 
 ---
