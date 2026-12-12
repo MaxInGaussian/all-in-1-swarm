@@ -35,6 +35,7 @@ import fs from "node:fs";
 import path from "node:path";
 const request = JSON.parse(fs.readFileSync(0, "utf8"));
 const { purpose, cases, block, panel, workspaces } = request;
+const startedAt = Date.now();
 const read = (root, file) => fs.readFileSync(path.join(root, file), "utf8");
 const sleepMarkerPath = ${JSON.stringify(sleepMarker)};
 if (sleepMarkerPath && fs.existsSync(sleepMarkerPath)) {
@@ -76,7 +77,7 @@ const rows = workspaces.map(root => {
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({
   purpose, cases, block, panel, workspaces, scores: rows.map(row => row.score), requestKeys: Object.keys(request),
   seed: request.seed, publicGeneration: request.publicGeneration ?? null, generationFamily: request.generationFamily ?? null,
-  pid: process.pid, startedAt: Date.now()
+  pid: process.pid, startedAt, endedAt: Date.now()
 }) + "\\n");
 const result = panel ? {
   observations: rows.map(row => row.observation),

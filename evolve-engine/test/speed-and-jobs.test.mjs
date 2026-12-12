@@ -319,7 +319,7 @@ process.stdout.write(JSON.stringify({ boundary: req.boundary, result }));
   assert.equal(rescuedRes.t1.scoreSummary.validationScalar, 726600);
 });
 
-test("three concurrent slow evaluator jobs overlap outside writer.lock (< 3.5s vs 6s serial floor) and status/research stay responsive", async t => {
+test("three concurrent slow evaluator jobs overlap simultaneously outside writer.lock and status/research stay responsive", async t => {
   const arms = [
     proposer("reflective_diff", "openai"),
     proposer("structural_rewrite", "anthropic"),
@@ -336,12 +336,15 @@ test("three concurrent slow evaluator jobs overlap outside writer.lock (< 3.5s v
   for (const [i, sel] of batch.selected.entries()) {
     run.edit(sel, `score ${50 + i * 5}\nnote parallel-${i}\n`);
   }
-  // Sleep 3500ms on validation ONLY (guard + reflection fast, validation 3500ms each -> 3 serial = 10500ms+).
+  // Plan §24.1 standalone target is 3×2s (< 3.5s vs 6s serial floor). Under full-suite parallel APFS fsync load,
+  // this portable regression test sleeps 3500ms on validation ONLY (10.5s serial floor), enforces < 8.5s wall-clock
+  // margin, and explicitly proves all 3 validation evaluator intervals overlap simultaneously (maxStart < minEnd).
   run.setEvalSleep({ purpose: "validation", ms: 3500 });
 
   const submissions = batch.selected.map((sel, i) => run.submission(sel, `Parallel proposal ${i}`));
   const cliArgs = ["submit", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"];
 
+  const callsBefore = run.calls().length;
   const t0 = Date.now();
   const procs = submissions.map(sub => runCliAsync(cliArgs, sub));
 
@@ -369,17 +372,31 @@ test("three concurrent slow evaluator jobs overlap outside writer.lock (< 3.5s v
     assert.equal(res.code, 0, `${res.stdout} ${res.stderr}`);
     assert.equal(res.json.status, "VERIFYING");
   }
-  assert.ok(elapsed < 8500, `Expected 3×3.5s overlapping jobs to finish well under 10.5s serial floor, took ${elapsed}ms`);
+  assert.ok(elapsed < 8500, `Expected 3×3.5s overlapping jobs to finish well under 10.5s serial floor (portable 8.5s CI margin vs §24.1 standalone 2s/<3.5s target), took ${elapsed}ms`);
 
-  // Verify writer.lock never holds the 3000ms evaluation subprocess:
-  // Plan §24.1 target is P95 < 250ms standalone; under 15-file parallel APFS fsync contention we assert median < 500ms and P95 < 1000ms (<< 3000ms).
+  // Explicit overlap-interval proof: all 3 validation executions must be active simultaneously (maxStart < minEnd).
+  const validationIntervals = run.calls().slice(callsBefore).filter(c => c.purpose === "validation");
+  assert.equal(validationIntervals.length, 3, "expected 3 concurrent validation evaluator invocations");
+  for (const iv of validationIntervals) {
+    assert.ok(Number.isSafeInteger(iv.startedAt) && Number.isSafeInteger(iv.endedAt), "validation call must log startedAt/endedAt");
+    assert.ok(iv.endedAt - iv.startedAt >= 3000, `validation sleep interval too short: ${iv.endedAt - iv.startedAt}ms`);
+  }
+  const maxStart = Math.max(...validationIntervals.map(iv => iv.startedAt));
+  const minEnd = Math.min(...validationIntervals.map(iv => iv.endedAt));
+  assert.ok(
+    maxStart < minEnd,
+    `Expected all 3 validation evaluator intervals to overlap simultaneously (maxStart=${maxStart} < minEnd=${minEnd})`
+  );
+
+  // Verify writer.lock never holds the 3500ms evaluation subprocess:
+  // Plan §24.1 target is P95 < 250ms standalone; under 15-file parallel APFS fsync contention we assert median < 500ms and P95 < 1000ms (<< 3500ms).
   const perfLines = fs.readFileSync(run.store.file("performance.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
   const lockHolds = perfLines.filter(e => Number.isSafeInteger(e.lockHeldMs)).map(e => e.lockHeldMs).sort((a, b) => a - b);
   assert.ok(lockHolds.length >= 6);
   const median = lockHolds[Math.floor(lockHolds.length / 2)];
   const p95 = lockHolds[Math.min(lockHolds.length - 1, Math.floor(lockHolds.length * 0.95))];
-  assert.ok(median < 500, `writer.lock median was ${median}ms, expected < 500ms (well below 3000ms eval sleep)`);
-  assert.ok(p95 < 1000, `writer.lock P95 was ${p95}ms, expected < 1000ms (well below 3000ms eval sleep)`);
+  assert.ok(median < 500, `writer.lock median was ${median}ms, expected < 500ms (well below 3500ms eval sleep)`);
+  assert.ok(p95 < 1000, `writer.lock P95 was ${p95}ms, expected < 1000ms (well below 3500ms eval sleep)`);
 
   // Verify immutable displaySeq labels did not shift across out-of-order submissions.
   const committedState = run.store.state();
@@ -2519,6 +2536,67 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(symOutcome.settledCleanups.length, 0, "symlinked results/ must NOT schedule cleanup (preserve evidence)");
   assert.equal(symState.usage.evalCalls, usageWithConservative, "symlinked results/ must NOT refund conservative charge");
   assert.equal(fs.lstatSync(symResDir).isSymbolicLink(), true, "symlink evidence must be preserved");
+
+  // Pass-25 M1: renamed op record (<hash>.json.bak) in results/ MUST fail closed with CORRUPT_JOB_RECORD
+  // during listJobOperations() and cancellation settlement (retaining conservative charge, 0 refund, 0 cleanup);
+  // legitimate atomic-write .tmp-<pid>-<32-hex> regular files are permitted, and Pass-25 m1: truncated op JSON in
+  // JobExecutor.run() normalizes INVALID_JSON -> CORRUPT_JOB_RECORD!
+  const bakRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1 } });
+  const bakCfg = bakRun.store.config();
+  const bakCoordKey = bakRun.store.inputs().coordinatorKey;
+  const bakSel = bakRun.select();
+  const bakJobId = "f4".repeat(32);
+  const bakReqId = "req-bak-op-settle";
+  const bakInHash = hash("request", ["submit", bakReqId]);
+  const bakPlan = {
+    version: 1, id: bakJobId, kind: "submit", requestId: bakReqId,
+    inputHash: bakInHash, contractHash: bakCfg.contractHash,
+    ticketId: bakSel.ticket.id, fencingToken: "f5".repeat(32),
+  };
+  const { lease: bakLease } = createJobRecord(bakRun.store, bakPlan, bakReqId, bakInHash, bakCoordKey);
+  const bakExec = new JobExecutor(bakRun.store, bakPlan, bakCoordKey, bakLease);
+  const bakInvId = hash("inv", ["bak-op-1"]);
+  const bakOpKey = hash("job-operation", [bakPlan.contractHash, bakPlan.id, bakInvId]);
+  const bakNeed = { evalCalls: 2, activeMs: 100, dispatches: 0, money: 0 };
+  bakExec.run(bakInvId, bakNeed, bakSel.ticket.id, false, () => ({
+    result: { combined_score: 50, correct: true, checks: { schema: true }, metrics: { quality: 20 } },
+    actual: bakNeed,
+  }));
+  const bakResDir = path.join(jobDir(bakRun.store, bakJobId), "results");
+  const bakOpFile = path.join(bakResDir, `${bakOpKey}.json`);
+  // Legitimate crashed atomic-write .tmp-<pid>-<32-hex> regular file is tolerated:
+  const legitTmp = path.join(bakResDir, `.tmp-12345-${"a".repeat(32)}`);
+  fs.writeFileSync(legitTmp, "{");
+  assert.equal(listJobOperations(bakRun.store, bakJobId, bakCoordKey, bakPlan).length, 1);
+  fs.rmSync(legitTmp, { force: true });
+  // Pass-25 m1: truncated op JSON read by JobExecutor.run() normalizes INVALID_JSON -> CORRUPT_JOB_RECORD!
+  const savedOpBytes = fs.readFileSync(bakOpFile);
+  fs.writeFileSync(bakOpFile, "{\"truncated\":");
+  assert.throws(
+    () => bakExec.run(bakInvId, bakNeed, bakSel.ticket.id, false, () => { throw new Error("should not execute"); }),
+    { code: "CORRUPT_JOB_RECORD" }
+  );
+  fs.writeFileSync(bakOpFile, savedOpBytes);
+  // Now rename <opKey>.json -> <opKey>.json.bak (tampering before completed.json exists):
+  const renamedOpFile = `${bakOpFile}.bak`;
+  fs.renameSync(bakOpFile, renamedOpFile);
+  assert.throws(() => listJobOperations(bakRun.store, bakJobId, bakCoordKey, bakPlan), { code: "CORRUPT_JOB_RECORD" });
+  markJobCancelled(bakRun.store, bakJobId, "USER_STOP");
+  releaseJobLease(bakRun.store, bakJobId, bakLease);
+  const bakState = bakRun.store.state();
+  const bakConservative = bakState.usage.evalCalls + 5;
+  bakState.usage.evalCalls = bakConservative;
+  bakState.pendingCancelSettlements = {
+    [bakJobId]: {
+      jobId: bakJobId, kind: "submit", requestId: bakReqId,
+      charged: { evalCalls: 5, activeMs: 0, dispatches: 0, money: 0 },
+    },
+  };
+  const bakOutcome = reconcilePendingCancelSettlements(bakRun.store, bakCfg, bakState);
+  assert.equal(bakOutcome.changed, true);
+  assert.equal(bakOutcome.settledCleanups.length, 0, "renamed op record must NOT schedule cleanup (preserve evidence)");
+  assert.equal(bakState.usage.evalCalls, bakConservative, "renamed op record must NOT refund conservative charge");
+  assert.equal(fs.existsSync(renamedOpFile), true, "renamed op record evidence must be preserved");
 
   // Pass-8 M2: cross-request substitution against an authenticated unowned residual job MUST fail closed and preserve job dir!
   const resJobId = "7".repeat(64);

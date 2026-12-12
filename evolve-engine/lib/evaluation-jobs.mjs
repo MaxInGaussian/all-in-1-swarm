@@ -578,8 +578,19 @@ function hasJobArtifacts(store, jobId) {
   const dir = jobDir(store, jobId);
   if (exists(path.join(dir, "completed.json"))) return true;
   const resultsDir = path.join(dir, "results");
-  if (exists(resultsDir) && fs.readdirSync(resultsDir).some(name => name.endsWith(".json"))) return true;
-  return false;
+  let st;
+  try {
+    st = fs.lstatSync(resultsDir);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return false;
+    return true;
+  }
+  if (!st.isDirectory()) return true;
+  try {
+    return fs.readdirSync(resultsDir).length > 0;
+  } catch {
+    return true;
+  }
 }
 
 export function claimExistingJob(store, state, requestId, inputHash, coordinatorKey) {
@@ -722,7 +733,26 @@ export function listJobOperations(store, jobId, coordinatorKey = null, expectedP
     }
     throw err;
   }
-  const files = sorted(entries.filter(name => /^[a-f0-9]{64}\.json$/.test(name)));
+  // Pass-25 M1: fail closed on any unexpected entry in results/ (e.g. renamed <hash>.json.bak);
+  // permit only regular <64-hex>.json op records and legitimate atomic-write .tmp-<pid>-<32-hex> temp files.
+  const files = [];
+  for (const name of sorted(entries)) {
+    const entryPath = path.join(resultsDir, name);
+    let st;
+    try {
+      st = fs.lstatSync(entryPath);
+    } catch {
+      throw new EngineError("CORRUPT_JOB_RECORD", "Job results entry missing or unreadable", 3);
+    }
+    if (/^[a-f0-9]{64}\.json$/.test(name)) {
+      requireThat(st.isFile(), "CORRUPT_JOB_RECORD", "Job operation record is not a regular file", 3);
+      files.push(name);
+    } else if (/^\.tmp-\d+-[a-f0-9]{32}$/.test(name)) {
+      requireThat(st.isFile(), "CORRUPT_JOB_RECORD", "Job results temp entry is not a regular file", 3);
+    } else {
+      throw new EngineError("CORRUPT_JOB_RECORD", `Unexpected entry in job results directory: ${name}`, 3);
+    }
+  }
   const expectedPlanHash = expectedPlan ? planRefHash(expectedPlan) : null;
   const seenInvocations = new Set();
   return files.map(name => {
@@ -984,9 +1014,11 @@ export class JobExecutor {
     if (exists(file)) {
       let rawOp;
       try {
+        const st = fs.lstatSync(file);
+        requireThat(st.isFile(), "CORRUPT_JOB_RECORD", "Job operation record is not a regular file", 3);
         rawOp = read(file);
       } catch (err) {
-        if (err instanceof EngineError) throw err;
+        if (err instanceof EngineError && err.code === "CORRUPT_JOB_RECORD") throw err;
         throw new EngineError("CORRUPT_JOB_RECORD", "Job operation record missing or malformed during read", 3);
       }
       operation = verifyJobRecord(this.coordinatorKey, "job-op-v1", rawOp);
