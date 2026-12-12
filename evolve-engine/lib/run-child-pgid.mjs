@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHmac } from "node:crypto";
 import { spawn } from "node:child_process";
 import { canonical } from "./canonical.mjs";
-import { processStart } from "./store.mjs";
+import { processStart, withLock } from "./store.mjs";
 
 const spec = JSON.parse(fs.readFileSync(0, "utf8"));
 const {
@@ -26,24 +26,46 @@ const maxEndAtMs = createdAtMs + (Number.isSafeInteger(timeoutMs) ? timeoutMs : 
 const wrapperPid = process.pid;
 const wrapperStart = processStart(wrapperPid);
 let originalLeaderStart = null;
+let child = null;
+let deferSigterm = false;
+let deferredSigterm = false;
+
+process.on("SIGTERM", () => {
+  if (deferSigterm) {
+    deferredSigterm = true;
+    return;
+  }
+  cancelled = true;
+  if (child?.pid) {
+    killTree();
+  } else {
+    if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
+    emitOnce({
+      errorCode: "ECANCELLED",
+      status: null,
+      signal: "SIGTERM",
+      cancelled: true,
+      preSpawnCancelled: true,
+      stdoutB64: "",
+      stderrB64: "",
+    });
+    process.exit(0);
+  }
+});
 
 function writeSignedPidRecord(body) {
   if (!pidFile) return;
-  try {
-    const record = coordinatorKey
-      ? {
-          ...body,
-          mac: createHmac("sha256", Buffer.from(coordinatorKey, "hex"))
-            .update(canonical(["job-pid-v1", body]))
-            .digest("hex"),
-        }
-      : body;
-    const tmp = `${pidFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, canonical(record), { mode: 0o600 });
-    fs.renameSync(tmp, pidFile);
-  } catch {
-    // best-effort pid tracking
-  }
+  const record = coordinatorKey
+    ? {
+        ...body,
+        mac: createHmac("sha256", Buffer.from(coordinatorKey, "hex"))
+          .update(canonical(["job-pid-v1", body]))
+          .digest("hex"),
+      }
+    : body;
+  const tmp = `${pidFile}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, canonical(record), { mode: 0o600 });
+  fs.renameSync(tmp, pidFile);
 }
 
 function writeWrapperPidRecord() {
@@ -62,7 +84,7 @@ function writeWrapperPidRecord() {
 }
 
 function writePidRecord(extra = {}) {
-  if (!pidFile || !child.pid) return;
+  if (!pidFile || !child?.pid) return;
   writeSignedPidRecord({
     phase: "child",
     pid: child.pid,
@@ -83,34 +105,84 @@ function emitOnce(payload) {
   process.stdout.write(JSON.stringify(payload));
 }
 
-// Pass-14 M2: publish durable authenticated wrapper ownership BEFORE checking cancelFile & spawn()!
-writeWrapperPidRecord();
+function withPidLock(fn) {
+  if (!pidFile) return fn();
+  return withLock(`${pidFile}.lock`, fn, { waitMs: 3000 });
+}
 
-// Check cancelFile (and fail closed if job dir disappeared) synchronously BEFORE spawning (Pass-12 M1 / Pass-14 M2).
-if (cancelFile && (fs.existsSync(cancelFile) || !fs.existsSync(path.dirname(cancelFile)))) {
-  if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
-  emitOnce({
-    errorCode: "ECANCELLED",
+// Pass-14/15 M2: synchronize wrapper publication, cancelFile check, detached spawn(), and child PID publication
+// atomically under <pidFile>.lock (with deferred SIGTERM and fail-closed error handling if PID publication fails)!
+let preSpawnResult = null;
+try {
+  withPidLock(() => {
+    deferSigterm = true;
+    try {
+      writeWrapperPidRecord();
+      if (deferredSigterm || (cancelFile && (fs.existsSync(cancelFile) || !fs.existsSync(path.dirname(cancelFile))))) {
+        if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
+        preSpawnResult = {
+          errorCode: "ECANCELLED",
+          status: null,
+          signal: deferredSigterm ? "SIGTERM" : null,
+          cancelled: true,
+          preSpawnCancelled: true,
+          stdoutB64: "",
+          stderrB64: "",
+        };
+        return;
+      }
+      child = spawn(executable, argv, {
+        cwd,
+        env,
+        detached: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      if (child.pid) {
+        // Publish phase:"child" IMMEDIATELY after spawn() before calling processStart(), then enrich with originalLeaderStart!
+        writePidRecord();
+        originalLeaderStart = processStart(child.pid);
+        writePidRecord();
+      }
+    } catch (err) {
+      if (child?.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { /* ignore */ }
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      }
+      if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
+      preSpawnResult = {
+        errorCode: "PID_TRACKING_FAILED",
+        status: null,
+        signal: null,
+        cancelled: false,
+        preSpawnCancelled: !child?.pid,
+        stdoutB64: "",
+        stderrB64: Buffer.from(String(err?.message || "PID publication failed")).toString("base64"),
+      };
+    } finally {
+      deferSigterm = false;
+    }
+  });
+} catch (err) {
+  preSpawnResult = {
+    errorCode: "PID_TRACKING_FAILED",
     status: null,
     signal: null,
-    cancelled: true,
+    cancelled: false,
     preSpawnCancelled: true,
     stdoutB64: "",
-    stderrB64: "",
-  });
+    stderrB64: Buffer.from(String(err?.message || "PID lock failed")).toString("base64"),
+  };
+}
+
+if (preSpawnResult) {
+  emitOnce(preSpawnResult);
   process.exit(0);
 }
 
-const child = spawn(executable, argv, {
-  cwd,
-  env,
-  detached: true,
-  stdio: ["pipe", "pipe", "pipe"],
-});
-
-// Capture original leader start identity ONCE at spawn so post-exit record updates never overwrite it.
-originalLeaderStart = child.pid ? processStart(child.pid) : null;
-writePidRecord();
+if (deferredSigterm || (cancelFile && fs.existsSync(cancelFile))) {
+  cancelled = true;
+  killTree();
+}
 
 function killTree() {
   if (killing || !child.pid) return;
@@ -210,7 +282,7 @@ child.on("close", (status, signal) => {
   }
   if (pidFile) {
     if (pgidStillAlive) {
-      writePidRecord({ leaderExitedAtMs: Date.now() });
+      try { writePidRecord({ leaderExitedAtMs: Date.now() }); } catch { /* retain prior child record */ }
     } else {
       try { fs.unlinkSync(pidFile); } catch { /* ignore */ }
     }

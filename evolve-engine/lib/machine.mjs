@@ -711,15 +711,19 @@ function selectTransition(store, config, state, tx, { parallel = false } = {}) {
 }
 
 export function selectTicket(store, input) {
-  return store.mutate(requestId(input), ["select", input], (config, state, tx) => {
-    reconcilePendingCancelSettlements(store, config, state);
+  let settledCleanups = [];
+  const res = store.mutate(requestId(input), ["select", input], (config, state, tx) => {
+    settledCleanups = reconcilePendingCancelSettlements(store, config, state).settledCleanups;
     return selectTransition(store, config, state, tx, { parallel: input.parallel === true });
   });
+  finalizeSettledCleanups(store, settledCleanups);
+  return res;
 }
 
 export function selectBatch(store, input) {
-  return store.mutate(requestId(input), ["select-batch", input], (config, state, tx) => {
-    reconcilePendingCancelSettlements(store, config, state);
+  let settledCleanups = [];
+  const res = store.mutate(requestId(input), ["select-batch", input], (config, state, tx) => {
+    settledCleanups = reconcilePendingCancelSettlements(store, config, state).settledCleanups;
     const requested = input.count === undefined ? config.profile.slots : input.count;
     requireThat(Number.isSafeInteger(requested) && requested >= 1 && requested <= config.profile.slots,
       "INVALID_BATCH_COUNT");
@@ -741,6 +745,8 @@ export function selectBatch(store, input) {
       ...(stopInfo ? { stopped: stopInfo } : {}),
     };
   });
+  finalizeSettledCleanups(store, settledCleanups);
+  return res;
 }
 
 export function requestResearch(store, input) {
@@ -1096,16 +1102,28 @@ function finalizeEvaluatedCandidate(store, config, state, tx, ticket, candidate,
   });
 }
 
+export function finalizeSettledCleanups(store, cleanups = []) {
+  for (const item of cleanups ?? []) {
+    if (!item?.jobId) continue;
+    try {
+      cleanupJob(store, item.jobId, item.requestId ?? null, []);
+    } catch {
+      // Best-effort post-commit directory cleanup; state.json refund is already durably committed.
+    }
+  }
+}
+
 export function reconcilePendingCancelSettlements(store, config, state) {
   const pending = state.pendingCancelSettlements;
-  if (!pending || typeof pending !== "object") return false;
+  if (!pending || typeof pending !== "object") return { changed: false, settledCleanups: [] };
   const entries = Object.entries(pending);
   if (!entries.length) {
     delete state.pendingCancelSettlements;
-    return false;
+    return { changed: false, settledCleanups: [] };
   }
   const coordinatorKey = store.inputs().coordinatorKey;
   let changed = false;
+  const settledCleanups = [];
   for (const [jobId, entry] of entries) {
     if (!isHash(jobId) || !isRecord(entry?.charged)) {
       delete pending[jobId];
@@ -1156,29 +1174,34 @@ export function reconcilePendingCancelSettlements(store, config, state) {
     }
     delete pending[jobId];
     changed = true;
+    // Pass-15 M1: NEVER delete jobDir before state.json is durably committed; defer to post-commit finalizeSettledCleanups()!
     if (settledCleanly) {
-      cleanupJob(store, jobId, plan.requestId ?? entry.requestId ?? null, []);
+      settledCleanups.push({ jobId, requestId: plan.requestId ?? entry.requestId ?? null });
     }
   }
   if (!Object.keys(pending).length) {
     delete state.pendingCancelSettlements;
   }
-  return changed;
+  return { changed, settledCleanups };
 }
 
 function settleCancelledJobAfterExit(store, jobId) {
   if (!isJobCancelled(store, jobId)) return;
   try {
+    let settledCleanups = [];
     withLock(store.file("transactions", "writer.lock"), () => {
       const freshConfig = store.config();
       const state = store.state();
       store.verifyState(freshConfig, state);
       if (!state.pendingCancelSettlements?.[jobId]) return;
-      if (reconcilePendingCancelSettlements(store, freshConfig, state)) {
+      const outcome = reconcilePendingCancelSettlements(store, freshConfig, state);
+      if (outcome.changed) {
         state.rev++;
         writeJSON(store.file("state.json"), state);
+        settledCleanups = outcome.settledCleanups;
       }
     }, { waitMs: 3000 });
+    finalizeSettledCleanups(store, settledCleanups);
   } catch {
     // Best-effort opportunistic settlement in finally; pendingCancelSettlements remains durable for resume/next mutation.
   }
@@ -1364,9 +1387,10 @@ function submitFenced(store, input) {
       const state = store.state();
       store.verifyState(config, state);
       const settledPending = reconcilePendingCancelSettlements(store, config, state);
-      if (settledPending) {
+      if (settledPending.changed) {
         state.rev++;
         writeJSON(store.file("state.json"), state);
+        finalizeSettledCleanups(store, settledPending.settledCleanups);
       }
       const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
       if (cached) {
@@ -1701,9 +1725,11 @@ function retryEvalFenced(store, input) {
     const inputs = store.inputs();
     const state = store.state();
     store.verifyState(config, state);
-    if (reconcilePendingCancelSettlements(store, config, state)) {
+    const settledReplayPending = reconcilePendingCancelSettlements(store, config, state);
+    if (settledReplayPending.changed) {
       state.rev++;
       writeJSON(store.file("state.json"), state);
+      finalizeSettledCleanups(store, settledReplayPending.settledCleanups);
     }
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
@@ -1880,9 +1906,11 @@ function verifyEvalFenced(store, input) {
     const inputs = store.inputs();
     const state = store.state();
     store.verifyState(config, state);
-    if (reconcilePendingCancelSettlements(store, config, state)) {
+    const settledReplayPending = reconcilePendingCancelSettlements(store, config, state);
+    if (settledReplayPending.changed) {
       state.rev++;
       writeJSON(store.file("state.json"), state);
+      finalizeSettledCleanups(store, settledReplayPending.settledCleanups);
     }
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
@@ -2362,9 +2390,11 @@ function completeReleaseFenced(store, originalId) {
     const inputs = store.inputs();
     const state = store.state();
     store.verifyState(config, state);
-    if (reconcilePendingCancelSettlements(store, config, state)) {
+    const settledReplayPending = reconcilePendingCancelSettlements(store, config, state);
+    if (settledReplayPending.changed) {
       state.rev++;
       writeJSON(store.file("state.json"), state);
+      finalizeSettledCleanups(store, settledReplayPending.settledCleanups);
     }
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
@@ -2791,6 +2821,7 @@ function adjudicate(store, config, state, value) {
 
 export function resume(store, input) {
   const id = requestId(input);
+  let settledCleanups = [];
   const result = store.mutate(id, ["resume", input], (config, state, tx) => {
     if (state.phase === "RELEASE_READY" && exists(store.file("transactions", "apply.json"))) {
       requireThat(
@@ -2802,7 +2833,7 @@ export function resume(store, input) {
       return applyTransition(store, config, state);
     }
     if (finished.has(state.phase) || state.phase === "FINALIZING") return statusOf(config, state);
-    reconcilePendingCancelSettlements(store, config, state);
+    settledCleanups = reconcilePendingCancelSettlements(store, config, state).settledCleanups;
     const wasDeadlocked = state.phase === "PAUSED_DEADLOCK" || state.reason === "SPLIT_GENERATIONS";
     if (wasDeadlocked) adjudicate(store, config, state, input.adjudication);
     requireThat(input.adjudication == null || input.adjudication.contract === config.contractHash, "NEW_RUN", undefined, 3);
@@ -2819,6 +2850,7 @@ export function resume(store, input) {
     }
     return statusOf(config, state);
   });
+  finalizeSettledCleanups(store, settledCleanups);
   return result.phase === "FINALIZING" ? completeRelease(store, id) : result;
 }
 

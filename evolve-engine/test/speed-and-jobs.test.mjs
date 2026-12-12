@@ -1683,18 +1683,103 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.ok(stoppedState.pendingCancelSettlements?.[settleJobId], "stop() must record pendingCancelSettlements when completed.json is absent");
   assert.ok(stoppedState.usage.evalCalls > usageBeforeEval.evalCalls, "stop() must charge conservative evalCalls while worker is still live");
   // While worker lease is still live, reconciliation MUST NOT refund yet!
-  assert.equal(reconcilePendingCancelSettlements(settleRun.store, settleCfg, structuredClone(stoppedState)), false);
-  // Worker cancels pre-spawn (0 ops executed) and releases its lease -> resume() reconciles and refunds unused charge ONCE!
+  assert.equal(reconcilePendingCancelSettlements(settleRun.store, settleCfg, structuredClone(stoppedState)).changed, false);
+  // Worker cancels pre-spawn (0 ops executed) and releases its lease.
   releaseJobLease(settleRun.store, settleJobId, settleLease);
+  // Pass-15 M1: if resume() throws (e.g., invalid preflight) AFTER reconcilePendingCancelSettlements() runs in-memory,
+  // jobDir and pendingCancelSettlements MUST remain intact on disk until state.json actually commits!
+  assert.throws(() => resume(settleRun.store, { requestId: "req-resume-bad-preflight", preflight: null }));
+  assert.equal(fs.existsSync(jobDir(settleRun.store, settleJobId)), true, "failed resume must NOT delete job dir before state.json commits");
+  assert.ok(settleRun.store.state().pendingCancelSettlements?.[settleJobId], "failed resume must preserve pendingCancelSettlements");
+  assert.equal(settleRun.store.state().usage.evalCalls, stoppedState.usage.evalCalls);
+  // Subsequent valid resume() commits the refund to state.json atomically BEFORE deleting jobDir!
   resume(settleRun.store, { requestId: "req-resume-settle", preflight: settleRun.preflight });
   const resumedState = settleRun.store.state();
   assert.equal(resumedState.pendingCancelSettlements, undefined, "pendingCancelSettlements must be cleared after reconciliation");
   assert.equal(resumedState.usage.evalCalls, usageBeforeEval.evalCalls, "unused conservative evalCalls charge must be refunded to exact actual (0)");
   assert.equal(fs.existsSync(jobDir(settleRun.store, settleJobId)), false, "settled cancelled job dir must be cleaned up");
   // Second reconciliation call must be a strict no-op (no double refund!).
-  assert.equal(reconcilePendingCancelSettlements(settleRun.store, settleCfg, resumedState), false);
+  assert.equal(reconcilePendingCancelSettlements(settleRun.store, settleCfg, resumedState).changed, false);
   assert.equal(resumedState.usage.evalCalls, usageBeforeEval.evalCalls);
   assertBudgetInvariant(settleRun.store);
+
+  // Pass-15 M2 (a): PID publication failure MUST fail closed (PID_TRACKING_FAILED) without leaving any untracked child!
+  const badPidMarker = path.join(tmpDir, "untracked-should-not-run.txt");
+  const badPidBlocker = path.join(tmpDir, "not-a-pids-dir");
+  fs.writeFileSync(badPidBlocker, "blocker");
+  const badPidWrap = spawnSync(process.execPath, [CHILD_PGID_WRAPPER], {
+    input: JSON.stringify({
+      executable: process.execPath,
+      argv: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(badPidMarker)}, "RAN");`],
+      cwd: tmpDir,
+      env: process.env,
+      input: "",
+      maxBuffer: 65536,
+      timeoutMs: 5000,
+      cancelFile: null,
+      pidFile: path.join(badPidBlocker, `${"a".repeat(64)}.pid`),
+      pidMeta: { jobId: fakeJobId, opKey: "a".repeat(64), invocationId: fakeInvId, leaseGeneration: 1, leaseNonce: fakeLeaseNonce },
+      coordinatorKey: fakeCoordKey,
+    }),
+    maxBuffer: 262144,
+    timeout: 10000,
+  });
+  assert.equal(badPidWrap.status, 0);
+  const badPidMeta = JSON.parse(badPidWrap.stdout.toString("utf8"));
+  assert.equal(badPidMeta.errorCode, "PID_TRACKING_FAILED");
+  assert.equal(fs.existsSync(badPidMarker), false, "failed PID publication must never leave an untracked child running");
+
+  // Pass-15 M2 (b): cancellation between detached spawn() and processStart() completion (phase:"child" with start:null)
+  // MUST still match and reap the detached child PGID cleanly!
+  const midJobId = "1".repeat(64);
+  const midReqId = "req-mid-spawn-cancel";
+  const midInHash = hash("request", ["submit", midReqId]);
+  const midPlan = {
+    version: 1, id: midJobId, kind: "submit", requestId: midReqId,
+    inputHash: midInHash, contractHash: fakeRun.store.config().contractHash,
+    ticketId: "t-mid-spawn", fencingToken: "2".repeat(64),
+  };
+  createJobRecord(fakeRun.store, midPlan, midReqId, midInHash, fakeCoordKey);
+  const midLease = { host: os.hostname(), pid: 99999998, start: "ps:dead-mid", nonce: "3".repeat(32), generation: 1, startedAtMs: Date.now() };
+  writeJobLease(fakeRun.store, midJobId, midLease);
+  const midInvId = "3".repeat(64);
+  const midOpKey = hash("job-operation", [fakeRun.store.config().contractHash, midJobId, midInvId]);
+  const midPidOut = path.join(tmpDir, "mid-child.pid");
+  const midSpawner = spawnSync(process.execPath, ["-e", `
+    const fs = require("node:fs");
+    const { spawn } = require("node:child_process");
+    const c = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: "ignore", detached: true });
+    fs.writeFileSync(${JSON.stringify(midPidOut)}, String(c.pid));
+    c.unref();
+    process.exit(0);
+  `], { timeout: 5000 });
+  assert.equal(midSpawner.status, 0);
+  const midChildPid = Number(fs.readFileSync(midPidOut, "utf8").trim());
+  try {
+    fs.mkdirSync(jobPidsDir(fakeRun.store, midJobId), { recursive: true });
+    const midBody = {
+      phase: "child",
+      pid: midChildPid,
+      pgid: midChildPid,
+      start: null, // Wrapper SIGKILLed right after immediate writePidRecord(), before processStart() completed!
+      createdAtMs: Date.now(),
+      maxEndAtMs: Date.now() + 15000,
+      jobId: midJobId,
+      opKey: midOpKey,
+      invocationId: midInvId,
+      leaseGeneration: midLease.generation,
+      leaseNonce: midLease.nonce,
+    };
+    const midPidPath = path.join(jobPidsDir(fakeRun.store, midJobId), `${midOpKey}.pid`);
+    fs.writeFileSync(midPidPath, canonical({ ...midBody, mac: signJobRecord(fakeCoordKey, "job-pid-v1", midBody) }));
+    assert.equal(terminateJobChild(fakeRun.store, midJobId), true, "terminateJobChild must reap detached child published with start:null");
+    let midStillAlive = true;
+    try { process.kill(midChildPid, 0); } catch { midStillAlive = false; }
+    assert.equal(midStillAlive, false, "detached child spawned just before wrapper death must be terminated");
+    assert.equal(cleanupJob(fakeRun.store, midJobId, midReqId, []), true);
+  } finally {
+    try { process.kill(-midChildPid, "SIGKILL"); } catch { /* already dead */ }
+  }
 
   // Pass-9/10 m1: performance.jsonl persists ordinalWaitMs separately from per-acquisition lockWaitMs under deterministic ordinal contention!
   const ordRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 2, batch: 0, islands: 1, minRounds: 4, patience: 4 } });

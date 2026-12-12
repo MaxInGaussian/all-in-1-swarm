@@ -231,7 +231,8 @@ export function evaluatePgidMembers(info, psOutput = null, leaderStart = undefin
     if (ts < minTs) return "mismatch";
     // A process started after the leader's lifetime (or a replacement leader with pid === pgid after original leader exited)
     // cannot be positively established as our child — return "unknown" so we never signal a reused PGID!
-    if (ts > upperTs || memberPid === info.pgid) return "unknown";
+    const leaderMustBeDead = Boolean(info.start) || Number.isSafeInteger(info.leaderExitedAtMs);
+    if (ts > upperTs || (leaderMustBeDead && memberPid === info.pgid)) return "unknown";
   }
   return parsedCount > 0 ? "match" : "unknown";
 }
@@ -249,7 +250,7 @@ function listJobPidFiles(store, jobId) {
   return files;
 }
 
-function terminateOnePidFile(store, pidFile, jobId, coordinatorKey, contractHash, lease) {
+function terminateOnePidFileUnlocked(store, pidFile, jobId, coordinatorKey, contractHash, lease) {
   if (!exists(pidFile)) return true;
   // Require canonical pids/<64-hex>.pid filename inside job's pids/ directory; reject legacy/renamed files without signaling.
   const expectedPidsDir = path.resolve(jobPidsDir(store, jobId));
@@ -297,7 +298,7 @@ function terminateOnePidFile(store, pidFile, jobId, coordinatorKey, contractHash
   ) {
     return false;
   }
-  // Pass-14 M2: handle durable authenticated wrapper ownership records written before spawn().
+  // Pass-14/15 M2: handle durable authenticated wrapper ownership records written before spawn().
   if (info.phase === "wrapper") {
     const wpid = info.wrapperPid ?? info.pid;
     const wstart = info.wrapperStart ?? info.start;
@@ -309,7 +310,7 @@ function terminateOnePidFile(store, pidFile, jobId, coordinatorKey, contractHash
         if (exists(pidFile)) {
           const latest = verifyJobRecord(coordinatorKey, "job-pid-v1", read(pidFile));
           if (latest.phase === "child") {
-            return terminateOnePidFile(store, pidFile, jobId, coordinatorKey, contractHash, lease);
+            return terminateOnePidFileUnlocked(store, pidFile, jobId, coordinatorKey, contractHash, lease);
           }
         }
       } catch {
@@ -375,6 +376,25 @@ function terminateOnePidFile(store, pidFile, jobId, coordinatorKey, contractHash
   const gone = !pgidAlive(pgid);
   if (gone) fs.rmSync(pidFile, { force: true });
   return gone;
+}
+
+function terminateOnePidFile(store, pidFile, jobId, coordinatorKey, contractHash, lease) {
+  if (!exists(pidFile)) return true;
+  const expectedPidsDir = path.resolve(jobPidsDir(store, jobId));
+  const resolvedPidFile = path.resolve(pidFile);
+  const base = path.basename(resolvedPidFile);
+  const opMatch = /^([a-f0-9]{64})\.pid$/.exec(base);
+  if (path.dirname(resolvedPidFile) !== expectedPidsDir || !opMatch) {
+    return false;
+  }
+  // Synchronize with run-child-pgid.mjs's atomic wrapper->child publication under <pidFile>.lock (Pass-15 M2).
+  try {
+    return withLock(`${resolvedPidFile}.lock`, () =>
+      terminateOnePidFileUnlocked(store, resolvedPidFile, jobId, coordinatorKey, contractHash, lease),
+    { waitMs: 3000 });
+  } catch {
+    return false;
+  }
 }
 
 export function terminateJobChild(store, jobId, coordinatorKey = null, expectedLease = undefined) {
