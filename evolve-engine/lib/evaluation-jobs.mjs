@@ -509,7 +509,12 @@ export function claimExistingJob(store, state, requestId, inputHash, coordinator
       3
     );
     requireThat(ptr.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-    cleanupJob(store, ptr.jobId, requestId, []);
+    requireThat(
+      cleanupJob(store, ptr.jobId, requestId, []),
+      "BUSY",
+      "Prior evaluation child process is still exiting",
+      3
+    );
     return null;
   }
   // Never swallow MAC/parse failures and ALWAYS verify strict requestId/inputHash/contractHash binding BEFORE cleanup (M2)!
@@ -531,7 +536,12 @@ export function claimExistingJob(store, state, requestId, inputHash, coordinator
       "State references jobId whose authenticated plan does not match ownership",
       3
     );
-    cleanupJob(store, ptr.jobId, requestId, []);
+    requireThat(
+      cleanupJob(store, ptr.jobId, requestId, []),
+      "BUSY",
+      "Prior evaluation child process is still exiting",
+      3
+    );
     return null;
   }
   const nextLease = recoverOwnedJobLease(store, ptr.jobId);
@@ -553,7 +563,12 @@ export function checkInFlightRequestReservation(store, state, requestId, inputHa
       3
     );
     requireThat(ptr.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-    cleanupJob(store, ptr.jobId, requestId, []);
+    requireThat(
+      cleanupJob(store, ptr.jobId, requestId, []),
+      "BUSY",
+      "Prior evaluation child process is still exiting",
+      3
+    );
     return;
   }
   const plan = readJobPlan(store, ptr.jobId, coordinatorKey);
@@ -579,7 +594,12 @@ export function checkInFlightRequestReservation(store, state, requestId, inputHa
       "State references jobId whose authenticated plan does not match ownership",
       3
     );
-    cleanupJob(store, ptr.jobId, requestId, []);
+    requireThat(
+      cleanupJob(store, ptr.jobId, requestId, []),
+      "BUSY",
+      "Prior evaluation child process is still exiting",
+      3
+    );
     return;
   }
   throw new EngineError("BUSY", "Request ID is currently reserved by an in-flight evaluation job", 3);
@@ -688,24 +708,28 @@ export function cleanupJob(store, jobId, requestId = null, cacheEntries = []) {
   for (const [file, receipt] of cacheEntries) {
     writeJSON(file, receipt);
   }
+  let fullyCleaned = true;
   if (exists(dir)) {
     const childrenGone = terminateJobChild(store, jobId);
     if (childrenGone) {
       fs.rmSync(dir, { recursive: true, force: true });
     } else {
-      // Preserve unresolved PID evidence in pids/ and child.pid instead of silently deleting it!
-      for (const name of ["plan.json", "lease.json", "completed.json", "cancel.json", "results"]) {
+      // Preserve unresolved PID evidence alongside lease.json, plan.json, and request pointer so subsequent
+      // recovery/cleanup can still authenticate lease binding and reap cleanly once the PGID resolves (Pass-10 M1)!
+      fullyCleaned = false;
+      for (const name of ["completed.json", "cancel.json", "results"]) {
         fs.rmSync(path.join(dir, name), { recursive: true, force: true });
       }
     }
   }
-  if (requestId) {
+  if (requestId && fullyCleaned) {
     const ptr = requestPointerPath(store, requestId);
     fs.rmSync(ptr, { force: true });
   }
   if (exists(jobsRoot(store))) {
     syncDir(jobsRoot(store));
   }
+  return fullyCleaned;
 }
 
 /**

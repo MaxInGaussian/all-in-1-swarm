@@ -13,9 +13,9 @@ import {
 import { candidateLabel, shortCandidateTag } from "../lib/logger.mjs";
 import { chooseOperators } from "../lib/bandit.mjs";
 import {
-  JobExecutor, assertActiveLease, checkInFlightRequestReservation, claimExistingJob, createJobRecord,
+  JobExecutor, assertActiveLease, checkInFlightRequestReservation, claimExistingJob, cleanupJob, createJobRecord,
   evaluatePgidMembers, jobDir, jobPidsDir, listJobOperations, readJobPlan, readRequestPointer,
-  requestPointerPath, terminateJobChild, writeJobLease,
+  requestPointerPath, signJobRecord, terminateJobChild, writeJobLease,
 } from "../lib/evaluation-jobs.mjs";
 import { wrapperMaxBuffer } from "../lib/evaluate.mjs";
 import { fixture, proposer, reviewer, temp, veto } from "./fixtures.mjs";
@@ -1328,17 +1328,79 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(isGcAlive(), false, "surviving grandchild must be dead after terminateJobChild");
   assert.equal(fs.existsSync(canonicalPidPath), false, "reaped canonical pid file should be removed");
 
-  // Pass-9 m1: performance.jsonl persists ordinalWaitMs separately from per-acquisition lockWaitMs under ordinal contention!
+  // Pass-10 M1: unsuccessful cleanupJob() preserves lease.json, plan.json, pids/, and request pointer so
+  // subsequent recovery/cleanup succeeds cleanly once the unresolved process group exits!
+  const recJobId = "d".repeat(64);
+  const recReqId = "req-unresolved-cleanup";
+  const recInHash = hash("request", ["submit", recReqId]);
+  const recPlan = {
+    version: 1, id: recJobId, kind: "submit", requestId: recReqId,
+    inputHash: recInHash, contractHash: fakeRun.store.config().contractHash,
+    ticketId: "t-rec-cleanup", fencingToken: "e".repeat(64),
+  };
+  const { lease: recLease } = createJobRecord(fakeRun.store, recPlan, recReqId, recInHash, fakeCoordKey);
+  const recInvId = "f".repeat(64);
+  const recOpKey = hash("job-operation", [fakeRun.store.config().contractHash, recJobId, recInvId]);
+  const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { detached: true, stdio: "ignore" });
+  try {
+    fs.mkdirSync(jobPidsDir(fakeRun.store, recJobId), { recursive: true });
+    // Authentic HMAC-signed PID record with createdAtMs=null -> evaluatePgidMembers returns "unknown" while alive!
+    const recPidBody = {
+      pid: sleeper.pid,
+      pgid: sleeper.pid,
+      start: null,
+      createdAtMs: null,
+      maxEndAtMs: Date.now() + 15000,
+      jobId: recJobId,
+      opKey: recOpKey,
+      invocationId: recInvId,
+      leaseGeneration: recLease.generation,
+      leaseNonce: recLease.nonce,
+    };
+    const recPidFile = path.join(jobPidsDir(fakeRun.store, recJobId), `${recOpKey}.pid`);
+    fs.writeFileSync(recPidFile, canonical({ ...recPidBody, mac: signJobRecord(fakeCoordKey, "job-pid-v1", recPidBody) }));
+
+    // 1st cleanupJob fails closed while PGID is unresolved: must preserve lease.json, plan.json, pid file, and request pointer!
+    assert.equal(cleanupJob(fakeRun.store, recJobId, recReqId, []), false, "cleanupJob must return false when PGID is unresolved");
+    assert.equal(fs.existsSync(path.join(jobDir(fakeRun.store, recJobId), "lease.json")), true, "lease.json must be preserved on failed cleanup");
+    assert.equal(fs.existsSync(path.join(jobDir(fakeRun.store, recJobId), "plan.json")), true, "plan.json must be preserved on failed cleanup");
+    assert.equal(fs.existsSync(recPidFile), true, "unresolved pid file must be preserved on failed cleanup");
+    assert.equal(fs.existsSync(requestPointerPath(fakeRun.store, recReqId)), true, "request pointer must be preserved on failed cleanup");
+    // Unowned claimExistingJob also refuses to overwrite lease.json while child is unresolved (throws BUSY)!
+    assert.throws(() => claimExistingJob(fakeRun.store, fakeRun.store.state(), recReqId, recInHash, fakeCoordKey), { code: "BUSY" });
+
+    // Once process group exits, subsequent recovery/cleanup authenticates against preserved lease.json and cleans up completely!
+    try { process.kill(-sleeper.pid, "SIGKILL"); } catch { sleeper.kill("SIGKILL"); }
+    await new Promise(r => sleeper.on("close", r));
+    assert.equal(cleanupJob(fakeRun.store, recJobId, recReqId, []), true, "subsequent cleanupJob must succeed after PGID exits");
+    assert.equal(fs.existsSync(jobDir(fakeRun.store, recJobId)), false, "job directory must be removed after recovery cleanup");
+    assert.equal(fs.existsSync(requestPointerPath(fakeRun.store, recReqId)), false, "request pointer must be removed after recovery cleanup");
+  } finally {
+    try { process.kill(-sleeper.pid, "SIGKILL"); } catch { /* already dead */ }
+  }
+
+  // Pass-9/10 m1: performance.jsonl persists ordinalWaitMs separately from per-acquisition lockWaitMs under deterministic ordinal contention!
   const ordRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 2, batch: 0, islands: 1, minRounds: 4, patience: 4 } });
   const ordBatch = selectBatch(ordRun.store, { ...ordRun.request(), maxSlots: 2 });
   ordRun.edit(ordBatch.selected[0], "score 72\nnote ord-0\n");
   ordRun.edit(ordBatch.selected[1], "score 74\nnote ord-1\n");
-  ordRun.setEvalSleep({ purpose: "validation", ms: 200 });
+  ordRun.setEvalSleep(null);
   const ordCli = ["submit", "--repo", ordRun.repo, "--state-dir", ordRun.options.stateDir, "--run", ordRun.options.run, "--input", "-", "--json"];
-  const ordSub0 = ordRun.submission(ordBatch.selected[0], "Ord 0 slower start");
-  const ordSub1 = ordRun.submission(ordBatch.selected[1], "Ord 1 starts first and waits on ordinal");
+  const ordSub0 = ordRun.submission(ordBatch.selected[0], "Ord 0 starts after ord 1 completes Phase B");
+  const ordSub1 = ordRun.submission(ordBatch.selected[1], "Ord 1 completes Phase B and waits on ordinal 0");
   const pOrd1 = runCliAsync(ordCli, ordSub1);
-  await new Promise(r => setTimeout(r, 150));
+  // Explicit completion barrier: wait until ordinal 1 has finished evaluation (completed.json written) and is spinning in Phase C ordinal wait!
+  let ord1Ready = false;
+  for (let i = 0; i < 100; i++) {
+    const t1 = ordRun.store.state().tickets[ordBatch.selected[1].ticket.id];
+    if (t1?.status === "EVALUATING" && t1.activeJob && fs.existsSync(path.join(jobDir(ordRun.store, t1.activeJob), "completed.json"))) {
+      ord1Ready = true;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(ord1Ready, true, "ordinal 1 must reach completed.json barrier before ordinal 0 starts");
+  ordRun.setEvalSleep({ purpose: "validation", ms: 200 });
   const pOrd0 = runCliAsync(ordCli, ordSub0);
   const [ordRes0, ordRes1] = await Promise.all([pOrd0, pOrd1]);
   assert.equal(ordRes0.code, 0, `${ordRes0.stdout} ${ordRes0.stderr}`);
@@ -1346,7 +1408,7 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   const ordPerf = fs.readFileSync(ordRun.store.file("performance.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
   const ord1Commit = ordPerf.find(e => e.event === "evaluation_job_committed" && e.ticket === ordBatch.selected[1].ticket.id);
   assert.ok(ord1Commit, "expected evaluation_job_committed entry for ordinal 1");
-  assert.ok(Number.isSafeInteger(ord1Commit.ordinalWaitMs) && ord1Commit.ordinalWaitMs >= 20, `expected ordinalWaitMs >= 20, got ${ord1Commit.ordinalWaitMs}`);
+  assert.ok(Number.isSafeInteger(ord1Commit.ordinalWaitMs) && ord1Commit.ordinalWaitMs >= 100, `expected ordinalWaitMs >= 100, got ${ord1Commit.ordinalWaitMs}`);
   assert.ok(Number.isSafeInteger(ord1Commit.lockWaitMs) && ord1Commit.lockWaitMs < ord1Commit.ordinalWaitMs, `expected per-acquisition lockWaitMs (${ord1Commit.lockWaitMs}) < ordinalWaitMs (${ord1Commit.ordinalWaitMs})`);
 
   // Pass-8 M2: cross-request substitution against an authenticated unowned residual job MUST fail closed and preserve job dir!
