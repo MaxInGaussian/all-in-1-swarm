@@ -20,7 +20,7 @@ import {
   evaluatePgidMembers, jobCancelPath, jobDir, jobIdFor, jobPidsDir, listJobOperations, markJobCancelled, readJobPlan,
   readRequestPointer, releaseJobLease, requestPointerPath, signJobRecord, terminateJobChild, writeJobLease,
 } from "../lib/evaluation-jobs.mjs";
-import { evaluationContext, wrapperMaxBuffer } from "../lib/evaluate.mjs";
+import { evaluateCandidate, evaluationContext, wrapperMaxBuffer } from "../lib/evaluate.mjs";
 import { fixture, proposer, reviewer, temp, veto } from "./fixtures.mjs";
 
 const ENGINE_CLI = fileURLToPath(new URL("../bin/all-in-1-swarm-evolve.mjs", import.meta.url));
@@ -2058,6 +2058,105 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(crRun.store.state().pendingCancelSettlements, undefined);
   assert.equal(fs.existsSync(jobDir(crRun.store, crReplayJobId)), false, "closeRound must clean up settled cancelled job dir after state.json commits");
   assertBudgetInvariant(crRun.store);
+
+  // Pass-18 M1: anchor evaluation error (PID_TRACKING_FAILED) MUST propagate via fail() instead of becoming BEHAVIORAL_DUPLICATE!
+  const ancCfg = structuredClone(crCfg);
+  ancCfg.evaluation.anchors = ["r1", "r2"];
+  ancCfg.evaluation.reflection = { ...ancCfg.evaluation.reflection, cases: ["r1", "r2", "r3", "r4"] };
+  ancCfg.profile.batch = 2;
+  if (!ancCfg.evaluation.coords.some(c => c.source === "metric")) {
+    ancCfg.evaluation.coords.push({ id: "m_extra", source: "metric", field: "quality", direction: "max", low: "0", high: "100", hardFloor: null });
+  }
+  const ancBase = Object.values(crRun.store.state().history)[0];
+  let ancInvokeCount = 0;
+  const ancFakeCtx = {
+    config: ancCfg,
+    inputs: crRun.store.inputs(),
+    store: crRun.store,
+    invoke(_cands, opts) {
+      ancInvokeCount++;
+      if (opts.purpose === "guard") {
+        return { receipt: "1".repeat(64), results: [{ correct: true, checks: { ok: true }, vector: { quality: 500000 }, instances: {}, asi: [] }] };
+      }
+      // Separate anchor reflection call requests exactly anchors (length 2 < minibatch length 4): fail with PID_TRACKING_FAILED!
+      if (opts.cases.length === ancCfg.evaluation.anchors.length) {
+        return { error: "PID_TRACKING_FAILED", receipt: "4".repeat(64) };
+      }
+      return {
+        receipt: String(ancInvokeCount).repeat(64),
+        results: [{
+          correct: true,
+          checks: { ok: true },
+          vector: { quality: 600000 },
+          instances: { r3: 600000 }, // Omit anchor instances so anchor() must invoke separate anchor screen()!
+          asi: [],
+        }],
+      };
+    },
+  };
+  const ancOut = evaluateCandidate(
+    ancFakeCtx,
+    { artifact: "a".repeat(64), snapshot: ancBase.snapshot },
+    ancBase,
+    ancBase,
+    { id: "t-anc", ordinal: 0, round: 0, target: "quality", parents: [ancBase.artifact] },
+    { close: [{ anchor: {} }] }, // Would trigger BEHAVIORAL_DUPLICATE if anchor error collapsed to {}!
+    false,
+    ""
+  );
+  assert.equal(ancOut.evaluation.decision, "PID_TRACKING_FAILED", "anchor PID_TRACKING_FAILED must propagate and NOT turn into BEHAVIORAL_DUPLICATE");
+
+  // Pass-18 M2: hard veto cancelling concurrent replay with provisional charge preserves REPAIRABLE until settlement!
+  const vetoRun = fixture(t, {
+    evaluationPolicy: POLICY,
+    profile: { slots: 1, batch: 0, islands: 1, minRounds: 3, patience: 3 },
+    verifiers: [
+      reviewer("rev-a", "openai", { principal: "rev-a" }),
+      reviewer("rev-b", "anthropic", { principal: "rev-b" }),
+    ],
+  });
+  const vSel = vetoRun.select();
+  vetoRun.edit(vSel, "score 79\nnote veto-provisional-repair\n");
+  const vSub = vetoRun.submit(vSel);
+  assert.equal(vSub.status, "VERIFYING");
+  // Seat 0 completes replay normally.
+  const vVer0 = vetoRun.verify(vSub, 0);
+  assert.equal(vVer0.replay.passed, true);
+  // Simulate Seat 1 replay in-flight with a LIVE lease AND adjust usage so provisional replay charge leaves headroom
+  // 1 evalCall short of repairFunded, whereas refunding the provisional replay charge restores repairFunded!
+  const vCfg = vetoRun.store.config();
+  const vState0 = vetoRun.store.state();
+  const vTicket0 = vState0.tickets[vSub.ticket];
+  const vCoordKey = vetoRun.store.inputs().coordinatorKey;
+  const vRep1JobId = "8".repeat(64);
+  const vRep1ReqId = "req-veto-rep1-inflight";
+  const vRep1InHash = hash("request", ["verify-eval", vRep1ReqId]);
+  const vRep1Plan = {
+    version: 1, id: vRep1JobId, kind: "replay", requestId: vRep1ReqId,
+    inputHash: vRep1InHash, contractHash: vCfg.contractHash,
+    ticketId: vSub.ticket, fencingToken: "9".repeat(64), seat: 1, bundle: vSub.bundle, ticketEpoch: vSub.planEpoch,
+  };
+  const { lease: vRep1Lease } = createJobRecord(vetoRun.store, vRep1Plan, vRep1ReqId, vRep1InHash, vCoordKey);
+  vTicket0.replayJobs = { "1": { jobId: vRep1JobId, fencingToken: vRep1Plan.fencingToken } };
+  // Compute exact evalCalls needed for a 1-ticket repair (publicNeed = 4 + fullCalls(evaluation), plus 2 verifier replays)
+  // and set usage so WITHOUT provisional replay charge it fits by exact 0 margin, while WITH provisional charge (+1) it is 1 short!
+  const repairEvalNeed = 4 + fullCalls(vCfg.evaluation) + 2;
+  const hiddenEvalReserve = vState0.reserved.evalCalls - vTicket0.reservation.evalCalls;
+  vState0.usage.evalCalls = vCfg.limits.evalCalls - hiddenEvalReserve - repairEvalNeed;
+  vState0.rev++;
+  fs.writeFileSync(vetoRun.store.file("state.json"), canonical(vState0));
+  // Seat 0 votes HARD_VETO while Seat 1 replay is still live -> MUST preserve REPAIRABLE!
+  const vVoteRes = vetoRun.vote(vVer0, "VETO", veto(vVer0.replay));
+  assert.equal(vVoteRes.status, "REPAIRABLE", "hard veto with pending replay settlement must preserve REPAIRABLE");
+  assert.ok(vetoRun.store.state().pendingCancelSettlements?.[vRep1JobId]);
+  // While Seat 1 replay worker still holds its live lease, closeRound MUST NOT drop REPAIRABLE!
+  assert.throws(() => closeRound(vetoRun.store, { requestId: "req-veto-close-early" }), { code: "ROUND_UNRESOLVED" });
+  // Once Seat 1 replay worker cancels pre-spawn (0 ops) and releases its lease, selectTicket reconciles & dispatches the repair!
+  releaseJobLease(vetoRun.store, vRep1JobId, vRep1Lease);
+  const vRepairSel = vetoRun.select();
+  assert.equal(vRepairSel.ticket.repairOf, vSub.artifact, "selectTicket must reconcile pending replay refund and dispatch repair");
+  assert.equal(vetoRun.store.state().pendingCancelSettlements, undefined);
+  assertBudgetInvariant(vetoRun.store);
 
   // Pass-8 M2: cross-request substitution against an authenticated unowned residual job MUST fail closed and preserve job dir!
   const resJobId = "7".repeat(64);

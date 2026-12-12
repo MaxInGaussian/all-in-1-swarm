@@ -2212,8 +2212,23 @@ function cancelInFlightReplayJobs(store, config, state, tx, ticket, reason) {
   delete ticket.replayJobs;
 }
 
+function stateWithPendingRefundCeiling(state) {
+  const pending = state.pendingCancelSettlements;
+  if (!pending || !Object.keys(pending).length) return state;
+  const adjustedUsage = { ...state.usage };
+  for (const entry of Object.values(pending)) {
+    if (!isRecord(entry?.charged)) continue;
+    for (const key of BUDGET_KEYS) {
+      const charged = Number.isSafeInteger(entry.charged[key]) ? entry.charged[key] : 0;
+      adjustedUsage[key] = Math.max(0, (adjustedUsage[key] ?? 0) - charged);
+    }
+  }
+  return { ...state, usage: adjustedUsage };
+}
+
 export function vote(store, input) {
-  return store.mutate(requestId(input), ["vote", input], (config, state, tx) => {
+  let settledCleanups = [];
+  const res = store.mutate(requestId(input), ["vote", input], (config, state, tx) => {
     const ticket = verifyingTicket(state, input, true, config);
     const replay = state.replays.find(item => item.ticket === ticket.id && item.bundle === ticket.bundle &&
       item.planEpoch === ticket.planEpoch && item.seat === input.seat && item.evaluation === input.receipt);
@@ -2250,9 +2265,15 @@ export function vote(store, input) {
     }
     if (decision.verdict === "VETO") {
       cancelInFlightReplayJobs(store, config, state, tx, ticket, "HARD_VETO");
+      // Reconcile any cancelled replay jobs whose workers already stopped; defer dir cleanup until state.json commits.
+      settledCleanups = reconcilePendingCancelSettlements(store, config, state).settledCleanups;
       const result = finish(config, state, tx, ticket, "REJECTED", "HARD_VETO", candidate);
-      if (!ticket.repairOf && !state.repairUsed.includes(ticket.root) && !stopReason(config, state) &&
-          repairFunded(config, state, ticket)) {
+      // Pass-18 M2: preserve REPAIRABLE when remaining pendingCancelSettlements could unlock repair headroom once settled!
+      const canConsiderRepair = !ticket.repairOf && !state.repairUsed.includes(ticket.root);
+      const provisionalState = canConsiderRepair ? stateWithPendingRefundCeiling(state) : state;
+      if (canConsiderRepair &&
+          ((!stopReason(config, state) && repairFunded(config, state, ticket)) ||
+           (!stopReason(config, provisionalState) && repairFunded(config, provisionalState, ticket)))) {
         ticket.status = "REPAIRABLE";
         logEvent(store, config, state, {
           event: "verifier_vote",
@@ -2322,6 +2343,8 @@ export function vote(store, input) {
     });
     return out;
   });
+  finalizeSettledCleanups(store, settledCleanups);
+  return res;
 }
 
 function lessonsFrom(store, config, state) {
@@ -2632,8 +2655,12 @@ export function closeRound(store, input) {
     const tickets = roundTickets(state);
     const reason = stopReason(config, state);
     const funded = hasFundedPath(config, state);
+    const provisionalCloseState = stateWithPendingRefundCeiling(state);
+    const provisionalReason = stopReason(config, provisionalCloseState);
     for (const ticket of tickets.filter(item => item.status === "REPAIRABLE")) {
-      requireThat(reason || !repairFunded(config, state, ticket), "ROUND_UNRESOLVED", "A repair is still available", 3);
+      const repairPossible = (!reason && repairFunded(config, state, ticket)) ||
+        (!provisionalReason && repairFunded(config, provisionalCloseState, ticket));
+      requireThat(!repairPossible, "ROUND_UNRESOLVED", "A repair is still available", 3);
       ticket.status = "REJECTED";
     }
     requireThat(tickets.every(ticket => terminalTicket.has(ticket.status)), "ROUND_UNRESOLVED", undefined, 3);

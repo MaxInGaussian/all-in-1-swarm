@@ -541,12 +541,15 @@ function screen(ctx, candidate, cases, seed, extra = {}) {
 function anchor(ctx, candidate, observation, cases, seed, receipts, slot = "") {
   const { anchors, coords } = ctx.config.evaluation;
   if (anchors.every(id => owns(observation.instances, id)) || cases.length === anchors.length) {
-    return anchorVector(observation, anchors, coords);
+    return { scores: anchorVector(observation, anchors, coords) };
   }
-  if (!coords.some(coord => coord.source === "metric")) return {};
+  if (!coords.some(coord => coord.source === "metric")) return { scores: {} };
   const attempt = screen(ctx, candidate, anchors, seed, slot ? { slot } : {});
   receipts.push(attempt.receipt);
-  return attempt.results?.[0].correct ? anchorVector(attempt.results[0], anchors, coords) : {};
+  if (attempt.error) {
+    return { error: attempt.error, ...(attempt.failure ? { failure: attempt.failure } : {}) };
+  }
+  return { scores: attempt.results?.[0].correct ? anchorVector(attempt.results[0], anchors, coords) : {} };
 }
 
 function pairPanel(ctx, left, right, plan, reversed, receipts) {
@@ -722,7 +725,9 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
   };
   asi = [...asi, ...observation.asi];
   if (!observation.correct) return fail("MINIBATCH_INCORRECT");
-  const anchorScores = anchor(ctx, candidate, observation, cases, seed, receipts, retrySlot);
+  const anchorOut = anchor(ctx, candidate, observation, cases, seed, receipts, retrySlot);
+  if (anchorOut.error) return fail(anchorOut.error, anchorOut.failure ? { failure: anchorOut.failure } : {});
+  const anchorScores = anchorOut.scores;
   const fields = { anchor: anchorScores, correct: true, checks: observation.checks };
   if (!postNovelty(anchorScores, novelty.close, config.profile.behaviorMin, small)) return fail("BEHAVIORAL_DUPLICATE", fields);
   const improved = Object.entries(observation.vector).some(([id, score]) =>
