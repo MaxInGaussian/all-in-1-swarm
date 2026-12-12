@@ -1,6 +1,6 @@
 # Ticket handoff
 
-Send the eight-line workerBrief, workspaceSeed, editBudget, scoped public evidence and invariants. Follow the [worker protocol](../../all-in-1-swarm/references/worker-protocol.md). Never commit, write outside the frozen inventory, or share the coordinator key.
+Send proposers the eight-line workerBrief, workspaceSeed, editBudget, scoped public evidence and invariants. Follow the [worker protocol](../../all-in-1-swarm/references/worker-protocol.md). Never commit, write outside the frozen inventory, or share the coordinator key.
 
 | Assignment | Deliverable |
 |---|---|
@@ -14,7 +14,12 @@ Send the eight-line workerBrief, workspaceSeed, editBudget, scoped public eviden
 
 ## Child CLI handoff
 
-The coordinator writes a private JSON request outside workspaceSeed. Set cwd to the absolute workspaceSeed, prompt to the full workerBrief plus public evidence, and model to the assigned model. For Codex set sandbox to workspace-write. For coding-bridge set provider and mode edit. Use read-only or readonly respectively for reviewers. Invoke the assigned child only.
+The coordinator writes a private JSON request outside all worker directories and invokes the assigned child only. Pin the assigned provider and model. Require current READY evidence from preflight.
+
+| Child | Working directory and prompt | Permissions |
+|---|---|---|
+| Proposer | Set cwd to the absolute `workspaceSeed` and include the full `workerBrief` and scoped evidence. | Codex sandbox `workspace-write` or coding-bridge mode `edit` |
+| Verifier | Call `verify-eval` for this seat. Use its `verifierCwd` and `brief` in a fresh session. Inspect `bundle/` at `evidenceDir` and the sibling `replay.json` at `receiptPath`. Never send workspaceSeed, proposer credentials or other votes. | Codex sandbox `read-only` or coding-bridge mode `readonly`. Return INCOMPLETE if either input is inaccessible. |
 
 ```sh
 codex-bridge run --args-file "$request"
@@ -22,7 +27,7 @@ codex-bridge run --args-file "$request"
 coding-bridge run --args-file "$request"
 ```
 
-The worker returns unsigned results and evidence, including the workspace, hypothesis and Optimize predictedGain. Only the coordinator can sign. Keep supporting evidence separate from the signed response fields.
+The verifier returns an unsigned verdict and findings. The proposer returns unsigned results and evidence, including the workspace, hypothesis and Optimize predictedGain. Only the coordinator can sign. Keep supporting evidence separate from the signed response fields.
 
 ## Coordinator signing
 

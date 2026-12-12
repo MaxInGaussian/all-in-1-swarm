@@ -63,25 +63,34 @@ export async function handleAgentReview(input) {
   if (!["range","uncommitted","base","commit"].includes(target) ||
     (target === "base" && !input.base_branch) || (target === "commit" && !input.commit_sha)) throw new Error("INVALID_TARGET");
   const {prefix,coverage,partitions} = await collectReviewDiff(validateCwd(input.cwd),target,input);
-  const instruction="Review only this Git evidence in read-only mode. Report severity, file and line.";
-  if (!coverage.complete && input.require_complete!==false && partitions.length && partitions.length<=16) {
-    const reviews=[];
-    for(const [index,part] of partitions.entries()) {
-      const prompt=[instruction,"Part "+(index+1)+" of "+partitions.length,input.prompt ?? "",part].join("\n");
-      const result=await handleAgentRun({...input,mode:"readonly",prompt,allow_web_search:false});
-      if(result.isError) return {isError:true,text:JSON.stringify({...coverage,ok:false,error:"INCOMPLETE_REVIEW",
-        failed_part:index+1,bytes_examined:partitions.slice(0,index).reduce((n,s)=>n+Buffer.byteLength(s),0),
-        files_examined:reviews.reduce((n,x)=>n+x.files,0),reviews})};
-      reviews.push({part:index+1,files:[...part.matchAll(/^diff --git /gm)].length,
-        sha256:createHash("sha256").update(part).digest("hex"),result:JSON.parse(result.text)});
-    }
-    return {isError:false,text:JSON.stringify({...coverage,ok:true,complete:true,bytes_examined:coverage.bytes_expected,
-      files_examined:coverage.files_expected,reviews})};
+  const split=!coverage.complete && input.require_complete!==false;
+  const parts=split ? partitions : [prefix];
+  const reviews=[];
+  const progress={...coverage,complete:false,files_prepared:coverage.files_examined,
+    bytes_prepared:coverage.bytes_examined,files_examined:0,bytes_examined:0};
+  function incomplete(reason,part) {
+    return {isError:true,text:JSON.stringify({...progress,ok:false,error:"INCOMPLETE_REVIEW",reason,
+      failed_part:part,reviews,recovery:"Review the same digest locally and record file and hunk coverage."})};
   }
-  if (!coverage.complete && input.require_complete !== false)
-    return {isError:true,text:JSON.stringify({ok:false,error:"INCOMPLETE_REVIEW",...coverage})};
-  const prompt = ["Independently review only the following Git evidence. Do not edit files. Report severity, file and line.",
-    input.prompt ?? "",prefix].join("\n");
-  const result = await handleAgentRun({...input,mode:"readonly",prompt,allow_web_search:false});
-  return {...result,text:JSON.stringify({...JSON.parse(result.text),...coverage})};
+  if(!parts.length || parts.length>16) return incomplete("Evidence exceeds the automated review limits.");
+  if(split) {
+    progress.files_prepared=coverage.files_expected;
+    progress.bytes_prepared=coverage.bytes_expected;
+  }
+  for(const [index,part] of parts.entries()) {
+    const prompt=["Review only this Git evidence in read-only mode. Report severity, file and line.",
+      "Part "+(index+1)+" of "+parts.length,input.prompt ?? "",part].join("\n");
+    let payload;
+    try {
+      const result=await handleAgentRun({...input,mode:"readonly",prompt,allow_web_search:false});
+      payload=JSON.parse(result.text);
+      if(result.isError || !payload.ok) return incomplete(payload.error || "Reviewer failed",index+1);
+    } catch(error) { return incomplete(error.message,index+1); }
+    const files=split ? [...part.matchAll(/^diff --git /gm)].length : coverage.files_examined;
+    progress.files_examined+=files;
+    progress.bytes_examined+=Buffer.byteLength(part);
+    reviews.push({part:index+1,files,sha256:createHash("sha256").update(part).digest("hex"),result:payload});
+  }
+  progress.complete=progress.bytes_examined===coverage.bytes_expected && progress.files_examined===coverage.files_expected;
+  return {isError:false,text:JSON.stringify({...progress,...(split ? {ok:true,reviews} : reviews[0].result)})};
 }

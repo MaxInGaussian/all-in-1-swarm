@@ -12,6 +12,12 @@ export function isReleaseEligible(x, config) {
 // Archive bounds estimate a mean. Release comparisons use the paired sign
 // decision and median endpoint, never the difference of two clipped bounds.
 export const utility = (x,c) => x?.vector?.[endpointOf(c)] ?? 0;
+// v3 paired effects all use the same frozen baseline as control.
+export function observedGain(child,parent,config) {
+  if (config.version===3 && child.pairedGain!=null)
+    return child.pairedGain-(parent.pairedGain ?? 0);
+  return utility(child,config)-utility(parent,config);
+}
 export function compareIncumbents(a,b,c) {
   // A single noisy baseline observation cannot veto a matched comparison.
   const paired = a.pairedGain != null || b.pairedGain != null;
@@ -46,14 +52,34 @@ function volume(points,d) {
   }
   return sum;
 }
+// Integrate the last dimension analytically over a fixed Halton grid.
+// Using the same grid for every archive preserves monotonicity. Work is
+// bounded by O(4096 * points * dimensions), even for wide objectives.
+function sampledVolume(points,d) {
+  const bases=[];
+  for(let p=2;bases.length<d-1;p++) if(bases.every(x=>p%x)) bases.push(p);
+  const samples=4096;
+  let total=0;
+  for(let i=1;i<=samples;i++) {
+    const sample=bases.map(base=>{
+      let x=0, weight=1;
+      for(let n=i;n;n=Math.floor(n/base)) x+=(n%base)*(weight/=base);
+      return x*MILLION;
+    });
+    let height=0;
+    for(const p of points) if(p[d-1]>height && sample.every((x,k)=>x<p[k])) height=p[d-1];
+    total+=height;
+  }
+  return Math.floor(total/samples);
+}
 export function measureProgress(archive,history,config) {
   const incumbent = selectIncumbent(archive,history,config);
   const points = archive.admitted.map(id => history[id]).filter(x => isHardFeasible(x,config))
     .map(x => config.evaluation.coords.map(({id}) => x.vector[id]));
   const d = config.evaluation.coords.length;
   // Measure the union, including the region covered by superseded cells.
-  const exact=volume(points,d);
-  const hv=Number(exact/(1000000n ** BigInt(d-1)));
-  return { best: utility(incumbent,config), hv, ...(d>4 ? {hvExact:String(exact)} : {}), incumbent: incumbent?.artifact ?? null,
+  const exact=d<=6 ? volume(points,d) : null;
+  const hv=exact===null ? sampledVolume(points,d) : Number(exact/(1000000n ** BigInt(d-1)));
+  return { best: incumbent ? utility(incumbent,config) : null, hv, ...(d>6 ? {hvMethod:"halton-4096"} : d>4 ? {hvExact:String(exact)} : {}), incumbent: incumbent?.artifact ?? null,
     coverage: new Set(archive.islands.flatMap(i => Object.keys(i.cells))).size };
 }

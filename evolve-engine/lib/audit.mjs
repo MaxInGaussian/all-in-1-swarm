@@ -12,7 +12,7 @@ export function stateMac(key, state) {
   return signDispatch(key,["engine-state-v3",body]);
 }
 
-function replayRewards(config,state) {
+export function deriveRewards(config,state,settle=false) {
   const rewards=new Map();
   const attributions=new Map();
   const proposer=t=>state.dispatches.findLast(d=>d.ticket===t.id && d.arm===t.arm);
@@ -26,16 +26,16 @@ function replayRewards(config,state) {
         /^(EVALUATOR_|RUNNER_|PROVIDER_|INTERRUPTED|INVALID_(JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(t.reason))) continue;
     const parent=t.parents.map(id=>state.history[id]).sort((a,b)=>b.scalar-a.scalar || compare(a.artifact,b.artifact))[0];
     const scored=["ADMITTED","INCOMPLETE"].includes(t.status) ? x : null;
-    const amount=relativeReward(scored,parent,config,{hv:(t.contribution?.hvQ ?? 0)/1e6,
-      qd:(t.contribution?.qdQ ?? 0)/1e6,novelty:t.contribution?.novelty ?? 0});
+    const amount=relativeReward(scored,parent,config,t.contribution);
     rewards.set(worker.id,amount);
     const researchers=state.dispatches.filter(d=>d.ticket===t.id &&
       (t.researchDispatch===d.id || t.researchDispatches?.includes(d.id)));
     for(const r of researchers) if (r.card) rewards.set(r.id,amount>0 ? Math.round(amount/(researchers.length+1)) : 0);
-    if (t.status==="ADMITTED" && t.cross?.score!=null) {
+    if (t.status==="ADMITTED" && t.cross?.score!=null && t.cross.correct!==false) {
       const credit=shapley(...t.cross.reference,t.cross.score,x.attributionScore ?? x.scalar);
       for(const k of ["phiA","phiB"]) credit[k]=Math.round(credit[k]);
-      requireThat(canonical(credit)===canonical(t.credit),"REWARD_DRIFT",undefined,3);
+      if(settle) t.credit=credit;
+      else requireThat(canonical(credit)===canonical(t.credit),"REWARD_DRIFT",undefined,3);
       rewards.set(worker.id,Math.max(-1e6,Math.min(1e6,credit.integration)));
       for(const [i,id] of t.parents.entries()) {
         const source=state.tickets[state.history[id].ticket];
@@ -49,6 +49,12 @@ function replayRewards(config,state) {
   const ordered=rows=>[...(rows ?? [])].sort((a,b)=>compare(a.ticket,b.ticket));
   for(const d of state.dispatches) {
     const expected=rewards.get(d.id) ?? (d.status==="invalid" && d.id!==state.tickets[d.ticket].criticOperation && d.arm!==state.tickets[d.ticket].arm ? 0 : null);
+    if(settle) {
+      d.reward=expected;
+      if(attributions.has(d.id)) d.attributions=ordered(attributions.get(d.id));
+      else delete d.attributions;
+      continue;
+    }
     requireThat(d.reward===expected && canonical(ordered(d.attributions))===canonical(ordered(attributions.get(d.id))),
       "REWARD_DRIFT",d.id,3);
   }
@@ -101,7 +107,7 @@ export function auditState(store,config,state,key) {
     charge(evidence.actual);
   }
   requireThat(canonical(usage)===canonical(state.usage) && usage.activeMs===state.clock.activeMs,"USAGE_DRIFT",undefined,3);
-  replayRewards(config,state);
+  deriveRewards(config,state);
   requireThat(stateMac(key,state)===state.authentication,"STATE_AUTHENTICATION_FAILED",undefined,3);
   checkLedger(config,state);
 }

@@ -1697,6 +1697,9 @@ export class FeishuBridge {
   }
 
   async #sendEvolveStatusCard(chatId, snap, { idempotencyKey = "" } = {}) {
+    if(snap.inspectOnly) return this.#sendNoticeSafe(chatId,{
+      title:"Inspect-only",template:"orange",body:evolutionDetail(snap,"report")
+    });
     if (TERMINAL_EVOLVE_PHASES.has(snap.phase)) {
       const { card, pathsTruncated, allFiles } = buildEvolveSummaryCardWithMeta(snap, {
         maxCardBytes: this.config.maxCardBytes,
@@ -1835,7 +1838,7 @@ export class FeishuBridge {
           `- \`${cmd} stop [--run ID]\` — Durably pause a run\n` +
           `- \`${cmd} apply [--run ID]\` — Review best pick digest & confirm apply` +
           activeLine,
-        hint: "During an interview, reply directly in plain text. Active run ID is tracked automatically per chat.",
+        hint: event.chat_type==="group" ? "Start interviews by direct message to the bot." : "During an interview, reply directly in plain text. Active run ID is tracked automatically per chat.",
       });
       return;
     }
@@ -1864,7 +1867,7 @@ export class FeishuBridge {
         if (resolved.reason === "ambiguous") {
           const card = buildEvolveRunPickerCard(event.chat_type==="group" ? resolved.runs.map(s=>groupSnapshot(s)) : resolved.runs, {
             mode: parsed.mode,
-            action: parsed.subcommand,
+            action: parsed.subcommand, tail:parsed.tail,
             maxCardBytes: this.config.maxCardBytes,
           });
           await this.lark.sendCard({ chatId, card, signal: this.shutdownController.signal });
@@ -1883,7 +1886,7 @@ export class FeishuBridge {
           await this.#sendNoticeSafe(chatId, {
             title: "🧬 Interview In Progress",
             template: "wathet",
-            body: `Run \`${resolved.runId}\` is reserved and awaiting interview completion / \`init\`.\nReply in plain text to answer any pending interview questions.`,
+            body: event.chat_type==="group" ? "Start a new interview in a direct message to the bot." : `Run \`${resolved.runId}\` is reserved and awaiting interview completion / \`init\`.\nReply in plain text to answer any pending interview questions.`,
           });
         } else {
           await this.#sendNoticeSafe(chatId, {
@@ -1972,7 +1975,7 @@ export class FeishuBridge {
         if (resolved.runs?.length > 0) {
           const card = buildEvolveRunPickerCard(event.chat_type==="group" ? resolved.runs.map(s=>groupSnapshot(s)) : resolved.runs, {
             mode: parsed.mode,
-            action: parsed.subcommand,
+            action: parsed.subcommand, tail:parsed.tail,
             maxCardBytes: this.config.maxCardBytes,
           });
           await this.lark.sendCard({ chatId, card, signal: this.shutdownController.signal });
@@ -2031,6 +2034,7 @@ export class FeishuBridge {
       }
 
       const snap = resolved.readRes.snapshot;
+      if(snap.inspectOnly) return this.#sendNoticeSafe(chatId,{title:"Inspect-only",template:"orange",body:snap.warning});
       const minRev = this.state.getEvolveMinRev(scopeKey, resolved.runId, resolved.repo);
       if (minRev >= 0 && snap.rev < minRev) {
         await this.#sendNoticeSafe(chatId, {
@@ -2288,6 +2292,10 @@ export class FeishuBridge {
       return;
     }
 
+    if(event.chat_type==="group") return this.#sendNoticeSafe(chatId,{
+      title:"Private interview required",template:"wathet",
+      body:"Send "+cmd+" and your goal in a direct message to the bot. Questions and answers stay in that chat."
+    });
     // `start`: Pre-reserve runId, validate workspace, clear pickers/prior session, and launch!
     const wsCheck = revalidateWorkspaceForSpawn(targetRepo, this.config);
     if (!wsCheck.ok) {

@@ -97,7 +97,7 @@ export function modeDefaults(mode, version = 2) {
   } : v1Profile;
   if (version === 3) Object.assign(profile,{
     islands:pick(4,1),rolePriors:record(ROLES.map((role,i)=>[role,[20000,12000,10000,0,24000][i]])),
-    ucb:18000,latencyPenalty:10000,costPenalty:10000,
+    ucb:18000,latencyPenalty:150000,costPenalty:150000,
     auditFraction:100000,escapeFraction:pick(0,125000),practicalGain:2000,critique:false,
     criterion:"fixed",resamples:2,calibration:8,
   });
@@ -201,12 +201,13 @@ export function familyOf(provider, model, attested) {
 }
 const armExtra = {effort:str,serviceTier:str,billingPool:str,cliVersion:str,capabilityDigest:isHash,policyDigest:isHash};
 export function armId(value,version = value.capabilityDigest ? 3 : 2) {
-  if (version === 3) return hash("arm-v3",["provider","model","family","role","principal",...Object.keys(armExtra)]
+  if (version === 3) return hash("arm-v3",["provider","model","family","role","principal",...Object.keys(armExtra),...(value.focusMetric ? ["focusMetric"] : [])]
     .map(key=>value[key] ?? null));
   return hash("arm", [value.provider, value.model, value.role]);
 }
 export function normalizeArm(value) {
-  fields(value, { ...(value.capabilityDigest ? armExtra : {}),id: isId, provider: isId, model: str, family: isId, role: member(ROLES),
+  const extras=Object.fromEntries(Object.entries(armExtra).filter(([key])=>Object.hasOwn(value,key)));
+  fields(value, { ...extras,...(Object.hasOwn(value,"focusMetric") ? {focusMetric:isId} : {}),...(Object.hasOwn(value,"state") ? {state:member(["READY"])} : {}),id: isId, provider: isId, model: str, family: isId, role: member(ROLES),
     principal: isId, transport: member(["native", "coding-bridge", "codex-bridge"]),
     estimateMs: isNatural, estimateMoney: isNatural, maxMs: positive, maxMoney: isNatural });
   requireThat(value.model.length && value.id === armId(value) && value.estimateMs <= value.maxMs &&
@@ -214,17 +215,34 @@ export function normalizeArm(value) {
   "INVALID_ARM");
   return { ...value, family: familyOf(value.provider, value.model, value.family) };
 }
+export function validateFocus(arms,config) {
+  const metrics=new Set(config.evaluation.coords.filter(c=>c.source==="metric").map(c=>c.id));
+  for(const arm of arms) if(arm.focusMetric!==undefined)
+    requireThat(config.version===3 && (metrics.has(arm.focusMetric) ||
+      arm.focusMetric==="bottleneck" && metrics.size>0),"INVALID_FOCUS_METRIC");
+}
+
 export function readiness(input, epoch, version = 2) {
   fields(input, { preflight: isHash, arms: array(isRecord), reviewers: array(isRecord) });
-  const arms = input.arms.map(normalizeArm).sort((a, b) => compare(a.id, b.id));
+  // The coordinator attests the current preflight epoch. Do not infer
+  // readiness from the presence of a model, credential or cost estimate.
+  function attested({state,...worker}) {
+    requireThat(state==="READY" || (version<3 && state===undefined),"PROVIDER_NOT_READY",
+      "Run provider preflight and include only READY workers");
+    return version===3 ? {...worker,state} : worker;
+  }
+  if(version<3) requireThat(input.arms.every(a=>!Object.hasOwn(a,"focusMetric")),"INVALID_ARM");
+  const arms = input.arms.map(attested).map(normalizeArm).sort((a, b) => compare(a.id, b.id));
   if (version === 3) for (const arm of arms) {
     Object.assign(arm,{effort:arm.effort ?? "default",serviceTier:arm.serviceTier ?? "standard",
       cliVersion:arm.cliVersion ?? "unknown",billingPool:arm.billingPool ?? arm.provider,
       capabilityDigest:arm.capabilityDigest ?? input.preflight,policyDigest:arm.policyDigest ?? hash("policy",arm.transport)});
     arm.id=armId(arm,3);
   }
-  const reviewers = input.reviewers.map(value => {
-    fields(value, { principal: isId, family: isId, provider: isId, model: str,
+  const reviewers = input.reviewers.map(attested).map(value => {
+    fields(value, { ...(version===3 ? {state:member(["READY"])} : {}),
+      ...(version===3 && Object.hasOwn(value,"billingPool") ? {billingPool:isId} : {}),
+      principal: isId, family: isId, provider: isId, model: str,
       transport: member(["native", "coding-bridge", "codex-bridge"]), estimateMs: isNatural,
       estimateMoney: isNatural, maxMs: positive, maxMoney: isNatural, native: bool });
     requireThat(value.model.length && value.native === (value.transport === "native") &&
@@ -275,6 +293,7 @@ export function validateConfig(config) {
   budget(config.limits.hiddenReserve);
   profile(config.profile, config.version);
   config.initialArms.forEach(normalizeArm);
+  validateFocus(config.initialArms,config);
   const { limits, evaluation: eva } = config;
   if (config.version===3 && config.profile.criterion==="savi" && statistical(eva)) {
     const n=eva.trialCount;

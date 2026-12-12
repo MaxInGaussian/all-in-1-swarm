@@ -1,5 +1,6 @@
 import { SCALE, compare, div, exp, fromQ, ln, mul, record, sqrt, toQ } from "./canonical.mjs";
 import { combinedId, coordinateWeights } from "./contract.mjs";
+import { observedGain } from "./objectives.mjs";
 import { envelope } from "./archive.mjs";
 
 export function effectiveReward(dispatch) {
@@ -139,9 +140,16 @@ export function assignCredit(amount, assisted) {
   return { proposer, research: assisted ? amount - proposer : 0 };
 }
 
-export function relativeReward(child,parent,config,{hv=0,qd=0,novelty=0}={}) {
+export function relativeReward(child,parent,config,{hvQ=0,qdQ=0,hv=hvQ/1e6,qd=qdQ/1e6,novelty=0}={}) {
   if (!child?.vector || child.correct===false) return -250000;
-  const relative=id=>(child.vector[id]-parent.vector[id])/Math.max(50000,1e6-parent.vector[id]);
+  const paired=config.version===3 && child.pairedGain!=null;
+  const relative=id=>{
+    if(!paired) return (child.vector[id]-parent.vector[id])/Math.max(50000,1e6-parent.vector[id]);
+    // Other dimensions have no paired estimate. Their hard floors still apply.
+    if(id!==config.release.endpoint) return 0;
+    const gain=observedGain(child,parent,config);
+    return gain/Math.max(50000,1e6-child.vector[id]+gain);
+  };
   const dimensions=config.evaluation.coords;
   const regression=dimensions.reduce((s,{id})=>s+Math.max(0,-relative(id)-.002),0)/dimensions.length;
   const endpoint=Math.tanh(relative(config.release.endpoint));

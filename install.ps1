@@ -172,6 +172,9 @@ $HomeDir = if ($env:USERPROFILE) {
     [Environment]::GetFolderPath('UserProfile')
 }
 
+$RepoDir = $null
+$InstallAction = 'install'
+$stage = $null
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { '' }
 if ($ScriptDir -and
     (Test-Path -LiteralPath (Join-Path $ScriptDir 'plugins\codex-bridge') -PathType Container) -and
@@ -215,26 +218,17 @@ if ($ScriptDir -and
         if ($statusRes.ExitCode -ne 0) {
             throw "git status failed in $InstallDir"
         }
-        if ([string]::IsNullOrWhiteSpace($statusRes.Output)) {
-            if ((Invoke-NativeCommand -FilePath $GitBin -Arguments @('-C', $InstallDir, 'fetch', '--depth', '1', '--', 'origin', $RepoRef)) -ne 0) {
-                throw "git fetch failed for $RepoRef"
-            }
-            if ((Invoke-NativeCommand -FilePath $GitBin -Arguments @('-C', $InstallDir, 'cat-file', '-e', 'FETCH_HEAD:evolve-engine/lib/machine.mjs')) -ne 0) {
-                throw 'Incomplete checkout'
-            }
-            if ((Invoke-NativeCommand -FilePath $GitBin -Arguments @('-C', $InstallDir, 'checkout', '--detach', 'FETCH_HEAD')) -ne 0) {
-                throw 'git checkout FETCH_HEAD failed'
-            }
-        } else {
+        if (-not [string]::IsNullOrWhiteSpace($statusRes.Output)) {
             Write-Warning "$InstallDir has local changes. Using this checkout as-is."
+            $RepoDir = $InstallDir
         }
-    } else {
+    } elseif (Test-Path -LiteralPath $InstallDir) {
+        throw "Refusing to replace existing directory $InstallDir"
+    }
+    if (-not $RepoDir) {
         $installParent = Split-Path -Parent $InstallDir
         if ($installParent -and -not (Test-Path -LiteralPath $installParent)) {
             New-Item -ItemType Directory -Path $installParent -Force | Out-Null
-        }
-        if (Test-Path -LiteralPath $InstallDir) {
-            throw "Refusing to replace existing directory $InstallDir"
         }
         $stage = Join-Path $installParent ('.swarm-' + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
@@ -252,14 +246,16 @@ if ($ScriptDir -and
             if (-not (Test-Path -LiteralPath (Join-Path $stage 'evolve-engine\lib\machine.mjs') -PathType Leaf)) {
                 throw 'Incomplete checkout'
             }
-            [System.IO.Directory]::Move($stage, $InstallDir)
-        } finally {
+            $RepoDir = $stage
+            $InstallAction = 'install-source'
+        } catch {
             Remove-PathSafely -Path $stage
+            throw
         }
     }
-    $RepoDir = $InstallDir
 }
 
+try {
 $AgyConfigDir = Join-Path $HomeDir '.gemini\config'
 $PluginsDir = Join-Path $AgyConfigDir 'plugins'
 $SkillsDir = Join-Path $AgyConfigDir 'skills'
@@ -325,12 +321,24 @@ Write-Host "    cursor:   $(if ($CursorBin) { $CursorBin } else { 'not found' })
 Write-Host "    devin:    $(if ($DevinBin) { $DevinBin } else { 'not found' })"
 Write-Host "    lark-cli: $(if ($LarkBin) { $LarkBin } else { 'not found (optional — required for Feishu mobile bridge)' })"
 
-foreach ($dir in @($PluginsDir, $SkillsDir, $ConfigDir, $BinDir)) {
-    if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    }
+# Use the same staged validation, symlink-safe rename and rollback as Bash.
+$env:ALL_IN_1_SWARM_DIR = [System.IO.Path]::GetFullPath($DataDir)
+$env:CODEX_BIN = $CodexBin
+$env:CLAUDE_BIN = $ClaudeBin
+$env:GROK_BIN = $GrokBin
+$env:CURSOR_BIN = $CursorBin
+$env:DEVIN_BIN = $DevinBin
+$env:FEISHU_DEFAULT_AGY_BIN = $AgyBin
+$env:FEISHU_DEFAULT_LARK_BIN = $LarkBin
+$admin = Join-Path $RepoDir 'evolve-engine\bin\admin.mjs'
+if ((Invoke-NativeCommand -FilePath $NodeBin -Arguments @($admin, $InstallAction, $RepoDir)) -ne 0) {
+    throw 'Staged installation failed.'
 }
 
+} finally {
+    if ($stage) { Remove-PathSafely -Path $stage }
+}
+if ($InstallAction -eq 'install-source') { $RepoDir = $InstallDir }
 # 5. Initialize ~/.config/coding-bridge.env (never overwrite existing keys)
 Initialize-EnvFile `
     -TargetFile $EnvFile `
@@ -344,20 +352,6 @@ if (Test-Path -LiteralPath $FeishuEnvExample -PathType Leaf) {
         -TargetFile $FeishuEnvFile `
         -ExampleFile $FeishuEnvExample `
         -CreateMessage 'Edit it to enable Feishu mobile control.'
-}
-
-# Use the same staged validation, symlink-safe rename and rollback as Bash.
-$env:ALL_IN_1_SWARM_DIR = [System.IO.Path]::GetFullPath($DataDir)
-$env:CODEX_BIN = $CodexBin
-$env:CLAUDE_BIN = $ClaudeBin
-$env:GROK_BIN = $GrokBin
-$env:CURSOR_BIN = $CursorBin
-$env:DEVIN_BIN = $DevinBin
-$env:FEISHU_DEFAULT_AGY_BIN = $AgyBin
-$env:FEISHU_DEFAULT_LARK_BIN = $LarkBin
-$admin = Join-Path $RepoDir 'evolve-engine\bin\admin.mjs'
-if ((Invoke-NativeCommand -FilePath $NodeBin -Arguments @($admin, 'install', $RepoDir)) -ne 0) {
-    throw 'Staged installation failed.'
 }
 
 # 5c. Check / optionally add ~/.local/bin to User PATH

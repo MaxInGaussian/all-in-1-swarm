@@ -53,6 +53,7 @@ export function jointValue(actions,{coverage=.02,diversity=.008,overhead=.001}={
     const same=(k)=>a[k]!=null && a[k]===b[k];
     const similar=.25*same("model")+.15*same("role")+.2*same("target")+
       .1*same("parent")+.2*same("failure")+.1*Number(a.units?.some(u=>b.units?.includes(u)) ?? false);
+    if(same("island")) value-=.012;
     const learned=a.complements?.get(b.family) ?? 0;
     // A second identical draw supplies less information about the arm than
     // the first. Discount only that exploration bonus, never ban replication.

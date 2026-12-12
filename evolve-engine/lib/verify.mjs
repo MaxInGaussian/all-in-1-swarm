@@ -59,7 +59,7 @@ export function reviewBrief(bundle, seat, receipt) {
   const prompt = [
     `Review bundle ${bundle} with your own fresh session.`,
     briefs[Math.min(seat, briefs.length - 1)],
-    "Read manifest.json, diff.patch, eval.json, asi/ and files/ in the supplied read-only evidence directory.",
+    "Use verifierCwd in read-only mode. Inspect bundle/manifest.json, diff.patch, eval.json, asi/ and files/ under bundle/ and the sibling replay.json. Never open a proposer workspace.",
     `A shell worker executed Stage 0. Its separate replay receipt is ${receipt}.`,
     "Return a JSON verdict PASS, VETO, or INCOMPLETE and findings with kind, rule, unit, evidence, statement, and remedy.",
     "Use hard findings for frozen rules with reproducible evidence. Use advisory findings for style or speculative risk.",

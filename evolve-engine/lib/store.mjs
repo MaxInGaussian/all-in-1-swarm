@@ -268,16 +268,27 @@ export class Store {
 
   workerDirectory() {
     const project=path.dirname(this.directory);
-    const marker=path.join(project,".workspace-root");
-    let root=path.dirname(project)+".workspaces";
+    const suffix=[path.basename(project),path.basename(this.directory)];
+    const current=path.join(path.dirname(project)+".workspaces",...suffix);
+    const marker=path.join(this.directory,".workspace-root");
+    const oldMarker=path.join(project,".workspace-root");
     const info=fs.lstatSync(marker,{throwIfNoEntry:false});
     if(info) {
       requireThat(info.isFile(),"UNSAFE_STATE_DIRECTORY");
-      root=fs.readFileSync(marker,"utf8");
-      requireThat(path.basename(root)==="evolve.workspaces" && fs.realpathSync(root)===root,"UNSAFE_STATE_DIRECTORY");
+      const legacy=fs.readFileSync(marker,"utf8");
+      requireThat(path.isAbsolute(legacy) && legacy.endsWith(path.join("evolve.workspaces",...suffix)) &&
+        fs.realpathSync(legacy)===legacy,"UNSAFE_STATE_DIRECTORY");
+      return legacy;
     }
-    requireThat(path.isAbsolute(root) && root.endsWith(".workspaces"),"UNSAFE_STATE_DIRECTORY");
-    return path.join(root,path.basename(project),path.basename(this.directory));
+    // Older migrations wrote a project-wide pointer. Honor it only for a
+    // previously issued workspace that still exists for this exact run.
+    if(fs.lstatSync(oldMarker,{throwIfNoEntry:false})?.isFile() && !exists(current)) {
+      const root=fs.readFileSync(oldMarker,"utf8");
+      const legacy=path.join(root,...suffix);
+      if(path.isAbsolute(root) && path.basename(root)==="evolve.workspaces" &&
+          exists(legacy) && fs.realpathSync(legacy)===legacy) return legacy;
+    }
+    return current;
   }
 
   verifyState(config, state) {

@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { TIMEOUT_SCHEMA } from "./lib/process.mjs";
 import { VALID_EFFORTS } from "./lib/config.mjs";
-import { handleBridgeStatus } from "./lib/diagnostics.mjs";
+import { handleBridgeStatus,validateProbeControls } from "./lib/diagnostics.mjs";
 import { handleAgentRun, handleAgentReply } from "./lib/requests.mjs";
 import { handleAgentReview } from "./lib/review.mjs";
 
@@ -43,7 +43,7 @@ const TOOLS = [
           type: "boolean",
           default: true,
           description:
-            "If true (default), run a fast Anthropic `/v1/messages` probe once for any newly configured or changed API provider not yet in cache.",
+            "If true (default), probe enabled, configured API providers with new or expired evidence. Success is cached for 12 hours and failure for 20 seconds.",
         },
         force_verify: {
           type: "boolean",
@@ -55,7 +55,7 @@ const TOOLS = [
           type: "boolean",
           default: false,
           description:
-            "If true, also measure raw HTTPS reachability/latency even for unconfigured API providers.",
+            "If true, also measure raw HTTPS reachability/latency for enabled, configured API providers only.",
         },
       },
       additionalProperties: false,
@@ -310,34 +310,34 @@ async function handleRequest(msg) {
   }
 }
 
-async function readOptionalStdin(firstByteTimeoutMs = 5_000) {
-  return new Promise((resolve) => {
+async function readOptionalStdin(timeoutMs) {
+  return new Promise((resolve,reject) => {
     const chunks = [];
     let gotData = false;
     let settled = false;
 
-    const finish = () => {
+    const finish = (error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       process.stdin.off("data", onData);
       process.stdin.off("end", onEnd);
       process.stdin.off("error", onEnd);
-      if (!gotData) process.stdin.pause();
+      process.stdin.pause();
+      if(error) return reject(error);
       resolve(Buffer.concat(chunks).toString("utf8"));
     };
 
     const onData = (chunk) => {
       gotData = true;
-      clearTimeout(timer);
       chunks.push(chunk);
     };
 
-    const onEnd = () => finish();
+    const onEnd = (err) => finish(err);
 
     const timer = setTimeout(() => {
-      if (!gotData) finish();
-    }, firstByteTimeoutMs);
+      finish(gotData ? Error("Incomplete JSON on stdin") : null);
+    }, timeoutMs);
 
     process.stdin.on("data", onData);
     process.stdin.on("end", onEnd);
@@ -371,7 +371,7 @@ async function runCliMode(cliArgs) {
     rawJson = readFileSync(cliArgs[fileIdx + 1], "utf8");
   } else if (!process.stdin.isTTY && toolName!=="doctor") {
     if (isOptionalArgsTool) {
-      rawJson = await readOptionalStdin(cliArgs.includes("--stdin") ? 5000 : 75);
+      rawJson = await readOptionalStdin(cliArgs.includes("--stdin") ? 5000 : cliArgs.includes("--brief") ? 5 : 500);
     } else {
       const chunks = [];
       for await (const chunk of process.stdin) {
@@ -382,7 +382,8 @@ async function runCliMode(cliArgs) {
   }
 
   if(cliArgs.includes("--stdin") && !rawJson.trim()) throw Error("Expected JSON on stdin");
-  let parsedArgs = {};
+  // A quiet pipe never authorizes probes, even if its writer is late.
+  let parsedArgs = isOptionalArgsTool ? {verify_new:false} : {};
   if (rawJson.trim()) {
     try {
       parsedArgs = JSON.parse(rawJson);
@@ -395,6 +396,7 @@ async function runCliMode(cliArgs) {
     }
   }
 
+  if(isOptionalArgsTool) validateProbeControls(parsedArgs);
   if (toolName === "doctor" || ["status","coding_bridge_status"].includes(toolName) && (cliArgs.includes("--brief") || cliArgs.includes("--offline"))) {
     const { discoverAllProviders } = await import("./lib/config.mjs");
     const providers = [...discoverAllProviders().values()].map(c => [c.provider,

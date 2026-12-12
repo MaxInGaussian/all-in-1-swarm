@@ -5,7 +5,9 @@ import { getCacheFilePath } from "./config.mjs";
 
 export function configFingerprint(cfg) {
   return createHash("sha256")
-    .update(JSON.stringify([3, cfg.provider,cfg.authMode,cfg.baseUrl,cfg.defaultModel,cfg.apiKey,cfg.cliVersion]))
+    .update(JSON.stringify([3, cfg.provider,cfg.authMode,cfg.baseUrl,cfg.defaultModel,cfg.apiKey,cfg.cliVersion,
+      cfg.authMode==="oauth" ? [process.env.CLAUDE_CODE_OAUTH_TOKEN,process.env.CLAUDE_CONFIG_DIR,
+        process.env.GROK_API_KEY,process.env.CURSOR_API_KEY,process.env.DEVIN_API_KEY] : null]))
     .digest("hex")
     .slice(0, 16);
 }

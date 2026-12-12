@@ -1,14 +1,15 @@
 import { selectCritic,validateCritique } from "./critique.mjs";
 import { schedule,recordTrust,forecastGain } from "./policy.mjs";
-import { pairKey,pairState,mechanism,shapley } from "./crossover.mjs";
-import { relativeReward } from "./bandit.mjs";
+import { pairKey,pairState,mechanism } from "./crossover.mjs";
+import { deriveRewards } from "./audit.mjs";
+import { calibrationSample } from "./fidelity.mjs";
 import { retrieve } from "./evidence.mjs";
 import { mergeSamples } from "./descriptors.mjs";
 import { publicCalls } from "./contract.mjs";
 import { workerBrief } from "./brief.mjs";
 import { roster } from "./dispatch.mjs";
 import { activeTicketIds, syncActive, spending } from "./accounting.mjs";
-import { utility, selectIncumbent, compareIncumbents, isReleaseEligible } from "./objectives.mjs";
+import { observedGain, utility, selectIncumbent, compareIncumbents, isReleaseEligible } from "./objectives.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,7 +20,7 @@ import {
 } from "./canonical.mjs";
 import {
   BUDGET_KEYS, ambiguity, budgetAdd, budgetSub, combinedId, crystallize, fits, fullCalls, product,
-  readiness, validateInputs, zeroBudget,
+  readiness, validateFocus, validateInputs, zeroBudget,
 } from "./contract.mjs";
 import {
   artifactHash, capture, entriesByPath, materialize, outsideRepo,
@@ -27,7 +28,7 @@ import {
 import { inspectChanges, mergeFile, optionalFiles, unitContents } from "./scope.mjs";
 import { fingerprints, preNovelty, smallEdit } from "./novelty.mjs";
 import {
-  admit, admissionRoute, classifyAdmissionRoute, distill, eligiblePairs, emptyArchive, endpointIncumbent,
+  admit, rewardReference, marginalContribution, admissionRoute, classifyAdmissionRoute, distill, eligiblePairs, emptyArchive, endpointIncumbent,
   envelope, finalist, parentProbabilities, paretoTarget, progress, rebuild, scratchpad,
 } from "./archive.mjs";
 import { assignCredit, chooseOperators, reward } from "./bandit.mjs";
@@ -264,7 +265,12 @@ export function init(options,input) {
   });
 }
 
-const latest = state => state.readiness.at(-1);
+const latest = state => {
+  const ready=state.readiness.at(-1);
+  if(state.version<3) return ready;
+  const verified=x=>x.state==="READY";
+  return {...ready,arms:ready.arms.filter(verified),reviewers:ready.reviewers.filter(verified)};
+};
 function ticketResearchIds(ticket) {
   const ids = [];
   if (ticket?.researchDispatch) ids.push(ticket.researchDispatch);
@@ -335,7 +341,7 @@ function makeEvalProgressWriter(store, config, state, ticket, arm, candTag, cCoo
   };
 }
 const ticketArm = (state, ticket) => {
-  const dispatch = state.dispatches.find(item => item.ticket === ticket.id && item.arm === ticket.arm);
+  const dispatch = state.dispatches.findLast(item => item.ticket === ticket.id && item.arm === ticket.arm);
   return state.readiness.find(item => item.epoch === dispatch.epoch).arms.find(item => item.id === dispatch.arm);
 };
 const reviewers = (state, ticket) => {
@@ -383,7 +389,7 @@ function stopReason(config, state) {
   if (hard) return hard;
   if (state.splitStreak >= 2) return "SPLIT_GENERATIONS";
   const { best } = progress(state.archive, state.history, config);
-  if (config.release.publicTarget !== null && best >= config.release.publicTarget &&
+  if (config.release.publicTarget !== null && best!=null && best >= config.release.publicTarget &&
       (config.version>=3 ? finalist(state.archive,state.history,config) : state.archive.admitted.length>1)) return "PUBLIC_TARGET";
   if (state.nextAttempt >= config.limits.attempts) return "ATTEMPT_LIMIT";
   if (state.rounds.length >= config.limits.rounds) return "ROUND_LIMIT";
@@ -432,7 +438,7 @@ function pairFacts(store, config, state, ancestor, parents) {
 function startingPoint(store, config, state, ticket) {
   if (!ticket.ancestor) return { snapshot: primaryOf(state, ticket).snapshot, permitted: null };
   const units = pairFacts(store, config, state, ticket.ancestor, ticket.parents);
-  if(ticket.cross?.level===3) return {snapshot:primaryOf(state,ticket).snapshot,permitted:sorted(new Set(units.flat()))};
+  if((ticket.cross?.level ?? ticket.repairLevel)===3) return {snapshot:primaryOf(state,ticket).snapshot,permitted:sorted(new Set(units.flat()))};
   const snapshot = unionSnapshot(store, config, { units, ancestorSnapshot: state.history[ticket.ancestor].snapshot,
     parentSnapshots: ticket.parents.map(id => state.history[id].snapshot) });
   return { snapshot, permitted: sorted(new Set(units.flat())) };
@@ -449,7 +455,7 @@ function bestPair(store, config, state) {
         parentSnapshots: parents.map(id => state.history[id].snapshot) });
       const newModes = store.inputs().newModes;
       inspectChanges(config.scope, store.snapshot(config.baseline), store.snapshot(snapshot), id => store.blob(id),
-        { newModes, patch: false });
+        { version:config.version, newModes, patch: false });
       return cross ?? { parents, ancestor };
     } catch (error) {
       if (!(error instanceof EngineError) || error.exit === 3) throw error;
@@ -459,7 +465,23 @@ function bestPair(store, config, state) {
 }
 
 function reviewAuthor(state,ticket) {
-  return {...ticketArm(state,ticket),critic:ticket.critic,contributors:ticket.cross?.contributors};
+  return {...ticketArm(state,ticket),critic:ticket.critic,
+    contributors:[...(ticket.exclusions ?? []),...(ticket.cross?.contributors ?? [])]};
+}
+
+function repairExclusions(state,ticket) {
+  const author=reviewAuthor(state,ticket);
+  return sorted(new Set([author.principal,author.critic,...author.contributors].filter(Boolean)));
+}
+
+function currentProposer(state,ticket) {
+  return currentArm(state,ticketArm(state,ticket));
+}
+
+function currentArm(state,previous) {
+  const keys=["id","principal","family","transport","model","effort","serviceTier","billingPool","cliVersion"];
+  return latest(state).arms.find(a=>keys.every(k=>a[k]===previous[k]) &&
+    a.maxMoney<=previous.maxMoney && a.maxMs<=previous.maxMs);
 }
 
 function fundedPlan(config, state, author, room, initial = zeroBudget()) {
@@ -582,10 +604,11 @@ function proposalBrief(store, config, state, ticket) {
   return {
     ticket: { ...ticket },
     workspaceSeed: store.workspace(ticket.id, snapshot),
+    ...(config.version===3 ? {permissions:{codexSandbox:"workspace-write",codingMode:"edit"}} : {}),
     ...(config.version===3 ? {gradients:retrieve(state.gradients ?? [],1536),cross:ticket.cross ?? null,
       prediction:ticket.predictedGain,critique:ticket.critique ?? null} : {}),
     workerBrief: workerBrief(config,ticket,arm,config.scope.filter(u=>!permitted || permitted.includes(u.id))),
-    roster: roster(latest(state)),
+    roster: config.version===3 ? roster(latest(state)) : latest(state).arms.map(({provider,model,role,id})=>({provider,model,role,id,state:"READY"})),
     brief: { goal: config.goal, arm, operation: proposer.id, target: ticket.target, parents: ticket.parents,
       ancestor: ticket.ancestor, startingSnapshot: snapshot, scope: config.scope.filter(unit => !permitted || permitted.includes(unit.id)),
       invariants: config.evaluation.invariants, lessons: scratchpad(state.lessons, focus),
@@ -646,7 +669,8 @@ function selectTransition(store, config, state, tx, { parallel = false, action =
   if (!pending && current.filter(ticket => !ticket.repairOf).length >= config.profile.slots) {
     return { phase: state.phase, reason: "ROUND_FULL", closeRound: true };
   }
-  const affordable = batch => fundedPlan(config, state, batch[0], remaining,
+  const exclusions=pending && config.version===3 ? repairExclusions(state,pending) : [];
+  const affordable = batch => fundedPlan(config, state, {...batch[0],contributors:exclusions}, remaining,
     addNeeds([publicNeed(config), ...batch.map(armNeed)])) !== null;
   let choice = null;
   if (pending) {
@@ -693,7 +717,7 @@ function selectTransition(store, config, state, tx, { parallel = false, action =
   if (!choice) return { phase: state.phase, reason: arms.some(arm => !["research", "combine"].includes(arm.role))
     ? "UNFUNDED_PATH" : "NO_READY_PROPOSER", closeRound: config.version===3 || arms.some(arm => !["research", "combine"].includes(arm.role)) };
   const { arm, research, pair } = choice;
-  const plan = fundedPlan(config, state, {...arm,contributors:pair?.contributors}, remaining, addNeeds([publicNeed(config,pair), armNeed(arm),
+  const plan = fundedPlan(config, state, {...arm,contributors:repairing ? exclusions : pair?.contributors}, remaining, addNeeds([publicNeed(config,pair), armNeed(arm),
     ...(pair?.level===1 ? [unionNeed(config)] : []),
     ...(research ? [armNeed(research)] : [])]));
   const ordinal = state.nextAttempt++;
@@ -722,10 +746,16 @@ function selectTransition(store, config, state, tx, { parallel = false, action =
       evalRetries: 0,
     } : {}) };
   if(config.version===3) {
+    if(repairing) {
+      ticket.exclusions=exclusions;
+      ticket.repairLevel=pending.cross?.level ?? null;
+    }
+    if(state.rewardBase?.round!==state.round)
+      state.rewardBase={round:state.round,...rewardReference(state.archive,state.history)};
     ticket.predictedGain=forecastGain(config,state,arm);
     ticket.fidelity="F0";
     ticket.blindPanel=true;
-    ticket.calibration=state.calibration ?? [];
+    ticket.calibration=(state.calibration ?? []).filter(row=>row.length===3).map(row=>row.slice(0,2));
     if (choice.escape) state.escapes=(state.escapes ?? 0)+1;
     if(config.mode==="optimize" && !choice.escape)
       ticket.editBudget={maxUnits:config.profile.exploitMaxUnits,maxPatchBytes:state.trust?.radius ?? config.profile.exploitMaxPatchBytes};
@@ -787,6 +817,7 @@ function prepareCross(store,result) {
         else {
           const item=attributionBlock(ctx,record);
           if(item.error) return item;
+          if(!item.correct) out.correct=false;
           reference.push(item.score);
           out.receipts.push(...item.receipts);
         }
@@ -795,7 +826,7 @@ function prepareCross(store,result) {
     },(out,state,active,_candidate,tx)=>{
         release(tx,active,need);
         if(out.error) return finish(config,state,tx,active,"INCOMPLETE",out.error);
-        Object.assign(active.cross,{...out,union:snapshot,receipt:out.receipts[0],basis:"validation",
+        Object.assign(active.cross,{...out,score:out.correct ? out.score : null,union:snapshot,receipt:out.receipts[0],basis:"validation",
           level:out.correct && out.score>Math.max(...out.reference.slice(1))?1:2});
         return proposalBrief(store,config,state,active);
       });
@@ -893,6 +924,16 @@ function credit(config, state, ticket, candidate, status = null) {
   const proposer = state.dispatches.findLast(d => d.ticket === ticket.id && d.arm === ticket.arm);
   const researchers = ticketResearchDispatches(state, ticket);
   const evaluated = ticket.artifact ? state.history[ticket.artifact] : null;
+  if(config.version===3) {
+    deriveRewards(config,state,true);
+    if(config.mode==="optimize" && ticket.editBudget && ["ADMITTED","REJECTED"].includes(status)
+        && evaluated?.ticket===ticket.id && Number.isSafeInteger(evaluated.scalar) && evaluated.eval) {
+      const gain=status==="ADMITTED" && isReleaseEligible(candidate,config)
+        ? observedGain(candidate,primaryOf(state,ticket),config) : 0;
+      recordTrust(state,ticket,config,gain);
+    }
+    return;
+  }
   const infraIncomplete = status === "INCOMPLETE" && (
     !evaluated || !Number.isSafeInteger(evaluated.scalar) ||
     /^(?:EVALUATOR_|RUNNER_|PROVIDER_|INTERRUPTED|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(ticket.reason ?? "")
@@ -904,29 +945,6 @@ function credit(config, state, ticket, candidate, status = null) {
   }
   const scored = status === "ADMITTED" ? candidate :
     (config.version >= 2 && status === "INCOMPLETE" && !infraIncomplete ? evaluated : null);
-  if(config.version===3) {
-    if(status==="CANCELLED") return;
-    const parent=primaryOf(state,ticket);
-    const observed=status==="ADMITTED" && isReleaseEligible(candidate,config) ? utility(candidate,config)-utility(parent,config) : 0;
-    const amount=relativeReward(scored,parent,config,{...ticket.contribution,hv:(ticket.contribution?.hvQ ?? 0)/1e6,qd:(ticket.contribution?.qdQ ?? 0)/1e6});
-    if (proposer && proposer.status!=="infra") proposer.reward=amount;
-    if(config.mode==="optimize" && ticket.editBudget && ["ADMITTED","REJECTED"].includes(status)
-        && Number.isSafeInteger(evaluated?.scalar) && evaluated.eval) {
-      recordTrust(state,ticket,config,observed);
-    }
-    if(ticket.cross && candidate && ticket.cross.score!=null) {
-      ticket.credit=shapley(...ticket.cross.reference,ticket.cross.score,candidate.attributionScore ?? candidate.scalar);
-      for(const key of ["phiA","phiB"]) ticket.credit[key]=Math.round(ticket.credit[key]);
-      if(proposer) proposer.reward=Math.max(-1e6,Math.min(1e6,ticket.credit.integration));
-      for (const [i,id] of ticket.parents.entries()) {
-        const source=state.tickets[state.history[id].ticket];
-        const worker=source && state.dispatches.findLast(d=>d.ticket===source.id && d.arm===source.arm);
-        if (worker) (worker.attributions ??= []).push({ticket:ticket.id,phi:i===0 ? ticket.credit.phiA : ticket.credit.phiB});
-      }
-    }
-    for(const r of researchers) if(r.card) r.reward=amount>0 ? Math.round(amount/(researchers.length+1)) : 0;
-    return;
-  }
   const amount = reward(scored, ticket.parents.map(id => state.history[id]), baselineOf(state), config);
   const assistedList = researchers.filter(r => Boolean(r.card));
   const shares = assignCredit(amount, assistedList.length > 0);
@@ -1019,7 +1037,7 @@ function candidateGuard(store, config, state, ticket, workspace) {
       candidate.artifact === ticket.repairOf) return { candidate, reason: candidate.artifact === ticket.repairOf
     ? "REPAIR_IDENTICAL" : "ANCESTOR_NO_OP" };
   try {
-    const opts = { newModes: store.inputs().newModes };
+    const opts = { version:config.version, newModes: store.inputs().newModes };
     const parentInspection = inspectChanges(config.scope, store.snapshot(start.snapshot), imported.entries, id => store.blob(id),
       { ...opts, permitted: start.permitted, patch: config.version >= 2 });
     if (config.version >= 2) {
@@ -1052,12 +1070,14 @@ export function submit(store, input) {
       const critic=state.readiness.find(r=>r.epoch===task.epoch).arms.find(a=>a.id===task.arm);
       settle(tx,state,ticket,task,critic,input.dispatchReceipt,{critique:review});
       if(task.status!=="ok") return finish(config,state,tx,ticket,"INCOMPLETE","CRITIC_FAILURE");
+      const revision=currentProposer(state,ticket);
+      if(!revision) return finish(config,state,tx,ticket,"CANCELLED","PROPOSER_UNAVAILABLE");
       ticket.critique=review;
       ticket.status="SELECTED";
       ticket.original=ticket.artifact;
       state.history[ticket.artifact].status="SCREENED";
       ticket.artifact=null;
-      dispatch(state,ticket,ticketArm(state,ticket),1);
+      dispatch(state,ticket,revision,1);
       return proposalBrief(store,config,state,ticket);
     }
     requireThat(ticket && activeTicketIds(state).includes(ticket.id) && ticket.status === "SELECTED" && ["ACTIVE", "WAITING_VERIFIER"].includes(state.phase),
@@ -1075,7 +1095,8 @@ export function submit(store, input) {
       if (card) researcher.card = store.putJSON(card);
       else if (researcher.status !== "infra") {
         researcher.status = "invalid";
-        researcher.reward = 0;
+        if(config.version===3) deriveRewards(config,state,true);
+        else researcher.reward = 0;
       }
       logEvent(store, config, state, {
         event: "research_recorded",
@@ -1206,16 +1227,18 @@ export function submit(store, input) {
           ticket.fidelity=evaluation.fidelity ?? "F1";
           candidate.gradients=evaluation.gradients ?? [];
           state.gradients=retrieve([...candidate.gradients,...(state.gradients ?? [])]);
-          if(stages.minibatch?.candidateScalar!=null && evaluation.scalar!=null)
-            state.calibration=[...(state.calibration ?? []),[stages.minibatch.candidateScalar,evaluation.scalar]].slice(-64);
+          recordCalibration(state,ticket,stages);
         }
         release(tx, ticket, publicNeed(config,ticket.cross));
         if(evaluation.decision==="CRITIQUE_REQUESTED") {
           candidate.eval=store.receipt(evaluation);
+          const critic=currentArm(state,context.critic);
+          if(!critic || !currentProposer(state,ticket))
+            return finish(config,state,tx,ticket,"CANCELLED","PROVIDER_UNAVAILABLE",candidate);
           ticket.status="CRITIQUING";
-          ticket.critic=context.critic.principal;
-          ticket.criticOperation=dispatch(state,ticket,context.critic,1).id;
-          return ticketResult(ticket,{operation:ticket.criticOperation,critic:context.critic,workspace:input.workspace,
+          ticket.critic=critic.principal;
+          ticket.criticOperation=dispatch(state,ticket,critic,1).id;
+          return ticketResult(ticket,{operation:ticket.criticOperation,critic,workspace:input.workspace,
             required:["suspected_failure","unit","counterexample","confidence","recommended_test"],stages});
         }
         const route = settleEvaluation(store,config,state,candidate,evaluation,parent);
@@ -1319,7 +1342,7 @@ export function retryEval(store, input) {
     const control = config.version===3 ? baselineOf(state) : [baselineOf(state), ...ticket.parents.map(id => state.history[id])]
       .sort((a, b) => b.vector[ticket.target] - a.vector[ticket.target] || compare(a.artifact, b.artifact))[0];
     const inspection = inspectChanges(config.scope, store.snapshot(config.baseline), store.snapshot(candidate.snapshot),
-      id => store.blob(id), { newModes: store.inputs().newModes });
+      id => store.blob(id), { version:config.version, newModes: store.inputs().newModes });
     const prevBest = progress(state.archive, state.history, config).best;
     const context = evaluationContext(store, config, store.inputs(), tx, ticket.id);
     if(config.version===3) {
@@ -1336,8 +1359,7 @@ export function retryEval(store, input) {
           ticket.fidelity=evaluation.fidelity ?? "F1";
           candidate.gradients=evaluation.gradients ?? [];
           state.gradients=retrieve([...candidate.gradients,...(state.gradients ?? [])]);
-          if(stages.minibatch?.candidateScalar!=null && evaluation.scalar!=null)
-            state.calibration=[...(state.calibration ?? []),[stages.minibatch.candidateScalar,evaluation.scalar]].slice(-64);
+          recordCalibration(state,ticket,stages);
         }
         release(tx, ticket, publicNeed(config,ticket.cross));
         const route = settleEvaluation(store,config,state,candidate,evaluation,parent);
@@ -1383,6 +1405,16 @@ export function retryEval(store, input) {
   });
 }
 
+function recordCalibration(state,ticket,stages) {
+  const sample=calibrationSample(stages.promotion,stages.minibatch?.candidateScalar,
+    stages.validation?.firstScalar,ticket.ordinal);
+  if(!sample) return;
+  // Old pairs have no sampling provenance. Do not fit to selectively
+  // promoted observations or count a retried ticket twice.
+  const prior=(state.calibration ?? []).filter(row=>row.length===3 && row[2]!==ticket.ordinal);
+  state.calibration=[...prior,sample].sort((a,b)=>a[2]-b[2]).slice(-64);
+}
+
 function settleEvaluation(store,config,state,candidate,evaluation,parent) {
   // Both submit and retry settle against the current writer snapshot. Never
   // replace an incumbent's history with a copy from the execution lease.
@@ -1422,7 +1454,7 @@ function readonlyEvidence(store, bundle, receipt) {
     atomicWrite(path.join(directory, relative), fs.readFileSync(path.join(source.directory, relative)), 0o444);
   }
   atomicWrite(receiptPath, canonical(store.readReceipt(receipt)), 0o444);
-  return { evidenceDir: directory, receiptPath };
+  return { verifierCwd:root, evidenceDir: directory, receiptPath };
 }
 
 export function verifyEval(store, input) {
@@ -1473,6 +1505,7 @@ export function verifyEval(store, input) {
     const receipt = found.evaluation;
     const retry = currentVotes(state, ticket).filter(vote => vote.seat === input.seat && vote.verdict === "INCOMPLETE").length;
     return { receipt, passed: found.passed, ...readonlyEvidence(store, ticket.bundle, receipt),
+      permissions:{codexSandbox:"read-only",codingMode:"readonly"},
       brief: reviewBrief(ticket.bundle, input.seat, receipt), operation: verifierOperation(ticket, input.seat, retry),
       reviewer: reviewers(state, ticket)[input.seat], reason: store.readReceipt(receipt).error };
     }
@@ -1495,7 +1528,7 @@ function repairFunded(config, state, original) {
   const room = available(config, state);
   const author = ticketArm(state, original);
   return latest(state).arms.some(arm => (arm.id === author.id || arm.role === author.role) &&
-    fundedPlan(config, state, arm, room, addNeeds([publicNeed(config), armNeed(arm)])));
+    fundedPlan(config, state, {...arm,contributors:config.version===3 ? repairExclusions(state,original) : []}, room, addNeeds([publicNeed(config), armNeed(arm)])));
 }
 
 export function vote(store, input) {
@@ -1523,6 +1556,11 @@ export function vote(store, input) {
     else store.receipt({ vote: event, dispatch: input.dispatchReceipt }, true);
     const candidate = state.history[ticket.artifact];
     if (decision.verdict === "INCOMPLETE") {
+      if(previous.length && config.version===3) {
+        const veto=state.ledger.some(v=>v.bundle===ticket.bundle && v.verdict==="VETO");
+        return finish(config,state,tx,ticket,veto?"REJECTED":"INCOMPLETE",
+          veto?"HARD_VETO":"VERIFIER_EXHAUSTED",candidate);
+      }
       const reason = previous.length ? "WAITING_VERIFIER" : "VERIFIER_RETRY";
       ticket.reason = reason;
       if (previous.length) state.phase = "WAITING_VERIFIER";
@@ -1574,7 +1612,7 @@ export function vote(store, input) {
     }
     if (state.ledger.some(item => item.bundle === ticket.bundle && item.verdict === "VETO"))
       return finish(config,state,tx,ticket,"REJECTED","HARD_VETO",candidate);
-    if (hardStop(config, state)) {
+    if (config.version<3 && hardStop(config, state)) {
       const out = finish(config, state, tx, ticket, "INCOMPLETE", hardStop(config, state), candidate);
       logEvent(store, config, state, {
         event: "verifier_vote",
@@ -1585,15 +1623,11 @@ export function vote(store, input) {
       });
       return out;
     }
-    const prevQD=state.archive.qd ?? 0;
+    if(config.version===3) ticket.contribution=marginalContribution(
+      state.rewardBase ?? rewardReference(state.archive,state.history),state.history,config,candidate);
     const prevFront = [...state.archive.front];
     const prevProg = progress(state.archive, state.history, config);
     admit(state.archive, state.history, config, candidate);
-    if(config.version===3) {
-      const after=progress(state.archive,state.history,config);
-      ticket.contribution={hvQ:after.hv-prevProg.hv,qdQ:(state.archive.qd ?? 0)-prevQD,
-        novelty:Number(after.coverage>prevProg.coverage)};
-    }
     const parent = primaryOf(state, ticket);
     const scoreSummary = buildScoreSummary(config, state, candidate, parent, null, prevProg.best);
     const pareto = paretoSnapshot(config, state, prevFront, prevProg.hv);
@@ -1666,7 +1700,7 @@ function hasFundedPath(store,config, state) {
   if(config.version===3) return portfolio(store,config,state,1).length>0;
   const room = available(config, state);
   return latest(state).arms.filter(arm => !["research", "combine"].includes(arm.role))
-    .some(arm => fundedPlan(config, state, arm, room, addNeeds([publicNeed(config), armNeed(arm)])));
+    .some(arm => fundedPlan(config, state, {...arm,contributors:config.version===3 ? repairExclusions(state,original) : []}, room, addNeeds([publicNeed(config), armNeed(arm)])));
 }
 
 function freezeFinalist(config, state, tx, reason) {
@@ -1763,9 +1797,9 @@ export function closeRound(store, input) {
       rebuild(state.archive, state.history, config, number % config.profile.migration === 0);
       state.lessons = lessonsFrom(store, config, state);
       const summary = progress(state.archive, state.history, config);
-      const material = config.version===3 ? (config.mode==="optimize" ? summary.best-state.lastCheckpoint.best>config.profile.practicalGain :
+      const material = config.version===3 ? (config.mode==="optimize" ? summary.best!=null && (state.lastCheckpoint.best==null || summary.best-state.lastCheckpoint.best>config.profile.practicalGain) :
         summary.coverage>state.lastCheckpoint.coverage || summary.hv>state.lastCheckpoint.hv ||
-        BigInt(summary.hvExact ?? 0)>BigInt(state.lastCheckpoint.hvExact ?? 0) || summary.best>state.lastCheckpoint.best) : summary.best > state.lastCheckpoint.best &&
+        BigInt(summary.hvExact ?? 0)>BigInt(state.lastCheckpoint.hvExact ?? 0) || summary.best!=null && (state.lastCheckpoint.best==null || summary.best>state.lastCheckpoint.best)) : summary.best > state.lastCheckpoint.best &&
         summary.best - state.lastCheckpoint.best >= config.profile.scoreProgress ||
         summary.hv > state.lastCheckpoint.hv && summary.hv - state.lastCheckpoint.hv >= config.profile.hvProgress;
       if (material) state.lastCheckpoint = { round: number, ...summary };
@@ -1784,8 +1818,8 @@ export function closeRound(store, input) {
           prevBestDisplay: formatCoordValue(prevRoundBest, cCoord),
           best: summary.best,
           bestDisplay: formatCoordValue(summary.best, cCoord),
-          deltaRoundDisplay: formatCoordDelta(summary.best - prevRoundBest, cCoord),
-          deltaBaseDisplay: formatCoordDelta(summary.best - baseScalar, cCoord),
+          deltaRoundDisplay: formatCoordDelta(summary.best==null || prevRoundBest==null ? null : summary.best - prevRoundBest, cCoord),
+          deltaBaseDisplay: formatCoordDelta(summary.best==null ? null : summary.best - baseScalar, cCoord),
           hv: summary.hv,
           material,
           split,
@@ -1797,7 +1831,7 @@ export function closeRound(store, input) {
       });
       writeRoundProgress(store, config, state, {
         currentStepId: "done",
-        headline: `Round ${number} closed — Best ${formatCoordValue(summary.best, cCoord)} (${formatCoordDelta(summary.best - baseScalar, cCoord)} vs base)`,
+        headline: `Round ${number} closed — Best ${formatCoordValue(summary.best, cCoord)} (${formatCoordDelta(summary.best==null ? null : summary.best - baseScalar, cCoord)} vs base)`,
         closeDetail: `${tickets.filter(t => t.status === "ADMITTED").length} admitted · ${tickets.filter(t => t.status === "REJECTED").length} rejected · HV ${summary.hv}`,
       });
       state.round++;
@@ -1812,7 +1846,7 @@ export function closeRound(store, input) {
   return result.phase === "FINALIZING" ? completeRelease(store, id) : result;
 }
 
-function cancelOutstanding(config, state, tx, ticket) {
+function cancelOutstanding(config, state, tx, ticket, reason="USER_STOP") {
   const researchIds = new Set(ticketResearchIds(ticket));
   const pendingResearch = state.dispatches.some(d => researchIds.has(d.id) && d.status === "pending");
   for (const item of state.dispatches.filter(item => item.ticket === ticket.id && item.status === "pending")) {
@@ -1829,7 +1863,7 @@ function cancelOutstanding(config, state, tx, ticket) {
     }
     item.status = "infra";
   }
-  finish(config, state, tx, ticket, "CANCELLED", "USER_STOP");
+  finish(config, state, tx, ticket, "CANCELLED", reason);
 }
 
 export function stop(store, input) {
@@ -1868,6 +1902,10 @@ function refreshPanel(config, state, tx, ticket) {
   const replay = state.replays.find(item => item.ticket === ticket.id && item.planEpoch === ticket.planEpoch && item.seat === seat);
   if (available) {
     const retries = currentVotes(state, ticket).filter(item => item.seat === seat && item.verdict === "INCOMPLETE").length;
+    if(config.version===3 && (retries>=2 || replay && !replay.passed)) {
+      finish(config,state,tx,ticket,"INCOMPLETE",retries>=2?"VERIFIER_EXHAUSTED":"REPLAY_FAILED",state.history[ticket.artifact]);
+      return;
+    }
     state.phase = retries >= 2 || replay && !replay.passed ? "WAITING_VERIFIER" : "ACTIVE";
     return;
   }
@@ -1913,6 +1951,7 @@ export function resume(store, input) {
     if (wasDeadlocked) adjudicate(store, config, state, input.adjudication);
     requireThat(input.adjudication == null || input.adjudication.contract === config.contractHash, "NEW_RUN", undefined, 3);
     const ready = readiness(input.preflight, state.readyEpoch + 1, config.version);
+    validateFocus(ready.arms,config);
     state.readyEpoch = ready.epoch;
     state.readiness.push(ready);
     state.phase = "ACTIVE";
@@ -1921,6 +1960,8 @@ export function resume(store, input) {
       const ticket = state.tickets[tid];
       if (state.leases?.[tid]) continue;
       if (ticket?.status === "VERIFYING") refreshPanel(config, state, tx, ticket);
+      else if (config.version===3 && ["SELECTED","CRITIQUING"].includes(ticket?.status) && !currentProposer(state,ticket))
+        cancelOutstanding(config,state,tx,ticket,"PROPOSER_UNAVAILABLE");
       else if (ticket?.status === "SELECTED" && !ready.arms.some(item => item.id === ticket.arm &&
           item.principal === ticketArm(state, ticket).principal)) cancelOutstanding(config, state, tx, ticket);
     }
@@ -1933,11 +1974,16 @@ function disputedRules(state) {
   return sorted(new Set(state.rounds.slice(-2).flatMap(round => splitRound(state.ledger, round.tickets))));
 }
 
+export function compatibility(state) {
+  return state.version===3 && !state.authentication ? {inspectOnly:true,
+    warning:"Inspect-only. This v3 snapshot has no authentication. Preserve it and start a new run."} : {};
+}
+
 function statusOf(config, state) {
   const activeIds = activeTicketIds(state);
   const ticket = state.tickets[activeIds[0]];
   return { run: config.runId, contract: config.contractHash, mode: config.mode, phase: state.phase,
-    ...spending(state),currency:config.limits.currency,
+    ...compatibility(state),...spending(state),currency:config.limits.currency,
     ...(config.version===3 ? {schema_version:3,trust:state.trust ?? null,qd:state.archive.qd ?? 0,
       operations:state.operations?.length ?? 0,wallMs:state.clock.wallMs ?? 0} : {}),
     reason: state.reason, round: state.round, attempts: state.nextAttempt, ...progress(state.archive, state.history, config),

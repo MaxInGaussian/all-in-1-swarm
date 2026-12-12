@@ -1,3 +1,5 @@
+import { configFingerprint,readProbeCache } from "./cache.mjs";
+import { assertProviderReady } from "./diagnostics.mjs";
 import { resolveProviderConfig } from "./config.mjs";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -11,7 +13,9 @@ function fingerprint(input) {
   const cfg=resolveProviderConfig(input.provider);
   const files=[join(homedir(),".claude","settings.json"),join(input.cwd,".claude","settings.json"),
     join(input.cwd,".claude","settings.local.json")];
-  const defaults=[cfg.provider,cfg.defaultModel,cfg.defaultEffort,cfg.baseUrl,cfg.authMode,
+  const account=cfg.authMode==="oauth" ? readProbeCache()[cfg.provider]?.result : null;
+  const defaults=[configFingerprint(cfg),account?.email,account?.account_id,account?.user_id,
+    account?.auth_method,account?.api_provider,cfg.provider,cfg.defaultModel,cfg.defaultEffort,cfg.baseUrl,cfg.authMode,
     process.env.ANTHROPIC_MODEL,process.env.CLAUDE_CODE_EFFORT_LEVEL];
   const hash=createHash("sha256").update(JSON.stringify(defaults));
   for (const file of files) {
@@ -48,10 +52,14 @@ export async function inSession(input, reply, invoke) {
         throw new Error("SESSION_MISMATCH " + field);
       input[field] = requested;
     }
+    const cfg=resolveProviderConfig(input.provider);
+    if(cfg.authMode==="oauth") await assertProviderReady(cfg);
     if (!saved.fingerprint || fingerprint(input)!==saved.fingerprint) throw Error("SESSION_MISMATCH defaults");
     input[idKey] = id;
   }
   if (!input.cwd) throw new Error("ABSOLUTE_CWD_REQUIRED");
+  const cfg=resolveProviderConfig(input.provider);
+  if(!reply && cfg.authMode==="oauth") await assertProviderReady(cfg);
   const identity=fingerprint(input);
   const result = await invoke(input);
   if (result.isError || input.ephemeral || input.dry_run) return result;

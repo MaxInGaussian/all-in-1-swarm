@@ -45,7 +45,15 @@ function dispatchFingerprint(cfg,bin) {
   return configFingerprint({...cfg,cliVersion:[bin,stat?.mtimeMs,stat?.size]});
 }
 
-export async function handleBridgeStatus(input) {
+export function validateProbeControls(input) {
+  for(const key of Object.keys(input)) {
+    if(!["verify_new","force_verify","ping"].includes(key) || typeof input[key]!=="boolean")
+      throw Error("Invalid probe control "+key+". Use a JSON boolean.");
+  }
+}
+
+export async function handleBridgeStatus(input={}) {
+  validateProbeControls(input);
   const claudeBin = resolveClaudeBin();
   const grokBin = resolveGrokBin();
   const cursorBin = resolveCursorBin();
@@ -279,14 +287,14 @@ export async function assertProviderReady(cfg) {
   if (entry?.dispatch===dispatch && entry.expires>Date.now()) {
     const result=entry.result;
     if(result.http_status===429) throw Error("PROVIDER_LIMITED");
-    if(!(cfg.authMode==="oauth" ? result.logged_in : result.ok)) throw Error("PROVIDER_BLOCKED");
+    if((cfg.authMode==="oauth" ? result.logged_in : result.ok)!==true) throw Error("PROVIDER_BLOCKED");
     return;
   }
   if(cfg.authMode==="oauth") {
     const result=await auth(path);
     cache[cfg.provider]={dispatch,result,expires:Date.now()+(result.logged_in?45000:20000)};
     writeProbeCache(cache);
-    if(!result.logged_in) throw Error("PROVIDER_BLOCKED "+(result.status ?? "not logged in"));
+    if(result.logged_in!==true) throw Error("PROVIDER_BLOCKED "+(result.status ?? "not logged in"));
     return;
   }
 
@@ -295,4 +303,5 @@ export async function assertProviderReady(cfg) {
       `Provider "${cfg.provider}" (${cfg.envPrefix}) is missing required config fields: ${cfg.missingFields.join(", ")}. Update ${cfg.envFile} (hot-reloaded on next call, no restart needed).`
     );
   }
+  throw Error('PROVIDER_UNVERIFIED. Run coding-bridge status --args \'{"verify_new":true}\' before dispatch.');
 }

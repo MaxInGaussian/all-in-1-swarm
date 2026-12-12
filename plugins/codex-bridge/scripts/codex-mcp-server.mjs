@@ -268,6 +268,8 @@ function sendError(id, code, message) {
 }
 
 async function dispatchTool(toolName, args) {
+  if(args.dry_run!==undefined && (typeof args.dry_run!=="boolean" ||
+      !["review","run","codex_run","codex_review"].includes(toolName))) throw Error("UNSUPPORTED_DRY_RUN");
   if (toolName === "codex_status" || toolName === "status") {
     return handleCodexStatus();
   }
@@ -366,10 +368,17 @@ async function runCliMode(cliArgs) {
   }
 
   if (toolName === "models" || toolName === "doctor" || (toolName === "status" && cliArgs.includes("--brief"))) {
-    const { resolveCodexBin, catalog, readCachedCodexModels } = await import("./lib/capabilities.mjs");
+    const { resolveCodexBin, catalog, readCachedCodexModels, isExecutableFile } = await import("./lib/capabilities.mjs");
     const models = toolName === "models" ? await catalog() : readCachedCodexModels();
     const model = cliArgs.includes("--model") ? cliArgs[cliArgs.indexOf("--model")+1] : null;
     const bin = resolveCodexBin();
+    if(toolName==="doctor" && !isExecutableFile(bin)) {
+      const recovery="Install Codex or correct CODEX_BIN, then run all-in-1-swarm refresh-binaries";
+      console.log(cliArgs.includes("--json") ? JSON.stringify({ok:false,bin,error:"CODEX_BIN_UNAVAILABLE",recovery}) :
+        "Codex executable unavailable at "+bin+". "+recovery);
+      process.exitCode=1;
+      return;
+    }
     console.log(toolName === "models" ? JSON.stringify(models.filter(m => !model || m.slug === model)) :
       cliArgs.includes("--json") ? JSON.stringify({bin,models:models.length,offline:true}) :
       "Codex  "+bin+"  |  "+models.length+" cached models  |  offline");

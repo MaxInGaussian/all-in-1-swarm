@@ -143,10 +143,31 @@ export function rebuild(archive, history, config, migrate = false) {
   return archive;
 }
 
+// Freeze archive membership and uncertain estimates at the round boundary.
+// Each sibling earns its standalone marginal against this same reference.
+export function rewardReference(archive,history) {
+  const {baseline,admitted,islands}=archive;
+  const bounds=Object.fromEntries(admitted.filter(id=>history[id].bounds).map(id=>[id,history[id].bounds]));
+  return structuredClone({archive:{baseline,admitted,islands},bounds});
+}
+
+export function marginalContribution(reference,history,config,candidate) {
+  const archive=structuredClone(reference.archive);
+  const rows={...history,[candidate.artifact]:candidate};
+  for(const [id,bounds] of Object.entries(reference.bounds)) rows[id]={...history[id],bounds};
+  rebuild(archive,rows,config);
+  const before=progress(archive,rows,config), qd=archive.qd;
+  admit(archive,rows,config,candidate);
+  const after=progress(archive,rows,config);
+  return {hvQ:after.hv-before.hv,qdQ:archive.qd-qd,novelty:Number(after.coverage>before.coverage)};
+}
+
 export function admit(archive, history, config, candidate) {
   requireThat(isAdmittable(candidate, config), "NON_ADMITTABLE_CANDIDATE", undefined, 3);
   if (!archive.admitted.includes(candidate.artifact)) {
     archive.admitted.push(candidate.artifact);
+    if(config.version===3) archive.admitted.sort((a,b)=>a===b ? 0 : a===archive.baseline ? -1 : b===archive.baseline ? 1 :
+      history[a].round-history[b].round || compare(a,b));
     archive.islands[candidate.island].residents.push(candidate.artifact);
   }
   return rebuild(archive, history, config);

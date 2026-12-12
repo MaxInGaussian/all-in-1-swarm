@@ -1,4 +1,5 @@
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { createHash,randomUUID } from "node:crypto";
+import { mkdirSync,renameSync,writeFileSync,realpathSync,accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
@@ -111,14 +112,48 @@ export function readCachedCodexModels() {
   }
 }
 
-export async function catalog() {
-  const {runProcess} = await import("./process.mjs");
-  const res = await runProcess(resolveCodexBin(),["debug","models","--bundled"],{cwd:homedir(),timeoutSec:4});
+// Cache only projected metadata. Invalidate on executable replacement or
+// version change, including version changes behind a stable launcher.
+const pending=new Map();
+export async function catalog(versionProbe) {
+  const {runProcess}=await import("./process.mjs");
+  const bin=resolveCodexBin();
+  const options={cwd:homedir(),timeoutSec:4};
+  let key;
   try {
-    if (res.exitCode !== 0) throw new Error();
-    const data = JSON.parse(res.stdout);
-    return visibleModels(data.models ?? data);
+    const file=realpathSync(bin);
+    const {dev,ino,mtimeMs,ctimeMs,size}=statSync(file);
+    const version=await (versionProbe ?? runProcess(bin,["--version"],options));
+    const value=(version.stdout || version.stderr).trim();
+    if(version.exitCode!==0 || !value) return readCachedCodexModels();
+    key=createHash("sha256").update(JSON.stringify([file,dev,ino,mtimeMs,ctimeMs,size,value])).digest("hex");
   } catch { return readCachedCodexModels(); }
+  if(pending.has(key)) return pending.get(key);
+  async function load() {
+    const root=join(process.env.PLUGIN_DATA || join(homedir(),".local","state"),"codex-bridge");
+    const file=join(root,"bundled-models.json");
+    try {
+      const saved=JSON.parse(readFileSync(file,"utf8"));
+      if(saved.key===key && saved.expires>Date.now()) return visibleModels(saved.models);
+    } catch { /* No usable cache. */ }
+    const res=await runProcess(bin,["debug","models","--bundled"],options);
+    try {
+      if(res.exitCode!==0) throw Error();
+      const data=JSON.parse(res.stdout);
+      const models=visibleModels(data.models ?? data);
+      if(models.length) {
+        try {
+          mkdirSync(root,{recursive:true,mode:0o700});
+          const tmp=file+"."+randomUUID();
+          writeFileSync(tmp,JSON.stringify({key,models,expires:Date.now()+12*3600000}),{flag:"wx",mode:0o600});
+          renameSync(tmp,file);
+        } catch { /* Cache is optional. */ }
+      }
+      return models;
+    } catch { return readCachedCodexModels(); }
+  }
+  pending.set(key,load());
+  try { return await pending.get(key); } finally { pending.delete(key); }
 }
 
 export function binaries() {

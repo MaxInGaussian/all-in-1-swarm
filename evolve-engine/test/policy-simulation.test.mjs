@@ -316,15 +316,18 @@ function mean(rows,key="utility") {
   return rows.reduce((sum,row)=>sum+row[key],0)/rows.length;
 }
 
-function runMatched(axis,options,names,seeds=200) {
+function runMatched(axis,options,names,seeds=200,offset=0) {
   const samples={};
   for(const name of names) {
     const family=["challenger","specialist"].includes(name) ? name : "openai";
-    const variant=name==="twoFamily" ? "fidelity" : name==="noCritic" ? "full" : family==="openai" ? name : "self";
+    const variant=name==="twoFidelity" ? "fidelity" : ["noCritic","twoFamily"].includes(name) ? "full" : family==="openai" ? name : "self";
     samples[name]=Array.from({length:seeds},(_,seed)=>{
-      const result=simulate(variant,axis,seed,{...options,family,critique:name!=="noCritic",includeSpecialist:name!=="twoFamily"});
+      const result=simulate(variant,axis,seed+offset,{...options,family,critique:name!=="noCritic",includeSpecialist:!["twoFamily","twoFidelity"].includes(name)});
       assert.ok(result[axis]<=limits[axis],name+" exceeds "+axis);
       assert.ok(Object.values(result).every(Number.isFinite));
+      assert.equal(result.duplicateCalls,0);
+      assert.ok(result.money>=result.verifierMoney);
+      if(options.mode==="optimize") assert.equal(result.merges,result.escapes);
       return result;
     });
   }
@@ -339,7 +342,7 @@ const scenarios=[
 for (const {axis,mode,free} of scenarios) {
   test("production scheduler matched "+mode+" "+axis+(free?" with free evaluation":""),t=>{
     const options=free ? {mode,callTime:0,callCost:0} : {mode};
-    const names=[...reference,"v2","fidelity","twoFamily","full","roles",...(free?[]:["noCritic"])];
+    const names=[...reference,"v2","fidelity","twoFidelity","twoFamily","full","roles","noCritic"];
     const samples=runMatched(axis,options,names);
     const means=Object.fromEntries(names.map(name=>[name,mean(samples[name])]));
     const comparisons=[];
@@ -354,11 +357,27 @@ for (const {axis,mode,free} of scenarios) {
       comparisons.push({start,n:200-start,gain,delta,vsV2,vsTwo});
       assert.ok(gain>0,"best independent regression "+gain);
       assert.ok(delta>=0,"fidelity regression "+delta);
-      if(mode==="evolve" && !free) assert.ok(vsTwo>=0,"two-family fidelity regression "+vsTwo);
+      if(mode==="evolve" && !free) assert.ok(value("full")>=value("twoFidelity"),"two-family fidelity regression");
+      assert.ok(vsTwo>=-.005,"same-policy specialist dilution "+vsTwo);
+      assert.ok(value("full")-value("noCritic")>=-.005,"critique regression");
       assert.ok(vsV2>=0,"v2 regression "+vsV2);
       if(!free) assert.ok(value("noCritic")>=bestIndependent,"gain depends on critique");
     }
     assert.ok(mean(samples.full,"falseElimination")>0);
+    assert.ok(mean(samples.full,"verified")>0 && mean(samples.full,"rejectedDuplicates")>0);
+    assert.ok(mean(samples.full,"specialistJobs")>0 && mean(samples.twoFamily,"specialistJobs")===0);
+    // A separate cohort measures the marginal change in held-out score
+    // against the production practical gain threshold (0.002).
+    const extra=runMatched(axis,options,["full","twoFamily","noCritic","fidelity","self","challenger","specialist"],400,400);
+    const vsTwo=mean(extra.full)-mean(extra.twoFamily);
+    const vsNoCritic=mean(extra.full)-mean(extra.noCritic);
+    const vsFidelity=mean(extra.full)-mean(extra.fidelity);
+    const vsSelf=mean(extra.full)-Math.max(...["self","challenger","specialist"].map(k=>mean(extra[k])));
+    t.diagnostic(JSON.stringify({axis,mode,free:!!free,start:400,n:400,vsTwo,vsNoCritic,vsFidelity,vsSelf}));
+    assert.ok(vsFidelity>=0 && vsSelf>0,"additional-seed fidelity or Self-MoA regression");
+    const tolerance=modeDefaults(mode,3).profile.practicalGain/1e6;
+    assert.ok(vsTwo>=-tolerance,"specialist dilution "+vsTwo);
+    assert.ok(vsNoCritic>=-tolerance,"critique regression "+vsNoCritic);
     if(!free) assert.ok(mean(samples.full,"critiques")>0);
     t.diagnostic(JSON.stringify({axis,mode,free:!!free,means,comparisons}));
   });

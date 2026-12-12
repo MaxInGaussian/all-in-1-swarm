@@ -443,7 +443,7 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
     significant && !significant.passed ? "SIGN_TEST_FAILED" : !released ? "RELEASE_GAIN_FAILED" : "PASS";
   return { ...(config.version===3 ? {gradients:retrieve(diagnostics),futile:stopping?.futile ?? false,
     criterion:config.profile.criterion,eValue:stopping?.e?.toString() ?? null,
-    samples:observations.map(x=>x.vector[config.release.endpoint])} : {}),vector, instances, effect, pNumerator: significant?.pNumerator ?? null, pDenominator: significant?.pDenominator ?? null,
+    firstScalar:observations[0].vector[combinedId(config)],samples:observations.map(x=>x.vector[config.release.endpoint])} : {}),vector, instances, effect, pNumerator: significant?.pNumerator ?? null, pDenominator: significant?.pDenominator ?? null,
     correct: gates, scalar: vector[combinedId(config)], checks, trials, receipts, decision,
     asi: observations.flatMap(item => item.asi) };
 }
@@ -458,7 +458,8 @@ export function attributionBlock(ctx, candidate) {
   const out=trial(ctx,candidate,null,plan,false,receipts);
   if (out.error) return {error:out.error,receipts};
   const row=out.candidate;
-  return {score:row.vector[combinedId(ctx.config)],correct:floorsPass(row,ctx.config),
+  const correct=floorsPass(row,ctx.config);
+  return {score:correct ? row.vector[combinedId(ctx.config)] : null,correct,
     checks:row.checks, failures:row.asi, receipts};
 }
 
@@ -568,6 +569,7 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
       const measured=attributionBlock(ctx,candidate);
       full.receipts.push(...measured.receipts);
       if(measured.error) full.decision=measured.error;
+      else if(!measured.correct) full.decision="ATTRIBUTION_INCORRECT";
       else full.attributionScore=measured.score;
     }
     full.instances=fullInstances ?? {};
@@ -603,6 +605,7 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
   stages.validation = {
     cases: e.validation.cases,
     vector: full.vector ?? null,
+    ...(config.version===3 ? {firstScalar:full.firstScalar ?? null} : {}),
     scalar: Number.isSafeInteger(full.scalar) ? full.scalar : null,
     instances: fullInstances ?? null,
     checks: full.checks ?? {},

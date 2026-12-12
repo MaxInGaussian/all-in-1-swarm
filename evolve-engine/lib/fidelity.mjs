@@ -48,3 +48,12 @@ export function promote(pairs,score,config,ordinal) {
   const floor=pairs.map(x=>x[0]).sort((a,b)=>a-b)[Math.floor(pairs.length/2)];
   return {promote:!calibrated || audit || score>=floor,audit,calibrated,tauQ:Math.round(tau*1e6)};
 }
+
+// Only unconditional warm-up and independently sampled audits represent
+// the unscreened population. Use the first full-validation observation so
+// early stopping cannot change the calibration response or censor failures.
+export function calibrationSample(decision,cheap,first,ordinal) {
+  if(!decision || (decision.calibrated && !decision.audit) ||
+      !Number.isSafeInteger(cheap) || !Number.isSafeInteger(first)) return null;
+  return [cheap,first,ordinal];
+}

@@ -277,7 +277,7 @@ export function unitContents(scope, entries, blob, { baseline = false } = {}) {
   return values;
 }
 
-export function inspectChanges(scope, before, after, blob, { newModes = {}, permitted = null, patch = true } = {}) {
+export function inspectChanges(scope, before, after, blob, { version = 3, newModes = {}, permitted = null, patch = true } = {}) {
   const files = [];
   const patchFiles = [];
   const changed = new Set();
@@ -319,7 +319,7 @@ export function inspectChanges(scope, before, after, blob, { newModes = {}, perm
       } else ids = configChanges(left, right, units);
     }
     boundary(ids.length && (!permitted || ids.every(id => permitted.includes(id))), file);
-    const script = editScript(old ?? empty, next ?? empty);
+    const script = editScript(old ?? empty, next ?? empty, version);
     bytes += changedBytes(script);
     ids.sort(compare).forEach(id => changed.add(id));
     files.push({ path: file, op, before: a?.[3] ?? null, after: b?.[3] ?? null,

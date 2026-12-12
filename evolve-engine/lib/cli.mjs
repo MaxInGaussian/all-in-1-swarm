@@ -7,7 +7,7 @@ import { example, initSchema } from "./init-spec.mjs";
 import { formatCoordValue } from "./logger.mjs";
 import { ambiguity,combinedId } from "./contract.mjs";
 import {
-  apply, closeRound, planInit, exportReport, init, openRun, requestResearch, resume, retryEval, runLog,
+  apply, closeRound, compatibility, planInit, exportReport, init, openRun, requestResearch, resume, retryEval, runLog,
   selectBatch, selectTicket, status, stop, submit, verifyEval, vote,
 } from "./machine.mjs";
 import { materialize, outsideRepo } from "./snapshot.mjs";
@@ -31,7 +31,7 @@ Commands
   example --mode optimize   Print a v3 policy template
   plan --input FILE         Validate a frozen contract without executing evaluators
   status --compact|--brief  Print a one-line summary
-  explain --ticket T        Show decision and public evidence
+  explain C2                Explain a candidate by C# or ticket ID
   audit                     Verify receipts, reservations, bundles and private manifest
   compare --artifacts A,B   Compare normalized scores
   init             Freeze the baseline and evaluate it
@@ -42,7 +42,8 @@ Commands
   request-research Attach an on-demand native @web-researcher dispatch to any selected ticket
   record-research  Record a signed research card for a selected ticket
   submit           Import a proposal and run public evaluation
-  retry-eval       Retry public evaluation once after a v2 evaluator process failure
+  retry-eval       Retry a current-round v2/v3 INCOMPLETE EVALUATOR_* failure
+                   before bundling, up to profile.maxEvalRetries, with funding
   verify-eval      Replay evaluation for a verifier seat
   vote             Record a signed verifier verdict
   close-round      Close the round and finalize a release if due
@@ -77,6 +78,10 @@ function argumentsFor(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--compact" || arg==="--brief") flags.compact = true;
+    else if (command==="explain" && /^C(?:0|[1-9][0-9]*)$/i.test(arg) && !seen.has("ticket")) {
+      seen.add("ticket");
+      flags.ticket=arg;
+    }
     else if (command === "schema" && arg === "init") flags.schema = arg;
     else if (arg === "--json" || arg === "--help" || arg === "-h") {
       flags[arg === "--json" ? "json" : "help"] = true;
@@ -138,8 +143,16 @@ function exportSnapshot(store, input) {
 
 function execute(flags, stdin) {
   const { command, input: source } = flags;
-  if (command === "doctor") return {node:process.versions.node, supported:Number(process.versions.node.split(".")[0])>=20,
+  if (command === "doctor") {
+    let inspection={};
+    try { inspection=compatibility(openRun(flags).state()); }
+    catch(error) {
+      if(flags.run || !["RUN_NOT_FOUND","AMBIGUOUS_RUN"].includes(error.code)) throw error;
+      if(error.code==="AMBIGUOUS_RUN") inspection.warning="Use doctor --run ID to check snapshot compatibility.";
+    }
+    return {...inspection,node:process.versions.node, supported:Number(process.versions.node.split(".")[0])>=20,
     repo:fs.realpathSync(flags.repo),schema_versions:[1,2,3]};
+  }
   if (command === "schema") {
     requireThat(flags.schema === "init","USAGE","Use schema init");
     return initSchema;
@@ -153,9 +166,13 @@ function execute(flags, stdin) {
       return {verified:true,rev:state.rev,artifacts:Object.keys(state.history).length};
     }
     if (command === "explain") {
-      const ticket=state.tickets[flags.ticket];
-      requireThat(ticket,"TICKET_NOT_FOUND");
-      return {ticket,events:runLog(store).events.filter(e=>e.ticket===ticket.id)};
+      const label=/^C(0|[1-9][0-9]*)$/i.exec(flags.ticket ?? "");
+      const ticket=label ? Object.values(state.tickets).find(t=>t.ordinal+1===Number(label[1])) :
+        Object.hasOwn(state.tickets,flags.ticket) ? state.tickets[flags.ticket] : null;
+      if(label?.[1]==="0") return {label:"C0",baseline:state.archive.baseline,
+        events:runLog(store).events.filter(e=>!e.ticket && e.iteration===0)};
+      requireThat(ticket,"TICKET_NOT_FOUND","Use a candidate label such as C2 or a ticket ID");
+      return {label:"C"+(ticket.ordinal+1),ticket,events:runLog(store).events.filter(e=>e.ticket===ticket.id)};
     }
     const pair=flags.artifacts?.split(",").map(id=>state.history[id]);
     requireThat(pair?.length===2 && pair.every(x=>x?.scalar!=null),"ARTIFACT_NOT_FOUND");
@@ -179,6 +196,8 @@ function execute(flags, stdin) {
   if (command === "ambiguity") return ambiguity(Array.isArray(input) ? input : input?.interview);
   requireThat(isRecord(input), "INPUT_REQUIRED", `${command} requires a JSON object`);
   if (command === "plan") {
+    requireThat(flags.mode===undefined || flags.mode===input.config?.mode,"USAGE",
+      "--mode must match the input contract. Generate a new example to change modes.");
     const {config}=planInit(flags,input);
     return {valid:true,version:config.version,mode:config.mode,baseline:config.baseline,limits:config.limits};
   }
@@ -205,6 +224,13 @@ export function main(argv = process.argv.slice(2), { stdin = process.stdin, stdo
     requireThat(flags.command, "USAGE", "Specify a command. See --help.");
     const result = execute(flags, stdin);
     if(flags.json || ["schema","example"].includes(flags.command)) stdout.write(canonical(result)+"\n");
+    else if(flags.command==="explain") {
+      const ticket=result.ticket;
+      const title=ticket ? [result.label,ticket.status,ticket.reason || ticket.admissionRoute,
+        ticket.intent,ticket.target].filter(Boolean).join(" · ") : "C0 · Frozen baseline";
+      const events=result.events.slice(-6).map(e=>[e.event,e.status,e.reason,e.verifier?.verdict].filter(Boolean).join(" · "));
+      stdout.write([title,ticket?.hypothesis,...events,"Use --json for complete evidence."].filter(Boolean).join("\n")+"\n");
+    }
     else if(flags.command==="report" || flags.command==="status" && flags.compact) {
       const summary=[result.run,result.phase,"round "+result.round,"best "+result.metric+" "+result.bestDisplay,
         "HV "+(result.hv/1e6).toFixed(4),"calls "+result.usage.evalCalls,result.usage.money+" "+result.currency].join("  |  ");
@@ -214,7 +240,7 @@ export function main(argv = process.argv.slice(2), { stdin = process.stdin, stdo
         ...result.ticketSummary.slice(-8).map(x=>"C"+(x.ordinal+1)+" "+x.status+" "+(x.reason || x.admissionRoute)),
         ...Object.entries(result.byProvider).map(([name,row])=>name+"  "+row.dispatches+" dispatches  "+row.money+" "+result.currency),
         "Use report --json for full evidence and lineage."] : [];
-      stdout.write([summary,...details].join("\n")+"\n");
+      stdout.write([...(result.warning ? [result.warning] : []),summary,...details].join("\n")+"\n");
     } else stdout.write(human(result)+"\n");
     return 0;
   } catch (error) {

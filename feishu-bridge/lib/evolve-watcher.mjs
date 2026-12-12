@@ -289,13 +289,9 @@ export function buildCandidateTags(archive, tickets, history) {
     const original=tickets?.[rec.ticket];
     if(!tags.has(id) && Number.isInteger(original?.ordinal)) tags.set(id,"C"+(original.ordinal+1));
   }
-  let idx = Object.keys(tickets || {}).length+1;
   const ordered = Object.values(tickets || {}).sort((a, b) => (a?.ordinal || 0) - (b?.ordinal || 0));
   for (const t of ordered) {
-    if (t?.artifact && !tags.has(t.artifact)) tags.set(t.artifact, `C${t.ordinal+1}`);
-  }
-  for (const id of Object.keys(history || {}).sort(compareUtf8)) {
-    if (!tags.has(id)) tags.set(id, `C${idx++}`);
+    for(const id of [t?.original,t?.artifact]) if(id && !tags.has(id)) tags.set(id,"C"+(t.ordinal+1));
   }
   return tags;
 }
@@ -632,7 +628,8 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId, {exact=false}={
 
   const runKey = engineHash("run",[config.repo,runId]);
   let projection = null;
-  if (state.projectionHash || config.version === 3) {
+  const inspectOnly=config.version===3 && !state.authentication;
+  if (state.projectionHash || config.version === 3 && !inspectOnly) {
     try {
       projection = readRegularJsonSafe(realRunDir,"projection.json");
       if (projection.schema_version !== 3 || projection.rev !== state.rev || projection.runKey !== runKey ||
@@ -673,9 +670,9 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId, {exact=false}={
   const dispatches = Array.isArray(state.dispatches) ? state.dispatches : [];
   // Legacy scoreboards always rank by combined scalar, including older
   // projections that selected by endpoint. V3 requires a verified projection.
-  const bestRec = config.version>=3 ? projection.candidate : admittedIds.map(id=>history[id])
+  const bestRec = config.version>=3 ? projection?.candidate : admittedIds.map(id=>history[id])
     .filter(x=>Number.isFinite(x?.scalar)).sort((a,b)=>b.scalar-a.scalar)[0] ?? baselineRec;
-  const bestScalar = bestRec?.scalar ?? 0;
+  const bestScalar = bestRec?.scalar ?? null;
   const bestEndpoint = bestRec?.vector?.[endpoint] ?? bestScalar;
   const metric=config.version>=3 ? endpoint : combinedCoord;
   const baselineScore=config.version>=3 ? baselineEndpoint : baselineScalar;
@@ -683,7 +680,7 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId, {exact=false}={
   const rounds = [];
   let prevBest = baselineScore;
   for (const r of rawRounds) {
-    const rBest = Number.isFinite(r?.best) ? r.best : prevBest;
+    const rBest = config.version>=3 && !r.incumbent ? null : Number.isFinite(r?.best) ? r.best : prevBest;
     const rTicketIds = Array.isArray(r?.tickets) ? r.tickets : [];
     let admittedCount = 0;
     let rejectedCount = 0;
@@ -770,8 +767,8 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId, {exact=false}={
       rawNumber: Number.isInteger(r?.number) ? r.number : rounds.length,
       best: rBest,
       prevBest,
-      deltaFromPrev: rBest - prevBest,
-      deltaFromBaseline: rBest - baselineScore,
+      deltaFromPrev: rBest==null || prevBest==null ? null : rBest - prevBest,
+      deltaFromBaseline: rBest==null ? null : rBest - baselineScore,
       hv: Number.isFinite(r?.hv) ? r.hv : 0,
       material: Boolean(r?.material),
       split: Boolean(r?.split),
@@ -886,19 +883,19 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId, {exact=false}={
     }));
 
   const usage = {
-    evalCalls: Number(state.usage?.evalCalls) || 0,
-    dispatches: Number(state.usage?.dispatches) || 0,
-    money: Number(state.usage?.money) || 0,
-    activeMs: Number(state.usage?.activeMs) || 0,
+    evalCalls: state.usage?.evalCalls ?? null,
+    dispatches: state.usage?.dispatches ?? null,
+    money: state.usage?.money ?? null,
+    activeMs: state.usage?.activeMs ?? null,
   };
   const limits = {
-    rounds: Number(config.limits?.rounds) || 0,
-    attempts: Number(config.limits?.attempts) || 0,
-    evalCalls: Number(config.limits?.evalCalls) || 0,
-    dispatches: Number(config.limits?.dispatches) || 0,
-    money: Number(config.limits?.money) || 0,
-    activeMs: Number(config.limits?.activeMs) || 0,
-    currency: String(config.limits?.currency || "USD"),
+    rounds: config.limits?.rounds ?? null,
+    attempts: config.limits?.attempts ?? null,
+    evalCalls: config.limits?.evalCalls ?? null,
+    dispatches: config.limits?.dispatches ?? null,
+    money: config.limits?.money ?? null,
+    activeMs: config.limits?.activeMs ?? null,
+    currency: config.limits?.currency ?? null,
   };
 
   let hasPendingApplyJournal = false;
@@ -940,13 +937,15 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId, {exact=false}={
       endpointScore: baselineEndpoint,
       objectives: baselineRec?.vector ? projectObjectives(coords, baselineRec.vector) : [],
     },
+    inspectOnly,
+    warning:inspectOnly ? "Inspect-only. Unsigned v3 snapshot. Preserve it and start a new run." : "",
     best: {
       artifact: bestRec?.artifact ?? "",
       tag: bestRec?.tag ?? candidateTags.get(bestRec?.artifact) ?? "—",
       scalar: bestScalar,
       endpointScore: bestEndpoint,
       objectives: bestRec?.vector ? projectObjectives(coords, bestRec.vector) : [],
-      hv: projection?.hv ?? (rounds.length > 0 ? rounds[rounds.length - 1].hv : 0),
+      hv: projection?.hv ?? (rounds.length > 0 ? rounds[rounds.length - 1].hv : null),
     },
     frontierCount: projection?.frontier?.length ?? archive.front?.length ?? 0,
     frontierTags: projection?.frontier ? projection.frontier.map(x=>x.tag) : Array.isArray(archive.front)

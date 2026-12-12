@@ -11,7 +11,7 @@ export function fingerprints(contents, baseline, local = false) {
     const count = Math.max(1, tokens.length - 4);
     for (let i = 0; i < count; i++) shingles.add(canonical([id, tokens.slice(i, i + 5)]));
     if (!original.equals(bytes)) {
-      for (const item of editRecords(id, editScript(original, bytes))) changes.add(item);
+      for (const item of editRecords(id, editScript(original, bytes, local ? 3 : 2))) changes.add(item);
     }
   }
   return { shingles, changes };
@@ -29,7 +29,7 @@ export const structuralDistance = (a, b) =>
 export function smallEdit(contents, parent, changedUnits, version = 2) {
   if (changedUnits.length !== 1) return false;
   const id = changedUnits[0];
-  const script = editScript(parent.get(id), contents.get(id));
+  const script = editScript(parent.get(id), contents.get(id), version);
   return (version < 3 || changedBytes(script) <= 1024) && script.filter(row => row.sign === "-").length <= 2 &&
     script.filter(row => row.sign === "+").length <= 2;
 }

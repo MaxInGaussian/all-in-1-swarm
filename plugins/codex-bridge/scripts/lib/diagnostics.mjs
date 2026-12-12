@@ -100,10 +100,11 @@ export function formatCodexResult({ parsed, lastMessageFile, proc, cwd }) {
 
 export async function handleCodexStatus() {
   const bin = resolveCodexBin();
+  const version=runProcess(bin, ["--version"], { cwd: homedir(), timeoutSec: PROBE_TIMEOUT_SEC });
   const [ver, login, models, alternatives] = await Promise.all([
-    runProcess(bin, ["--version"], { cwd: homedir(), timeoutSec: PROBE_TIMEOUT_SEC }),
+    version,
     runProcess(bin, ["login", "status"], { cwd: homedir(), timeoutSec: PROBE_TIMEOUT_SEC }),
-    catalog(),
+    catalog(version),
     Promise.all(binaries().slice(1,5).map(async path => ({path, version:
       (await runProcess(path,["--version"],{cwd:homedir(),timeoutSec:3})).stdout.trim()}))),
   ]);

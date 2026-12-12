@@ -44,6 +44,17 @@ global.setTimeout = (callback, ms, ...args) => {
 };
 """)
 
+        # Seed a real short-lived readiness record using a local positive probe.
+        self.api_verified=False
+
+    def verify_api(self):
+        if not self.api_verified:
+            mock=self.root/"positive.cjs"
+            mock.write_text("global.fetch=async()=>({ok:true,status:200,text:async()=>JSON.stringify({type:'message',content:[{text:'ok'}]})});")
+            subprocess.run(self.cmd("coding")+["status","--args",'{"verify_new":true}'],
+                           env=dict(self.env,NODE_OPTIONS="--require="+str(mock)),capture_output=True,check=True)
+            self.api_verified=True
+
     def cmd(self, name):
         script = PLUGINS / f"{name}-bridge" / "scripts" / f"{name}-mcp-server.mjs"
         return ["node", "--require", str(self.hook), str(script)]
@@ -51,6 +62,7 @@ global.setTimeout = (callback, ms, ...args) => {
     def run_worker(self, name, mode, timeout=None, **env):
         args = dict(cwd=str(self.root), prompt="fixture")
         if name == "coding":
+            self.verify_api()
             args["provider"] = "glm"
         if timeout is not None:
             args["timeout_seconds"] = timeout

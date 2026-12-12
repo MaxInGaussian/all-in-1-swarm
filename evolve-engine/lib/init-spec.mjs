@@ -37,10 +37,16 @@ export const initSchema = {
   $schema:"https://json-schema.org/draft/2020-12/schema",
   ...object("requestId config preflight", {requestId:{...text,maxLength:200}, config, inputs,
     preflight:object("arms reviewers preflight", {preflight:digest,
-      arms:array(object("id provider family model principal role transport estimateMs estimateMoney maxMs maxMoney")),
-      reviewers:array(object("provider family model principal native transport estimateMs estimateMoney maxMs maxMoney")),
+      arms:array(object("id provider family model principal role transport estimateMs estimateMoney maxMs maxMoney", {state:{const:"READY"},billingPool:text,focusMetric:text})),
+      reviewers:array(object("provider family model principal native transport estimateMs estimateMoney maxMs maxMoney", {state:{const:"READY"},billingPool:text})),
     }),
   }),
+  allOf:[{
+    if:{properties:{config:{anyOf:["schema_version","version"].map(key=>({
+      required:[key],properties:{[key]:{const:3}}
+    }))}}},
+    then:{properties:{preflight:{properties:{arms:array({required:["state"]}),reviewers:array({required:["state"]})}}}}
+  }],
   anyOf:[{required:["inputs"]},{properties:{config:{required:["inputs"]}}}],
 };
 
@@ -56,7 +62,7 @@ export function example(mode) {
   const hidden={split:makeSplit("hidden")};
   const runner={argv:[path.resolve("/replace/isolated-evaluator")],executableHash:"0".repeat(64),assets:[],
     boundary:"isolated:replace",timeoutMs:10000,maxOutputBytes:65536,maxMemoryBytes:null};
-  const identity=family=>({provider:family,family,model:family+"-model",principal:family+"-principal",
+  const identity=family=>({state:"READY",provider:family,family,model:family+"-model",principal:family+"-principal",
     transport:"native",estimateMs:30000,maxMs:120000,estimateMoney:0,maxMoney:0});
   const arm={...identity("example"),role:"reflective_diff"};
   return {requestId:"init-"+randomBytes(12).toString("hex"),config:{schema_version:3,mode,goal:mode==="optimize"?"Reduce latency":"Discover a faster algorithm",

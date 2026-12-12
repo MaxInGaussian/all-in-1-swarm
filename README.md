@@ -81,7 +81,7 @@ and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credenti
 
 - **A genuinely heterogeneous team** — Codex, Claude, Grok (xAI/SuperGrok OAuth), Cursor Agent CLI (multi-model under one Cursor subscription), Devin CLI (SWE-family + frontier models under one Devin subscription), GLM, MiniMax, DeepSeek, Kimi, Qwen, MiMo, Hy4, OpenRouter, native Gemini, plus any custom gateway you add later.
 - **True parallelism** — every coding bee edits its own isolated `workspace: "share"` copy and reports over the live Swarm Message Board.
-- **Adversarial verification** — a *different model family* audits the diff and runs the real test suite before anything lands.
+- **Adversarial verification** — use an independent reviewer and run the real tests. Choose a different family when it adds value and is ready. Independent samples from one family are also valid.
 - **Specialized routing** — web search stays on Antigravity's native Google Search; raster images go to Codex `image_gen`.
 - **Graceful degradation & native `/swarm` fallback** — fresh preflight on every run skips unlogged-in OAuth or missing-key providers (never spawning broken workers), and falls back seamlessly to Antigravity's original native `/swarm` if zero external providers are ready.
 
@@ -116,7 +116,7 @@ Both skills use the zero-dependency `all-in-1-swarm-evolve` CLI on Node 20 or la
 | **Model Diversity** | Gemini family only | **15 built-in external providers (`codex` + 14 `coding-bridge` built-ins) + native Gemini + unlimited custom `<PREFIX>_*`** |
 | **Subscription Reuse** | Antigravity quota only | Reuses existing **ChatGPT Plus/Pro, Claude Pro/Max, Grok (xAI/SuperGrok), Cursor Agent CLI, Devin CLI, & CN/Global Coding Plans** |
 | **Auth & Official CLI Safety** | N/A | Invokes official local `codex`, `claude`, `grok` (`grok-build`), `cursor-agent` (`agent`), and `devin` CLIs directly — **no third-party OAuth reverse proxies, no token scraping** |
-| **Cross-Model Review** | Same model family reviews itself | **True cross-family adversarial `@verifier` fix loops** on real diffs + real test suites |
+| **Cross-Model Review** | Same model family reviews itself | **Independent `@verifier` fix loops**, cross-family when appropriate, on real diffs + real test suites |
 | **Specialized Routing** | One model for everything | Web search pinned to **Antigravity native Google Search**; raster image gen prioritized to **Codex `image_gen`** |
 | **Swarm Child-Worker MCP** | MCP blocked inside child workers | **Dual-mode MCP + `~/.local/bin/{codex-bridge,coding-bridge}` CLI shims** sidestep child-worker MCP restrictions transparently |
 | **Mobile IM Control** | Desktop CLI / IDE only | **Built-in Feishu (`lark-cli`) Mobile Bridge** — `/new`, `/resume` picker, iterative follow-ups & real-time color-coded Swarm Board Interactive Cards |
@@ -300,6 +300,8 @@ Antigravity Native Swarm Coordinator (your main model)
 
 **`claude --bare -p` isolation.** Only `api_key` providers run under `--bare`, which ignores your OS keychain, Claude OAuth session, global hooks, plugins, LSP, auto-memory, and `CLAUDE.md`. Per-child env injection sets `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, while deleting `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, and Bedrock/Vertex/Foundry flags. Bearer mode sets `ANTHROPIC_AUTH_TOKEN` and an empty `ANTHROPIC_API_KEY`. Bearer and Claude OAuth omit `--bare` and use strict MCP configuration and empty `--setting-sources`. Use an OS sandbox for untrusted code.
 
+API dispatch requires a fresh successful check. Use `coding-bridge status --args '{"verify_new":true}'` to authorize API probes. Empty CLI input skips new API probes. Include `state:"READY"` on every v3 arm and reviewer at each preflight. Preserve unsigned v3 snapshots for inspection and start a new run to continue work.
+
 Pipe `{"verify_new":false}` to `coding-bridge status` to skip new API probes. Use `--stdin` for delayed input. The doctor command defaults to offline checks. Only workspace reviews include non-ignored untracked file contents. Complete reviews split at file boundaries into up to 16 parts of 80,000 bytes each. Review the entire change locally if coverage is incomplete.
 
 **`grok -p` isolation (`grok-oauth`).** `coding-bridge` runs the official `grok` (`grok-build`) CLI directly as a local subprocess — zero third-party OAuth proxies — as `grok -p <prompt> --output-format json --cwd <PATH> [-m <MODEL>] [--reasoning-effort <LEVEL>]`, and resumes sessions with `-r <sessionId>`. The bridge deletes `XAI_API_KEY` and `GROK_API_KEY` from the subprocess environment, so authentication always comes from the CLI's own `~/.grok/auth.json` (`grok login`) and never falls back to API-key billing. `--disable-web-search` is passed by default in every mode (web search stays on native Antigravity). For `readonly` and `review`, `grok` additionally runs with `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` — OS-level Seatbelt/Landlock read-only filesystem confinement plus a network block and a read/search/list tool allowlist — and because terminal access is off in that mode, the bridge supplies the requested git diff inline for reviews (untracked files are included for workspace reviews).
@@ -364,7 +366,7 @@ all-in-1-swarm-feishu start    # listen for Feishu IM events & stream Swarm card
 
 **Live Swarm Cards**
 
-These detailed cards are for direct messages. Group updates show progress and scores. They withhold workspace names, task text, worker posts, approval details, final responses and overflow messages. File paths appear only when someone requests an apply preview.
+Start Evolve and Optimize interviews by direct message. These detailed cards are for direct messages. Group updates show progress and scores. They withhold workspace names, task text, worker posts, approval details, final responses and overflow messages. File paths appear only when someone requests an apply preview.
 
 - **Live Dashboard Card** — patched in place (coalesced throttle + hash-skip + 24 KB UTF-8 envelope cap) showing goal, status color, elapsed time, worker roster, and latest board snippet.
 - **Per-Worker Board Cards** — color-coded by provider/role (`codex`, `claude`, `grok`, `glm`, `minimax`, `verifier`, etc.) and threaded under your task message (`FEISHU_STREAM_BRIEFS=compact` streams `[done]`, approvals, `@verifier`, blockers, errors & questions while keeping routine briefs on the dashboard).

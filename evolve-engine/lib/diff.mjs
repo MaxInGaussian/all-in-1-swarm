@@ -14,7 +14,8 @@ export function lines(bytes) {
 }
 
 /** Bounded Myers search with a linear replacement fallback. Positions are consumed baseline/result lines. */
-export function editScript(before, after) {
+export function editScript(before, after, version = 3) {
+  if (version < 3) return legacyScript(before, after);
   const a = lines(before);
   const b = lines(after);
   const prefix = [];
@@ -62,6 +63,42 @@ export function editScript(before, after) {
   while(i<a.length) emit(" ");
   return prefix;
 }
+/** LCS with deterministic deletion ties. Positions are consumed baseline/result lines. */
+function legacyScript(before, after) {
+  const a = lines(before);
+  const b = lines(after);
+  const width = b.length + 1;
+  const prefix = [];
+  let begin = 0;
+  while (begin < a.length && begin < b.length && a[begin].equals(b[begin])) {
+    prefix.push({ sign: " ", bytes: a[begin], old: begin, next: begin });
+    begin++;
+  }
+  const height = a.length - begin + 1;
+  const stride = width - begin;
+  requireThat(height * stride <= 32_000_000, "DIFF_COMPLEXITY_LIMIT");
+  const table = new Uint32Array(height * stride);
+  const index = (i, j) => (i - begin) * stride + j - begin;
+  for (let i = a.length - 1; i >= begin; i--) {
+    for (let j = b.length - 1; j >= begin; j--) {
+      table[index(i, j)] = a[i].equals(b[j]) ? 1 + table[index(i + 1, j + 1)] :
+        Math.max(table[index(i + 1, j)], table[index(i, j + 1)]);
+    }
+  }
+  let i = begin;
+  let j = begin;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i].equals(b[j])) {
+      prefix.push({ sign: " ", bytes: a[i], old: i++, next: j++ });
+    } else if (i < a.length && (j === b.length || table[index(i + 1, j)] >= table[index(i, j + 1)])) {
+      prefix.push({ sign: "-", bytes: a[i], old: i++, next: j });
+    } else {
+      prefix.push({ sign: "+", bytes: b[j], old: i, next: j++ });
+    }
+  }
+  return prefix;
+}
+
 export const edits = script => script.filter(row => row.sign !== " ");
 export const changedBytes = script => edits(script).reduce((sum, row) => sum + row.bytes.length, 0);
 

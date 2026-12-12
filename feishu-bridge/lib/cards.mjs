@@ -324,8 +324,8 @@ function buildEvolvePipelinePanel(evolve, { status = "running", nowMs = Date.now
       : `Round ${(evolve.round ?? evolve.completedRounds ?? 0) + 1}`;
 
   const hasBaseline = Boolean(evolve.baseline?.admitted);
-  const current=scoreOf(evolve,evolve.best) ?? 0;
-  const scoreBadge=hasBaseline ? " · Best **"+(evolve.best?.tag || "C0")+"** "+(evolve.metric ?? "")+
+  const current=scoreOf(evolve,evolve.best);
+  const scoreBadge=evolve.inspectOnly ? " · Inspect-only" : hasBaseline && current==null ? " · Best unavailable" : hasBaseline ? " · Best **"+(evolve.best?.tag || "C0")+"** "+(evolve.metric ?? "")+
     " "+scaled(current,evolve.scoreCoord)+" ("+scaled(current-(scoreOf(evolve,evolve.baseline) ?? 0),evolve.scoreCoord,true)+")" : "";
 
   const headerTitle = `🧬 **${modeLabel} Pipeline** · ${roundLabel} (\`${runShort}\`)${scoreBadge}`;
@@ -683,7 +683,8 @@ export function buildFinalCardWithMeta({
   if(group) {
     title="Swarm session";
     cwd="";
-    response="Turn ended. Review the full response locally.";
+    response=status==="waiting_input" ? "Private input required. Start a new interview by direct message to the bot." :
+      "Turn ended. Review the full response locally.";
     error=error ? "Check the local session for details." : "";
     usage=null;
   }
@@ -740,6 +741,7 @@ export function buildFinalCardWithMeta({
     elements.push({
       tag: "markdown",
       content:
+        group && status==="waiting_input" ? "Keep interview answers out of the group." :
         status === "waiting_input"
           ? `Reply in plain text to continue \`${shortId}\` · \`/status\` details · \`/stop\` abort`
           : status === "timeout"
@@ -959,7 +961,9 @@ export function buildHelpCard({ allowWorkspaces = false, maxCardBytes = DEFAULT_
 function scoreOf(snap,item) {
   return snap.metric && snap.metric===snap.endpoint ? item?.endpointScore ?? item?.scalar : item?.scalar;
 }
+const difference=(a,b)=>Number.isFinite(a) && Number.isFinite(b) ? a-b : null;
 function scaled(q,coord,delta=false) {
+  if(!Number.isFinite(q)) return "unavailable";
   const low=Number(coord?.low), high=Number(coord?.high);
   if(!Number.isFinite(low+high) || high<=low) return delta?formatEvolveDelta(q):formatEvolveScore(q);
   const min=coord.direction==="min";
@@ -1091,11 +1095,11 @@ function evolveCmdPrefix(mode) {
 
 function formatBudgetLine(usage = {}, limits = {}, budgetPct = 0) {
   const parts = [];
-  if (limits.money || usage.money) parts.push("Money "+usage.money+"/"+limits.money+" "+limits.currency);
-  if (limits.evalCalls > 0) parts.push(`Evals ${usage.evalCalls || 0}/${limits.evalCalls}`);
-  if (limits.dispatches > 0) parts.push(`Dispatches ${usage.dispatches || 0}/${limits.dispatches}`);
+  if (limits.money || usage.money) parts.push("Money "+(usage.money ?? "unavailable")+"/"+(limits.money ?? "unavailable")+" "+(limits.currency ?? ""));
+  if (limits.evalCalls > 0) parts.push(`Evals ${usage.evalCalls ?? "unavailable"}/${limits.evalCalls}`);
+  if (limits.dispatches > 0) parts.push(`Dispatches ${usage.dispatches ?? "unavailable"}/${limits.dispatches}`);
   if (limits.activeMs > 0) {
-    parts.push(`Time ${formatDuration((usage.activeMs || 0) / 1000)}/${formatDuration(limits.activeMs / 1000)}`);
+    parts.push(`Time ${usage.activeMs==null ? "unavailable" : formatDuration(usage.activeMs / 1000)}/${formatDuration(limits.activeMs / 1000)}`);
   }
   if (budgetPct > 0) parts.push(`${budgetPct}%`);
   return parts.join(" · ") || "Budget active";
@@ -1139,6 +1143,7 @@ export function buildEvolveStartCard(snap, { maxCardBytes = DEFAULT_MAX_CARD_BYT
     {
       tag: "markdown",
       content:
+        (snap.best?.scalar===null ? "Best unavailable\n" : "")+
         `**Baseline Frozen (C0):** **${baseScore}**${endpointLine}${baseObjLine}\n` +
         `**Fidelity:** \`${snap.tier || "deterministic"}\` · **Limits:** ${snap.maxRounds || 0} rounds / ${snap.maxAttempts || 0} attempts\n` +
         `**Budget:** ${formatBudgetLine(snap.usage, snap.limits, snap.budgetPct)}`,
@@ -1153,7 +1158,7 @@ export function buildEvolveStartCard(snap, { maxCardBytes = DEFAULT_MAX_CARD_BYT
   const card = makeCard({
     header: makeHeader({
       title: `🧬 ${modeUpper === "OPTIMIZE" ? "Optimize" : "Evolve"} Baseline Frozen`,
-      subtitle: `📁 ${snap.repoLabel || "repo"} · Run ${truncateUtf8(snap.runId, 24)}`,
+      subtitle: (snap.inspectOnly ? "Inspect-only · " : "")+`📁 ${snap.repoLabel || "repo"} · Run ${truncateUtf8(snap.runId, 24)}`,
       template: "wathet",
       tags,
     }),
@@ -1174,10 +1179,10 @@ export function buildEvolveRoundCard(
   const maxRounds = snap.maxRounds || 0;
 
   const baseScore = scoreOf(snap,snap.baseline) ?? 0;
-  const prevBest = latest?.prevBest ?? baseScore;
-  const curBest = latest?.best ?? scoreOf(snap,snap.best) ?? baseScore;
-  const deltaPrev = curBest - prevBest;
-  const deltaBase = curBest - baseScore;
+  const prevBest = latest && "prevBest" in latest ? latest.prevBest : baseScore;
+  const curBest = latest && "best" in latest ? latest.best : scoreOf(snap,snap.best);
+  const deltaPrev = difference(curBest,prevBest);
+  const deltaBase = difference(curBest,baseScore);
 
   const improved = Boolean(latest?.material) || deltaPrev > 0;
   const hasSplitOrVeto = Boolean(latest?.split) || (latest?.vetoedCount || 0) > 0;
@@ -1203,7 +1208,7 @@ export function buildEvolveRoundCard(
     ];
     if (showEndpoint) {
       kpiLines.push(
-        `**Endpoint (\`${snap.endpoint}\`):** ${scaled(snap.baseline?.endpointScore ?? 0,snap.endpointCoord)} → **${scaled(snap.best?.endpointScore ?? 0,snap.endpointCoord)}** (${scaled((snap.best?.endpointScore ?? 0) - (snap.baseline?.endpointScore ?? 0),snap.endpointCoord,true)})`
+        `**Endpoint (\`${snap.endpoint}\`):** ${scaled(snap.baseline?.endpointScore ?? 0,snap.endpointCoord)} → **${scaled(snap.best?.endpointScore,snap.endpointCoord)}** (${scaled(difference(snap.best?.endpointScore,snap.baseline?.endpointScore),snap.endpointCoord,true)})`
       );
     }
     if (Array.isArray(snap.best?.objectives) && snap.best.objectives.length > 1) {
@@ -1280,7 +1285,7 @@ export function buildEvolveRoundCard(
     return makeCard({
       header: makeHeader({
         title: `📈 Round ${roundNum}/${maxRounds || "?"} · ${scaled(curBest,snap.scoreCoord)} (${scaled(deltaBase,snap.scoreCoord,true)})`,
-        subtitle: `📁 ${snap.repoLabel || "repo"} · Run ${truncateUtf8(snap.runId, 24)} · ${snap.phase}`,
+        subtitle: (snap.inspectOnly ? "Inspect-only · " : "")+`📁 ${snap.repoLabel || "repo"} · Run ${truncateUtf8(snap.runId, 24)} · ${snap.phase}`,
         template,
         tags,
       }),
@@ -1345,13 +1350,13 @@ export function buildEvolveAlertCard(
     body =
       `Run \`${snap.runId}\` has consumed **${snap.budgetPct || 80}%** of its configured budget.\n` +
       `${formatBudgetLine(snap.usage, snap.limits, snap.budgetPct)}\n` +
-      `Current Best: **${scaled(scoreOf(snap,snap.best) ?? 0,snap.scoreCoord)}** (${scaled((scoreOf(snap,snap.best) ?? 0) - (scoreOf(snap,snap.baseline) ?? 0),snap.scoreCoord,true)} vs baseline).`;
+      `Current Best: **${scaled(scoreOf(snap,snap.best),snap.scoreCoord)}** (${scaled(difference(scoreOf(snap,snap.best),scoreOf(snap,snap.baseline)),snap.scoreCoord,true)} vs baseline).`;
     hint = `Let it finalize naturally or pause with \`${cmd} stop --run ${snap.runId}\`.`;
   }
 
   return buildNoticeCard({
     title,
-    subtitle: `📁 ${snap.repoLabel || "repo"} · Round ${snap.completedRounds || 0}/${snap.maxRounds || "?"}`,
+    subtitle: (snap.inspectOnly ? "Inspect-only · " : "")+`📁 ${snap.repoLabel || "repo"} · Round ${snap.completedRounds || 0}/${snap.maxRounds || "?"}`,
     template: "orange",
     body,
     hint,
@@ -1391,8 +1396,8 @@ export function buildEvolveSummaryCardWithMeta(
   ];
 
   const baseScore = scoreOf(snap,snap.baseline) ?? 0;
-  const finalScore = finalist ? scoreOf(snap,finalist) : scoreOf(snap,snap.best) ?? baseScore;
-  const deltaScore = finalScore - baseScore;
+  const finalScore = finalist ? scoreOf(snap,finalist) : scoreOf(snap,snap.best);
+  const deltaScore = difference(finalScore,baseScore);
   const showEndpoint = snap.endpoint && snap.endpoint !== (snap.metric ?? snap.combinedId);
 
   const buildTier = ({ maxPaths, includeRounds, includeLessons, maxHypBytes, maxGoalBytes }) => {
@@ -1409,9 +1414,9 @@ export function buildEvolveSummaryCardWithMeta(
     );
     if (showEndpoint) {
       const epBase = snap.baseline?.endpointScore ?? 0;
-      const epFinal = finalist ? finalist.endpointScore : snap.best?.endpointScore ?? epBase;
+      const epFinal = finalist ? finalist.endpointScore : snap.best?.endpointScore;
       kpiLines.push(
-        `**Endpoint (\`${snap.endpoint}\`):** ${scaled(epBase,snap.endpointCoord)} → **${scaled(epFinal,snap.endpointCoord)}** (${scaled(epFinal - epBase,snap.endpointCoord,true)})`
+        `**Endpoint (\`${snap.endpoint}\`):** ${scaled(epBase,snap.endpointCoord)} → **${scaled(epFinal,snap.endpointCoord)}** (${scaled(difference(epFinal,epBase),snap.endpointCoord,true)})`
       );
     }
     if (snap.reason) {
@@ -1515,7 +1520,7 @@ export function buildEvolveSummaryCardWithMeta(
     const card = makeCard({
       header: makeHeader({
         title: `${style.emoji} ${modeUpper === "OPTIMIZE" ? "Optimize" : "Evolve"} ${style.label}`,
-        subtitle: `📁 ${snap.repoLabel || "repo"} · Run ${truncateUtf8(snap.runId, 24)}`,
+        subtitle: (snap.inspectOnly ? "Inspect-only · " : "")+`📁 ${snap.repoLabel || "repo"} · Run ${truncateUtf8(snap.runId, 24)}`,
         template: style.template,
         tags,
       }),
@@ -1552,17 +1557,17 @@ export function buildEvolveSummaryCard(snap, opts) {
 
 export function buildEvolveRunPickerCard(
   runs = [],
-  { mode = "evolve", action = "status", maxCardBytes = DEFAULT_MAX_CARD_BYTES } = {}
+  { mode = "evolve", action = "status", tail, maxCardBytes = DEFAULT_MAX_CARD_BYTES } = {}
 ) {
   const cmd = evolveCmdPrefix(mode);
   const shown = runs.slice(0, 8);
   const lines = shown.map((r, i) => {
     const rCmd = evolveCmdPrefix(r.mode || mode);
-    const delta=scaled((scoreOf(r,r.best) ?? 0)-(scoreOf(r,r.baseline) ?? 0),r.scoreCoord,true);
+    const delta=scaled(difference(scoreOf(r,r.best),scoreOf(r,r.baseline)),r.scoreCoord,true);
     return (
       `**${i + 1}.** \`${r.runId}\` · **${r.phase}** · R${r.completedRounds || 0}/${r.maxRounds || "?"} · ` +
-      `${scaled(scoreOf(r,r.best) ?? 0,r.scoreCoord)} (${delta})\n` +
-      `   \`${rCmd} ${action} --run ${r.runId}\``
+      `${scaled(scoreOf(r,r.best),r.scoreCoord)} (${delta})\n` +
+      `   \`${rCmd} ${action} --run ${r.runId}${action==="log" && tail ? " --tail "+tail : ""}\``
     );
   });
   if (runs.length > shown.length) {
@@ -1580,7 +1585,13 @@ export function buildEvolveRunPickerCard(
 }
 
 export function evolutionDetail(snap, command, tail = 5) {
+  const body=detail(snap,command,tail);
+  return snap.warning ? snap.warning+"\n"+body : body;
+}
+
+function detail(snap,command,tail) {
   const p = snap.projection;
+  if (command==="log" && !Array.isArray(p?.events)) return "Event log unavailable for this run";
   if (command === "log") return (p?.events ?? []).slice(-tail)
     .map(e => ["R"+(e.round+1),e.event,e.ticket?.slice(0,8),e.seat!=null?"seat "+e.seat:null,e.verdict,e.status,e.reason].filter(Boolean).join(" · ")).join("\n") || "No committed events";
   if (command === "why") {
@@ -1594,11 +1605,11 @@ export function evolutionDetail(snap, command, tail = 5) {
       .filter(Boolean).join(" · ");
   }
   if (command === "budget") return ["evalCalls","dispatches","activeMs","money"].map(k =>
-    k+"  "+(snap.usage[k] ?? 0)+" used + "+(p?.reserved[k] ?? 0)+" reserved / "+snap.limits[k]+(k==="money"?" "+snap.limits.currency:""))
+    k+"  "+(snap.usage?.[k] ?? "unavailable")+" used + "+(p?.reserved?.[k] ?? "unavailable")+" reserved / "+(snap.limits?.[k] ?? "unavailable")+(k==="money"?" "+(snap.limits?.currency ?? ""):""))
     .concat(...["byProvider","byBillingPool"].map(group=>Object.entries(p?.[group] ?? {})
       .map(([key,row])=>group+" "+key+" · "+row.money+" "+snap.limits.currency+" · "+row.dispatches+" dispatches"))).join("\n");
   return [snap.phase, "Round "+snap.round, (snap.best.tag ?? "")+" "+snap.endpoint+" "+scaled(snap.best.endpointScore,snap.endpointCoord),
-    "HV "+formatEvolveScore(snap.best.hv), "Admitted "+snap.totalAdmitted, "Vetoed "+snap.totalVetoed].join("\n");
+    "HV "+(snap.best.hv==null ? "unavailable" : formatEvolveScore(snap.best.hv)), "Admitted "+(snap.totalAdmitted ?? "unavailable"), "Vetoed "+(snap.totalVetoed ?? "unavailable")].join("\n");
 }
 
 // Group updates carry labels and scores. Only an explicit apply preview may

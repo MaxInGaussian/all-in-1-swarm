@@ -32,24 +32,48 @@ function shim(name,entry,env) {
     "exec "+quote(process.execPath)+" "+quote(entry)+cli+' "$@"',""].join("\n");
 }
 
+function realDirectory(dir,create=false) {
+  if(create && !stat(dir)) fs.mkdirSync(dir,{mode:0o700});
+  if(!stat(dir)?.isDirectory()) throw Error("Unsafe install directory "+dir);
+}
+
+function validateParents(root,file) {
+  let dir=root;
+  for(const segment of path.relative(root,path.dirname(file)).split(path.sep).filter(Boolean)) {
+    dir=join(dir,segment);
+    realDirectory(dir);
+  }
+}
+
 function check(command,args) {
-  const result=spawnSync(command,args,{stdio:"inherit",shell:windows && /\.cmd$/i.test(command)});
-  if(result.status!==0) throw Error("Validation failed for "+args.at(-1));
+  const result=spawnSync(command,args,{stdio:args.includes("--help")?"pipe":"inherit",timeout:15000,shell:windows && /\.cmd$/i.test(command)});
+  if(result.status!==0) throw Error("Validation failed for "+args.join(" ")+" "+(result.error?.message ?? result.stderr?.toString().slice(0,500) ?? ""));
 }
 
 // Stage on the destination volumes. A manual symlink is renamed as a
 // directory entry. No writer ever opens its target for modification.
-export function deploy({home,base,source,refresh=false}) {
+export function deploy({home,base,source,refresh=false,publishSource=false,prepare}) {
   const config=join(home,".gemini","config"), bin=join(home,".local","bin");
-  for(const dir of [config,bin,join(config,"plugins"),join(config,"skills")]) {
-    fs.mkdirSync(dir,{recursive:true});
-    if(!stat(dir).isDirectory()) throw Error("Unsafe install directory "+dir);
+  const live=publishSource ? join(base,"source") : source;
+  if(publishSource) {
+    if(path.dirname(source)!==base || !/^\.(source|swarm)-[a-zA-Z0-9]+$/.test(path.basename(source)) ||
+        !stat(source)?.isDirectory() || stat(live)?.isSymbolicLink()) throw Error("Unsafe staged source");
   }
+  for(const dir of [join(home,".gemini"),config,join(home,".local"),bin,join(config,"plugins"),join(config,"skills")])
+    realDirectory(dir,!refresh);
+  if(refresh) for(const rel of Object.values(routes)) validateParents(config,join(config,rel));
   const stage=fs.mkdtempSync(join(config,".stage-")), scripts=fs.mkdtempSync(join(bin,".stage-"));
   const suffix=".previous-"+randomUUID(), changes=[], done=[];
+  const temporary=[stage,scripts];
+  const scratch=parent=>{
+    const dir=fs.mkdtempSync(join(parent,".stage-"));
+    temporary.push(dir);
+    return dir;
+  };
   const tools=Object.fromEntries(Object.entries(pins).map(([key,name])=>[key,
     (!refresh && process.env[key]) || resolveTool(name) || (key==="CURSOR_BIN" && resolveTool("agent")) || ""]));
   try {
+    if(publishSource) changes.push([source,live]);
     if(!refresh) {
       for(const name of ["plugins/codex-bridge","plugins/coding-bridge","evolve-engine","feishu-bridge"]) {
         const dest=join(stage,name);
@@ -69,7 +93,7 @@ export function deploy({home,base,source,refresh=false}) {
       for(const name of ["all-in-1-swarm","all-in-1-swarm-evolve","all-in-1-swarm-optimize"]) {
         const src=join(source,"skills",name), dest=join(stage,name);
         fs.accessSync(join(src,"SKILL.md"));
-        fs.symlinkSync(src,dest,windows?"junction":"dir");
+        fs.symlinkSync(join(live,"skills",name),dest,windows?"junction":"dir");
         changes.push([dest,join(config,"skills",name)]);
       }
     }
@@ -79,6 +103,7 @@ export function deploy({home,base,source,refresh=false}) {
     for(const [name,key] of [["codex-bridge","codex"],["coding-bridge","models"]]) {
       const rel=join("plugins",name,"mcp_config.json");
       const input=join(refresh?config:stage,rel);
+      validateParents(refresh?config:stage,input);
       if(!stat(input)?.isFile()) throw Error("Unsafe plugin configuration "+input);
       const data=JSON.parse(fs.readFileSync(input));
       const server=data.mcpServers[key];
@@ -99,6 +124,7 @@ export function deploy({home,base,source,refresh=false}) {
     }
     for(const [name,rel] of Object.entries(routes)) {
       const entry=join(refresh?config:stage,rel);
+      validateParents(refresh?config:stage,entry);
       if(!stat(entry)?.isFile()) throw Error("Unsafe entrypoint "+entry);
       check(process.execPath,["--check",entry]);
       if(!refresh) fs.chmodSync(entry,0o755);
@@ -109,7 +135,25 @@ export function deploy({home,base,source,refresh=false}) {
     }
     for(const name of Object.keys(routes))
       check(process.execPath,[join(refresh?config:stage,routes[name]),"--help"]);
-    for(const [src,target] of changes) {
+    if(!refresh) {
+      const credentials=join(home,".config");
+      realDirectory(credentials,true);
+      for(const name of ["coding-bridge.env","feishu-bridge.env"]) {
+        const target=join(credentials,name);
+        if(stat(target)) {
+          if(!stat(target).isFile()) throw Error("Unsafe credential path "+target);
+          continue;
+        }
+        const file=join(scratch(credentials),name);
+        fs.copyFileSync(join(source,name+".example"),file,fs.constants.COPYFILE_EXCL);
+        fs.chmodSync(file,0o600);
+        changes.push([file,target,true]);
+      }
+      prepare?.(changes,scratch);
+    }
+    for(const [src,target,createOnly] of changes) {
+      if(target.startsWith(config+path.sep)) validateParents(config,target);
+      if(createOnly && stat(target)) throw Error("Concurrent installation at "+target);
       const backup=stat(target)?target+suffix:null;
       if(backup) fs.renameSync(target,backup);
       done.push({src,target,backup});
@@ -122,8 +166,16 @@ export function deploy({home,base,source,refresh=false}) {
     }
     throw error;
   } finally {
-    for(const dir of [stage,scripts]) fs.rmSync(dir,{recursive:true,force:true});
+    for(const dir of temporary.reverse()) fs.rmSync(dir,{recursive:true,force:true});
   }
+}
+
+function verifyPin(key,value) {
+  if(!path.isAbsolute(value)) throw Error("Invalid "+key+" path");
+  fs.accessSync(value,fs.constants.X_OK);
+  if(!fs.statSync(value).isFile()) throw Error("Invalid executable "+value);
+  const current=pins[key] && resolveTool(pins[key]);
+  if(current && fs.realpathSync(current)!==fs.realpathSync(value)) throw Error("stale "+key+" "+value);
 }
 
 export function diagnose(home) {
@@ -132,10 +184,13 @@ export function diagnose(home) {
     const file=join(home,".local","bin",name+(windows?".cmd":""));
     try {
       const entry=join(config,rel);
+      validateParents(home,entry);
+      validateParents(home,file);
+      if(!stat(file)?.isFile() || !stat(entry)?.isFile()) throw Error("Missing launcher or entrypoint");
       fs.accessSync(file,windows?fs.constants.R_OK:fs.constants.X_OK);
       const content=fs.readFileSync(file,"utf8");
       if(!content.includes(entry) || !content.includes(process.execPath)) throw Error("stale shim");
-      check(process.execPath,["--check",entry]);
+      check(process.execPath,[entry,"--help"]);
       if(!windows) check("bash",["-n",file]);
       if(name.endsWith("-bridge")) {
         const data=JSON.parse(fs.readFileSync(join(config,"plugins",name,"mcp_config.json")));
@@ -143,10 +198,20 @@ export function diagnose(home) {
         if(server.command!==process.execPath) throw Error("stale Node command");
         for(const [key,value] of Object.entries(server.env??{})) if(key.endsWith("_BIN")) {
           if(!content.includes(value)) throw Error("stale "+key);
-          fs.accessSync(value,fs.constants.X_OK);
+          verifyPin(key,value);
+        }
+      }
+      if(name==="all-in-1-swarm-feishu") {
+        for(const key of ["FEISHU_DEFAULT_AGY_BIN","FEISHU_DEFAULT_LARK_BIN"]) {
+          const marker=(windows ? 'set "' : 'export ')+key+"=";
+          const line=content.split(/\r?\n/).find(x=>x.includes(marker));
+          if(!line) throw Error("Missing "+key);
+          const encoded=line.slice(line.indexOf(marker)+marker.length,-1);
+          const value=windows ? encoded.replaceAll("%%","%") : encoded.slice(1).replaceAll("'\\''","'");
+          if(value!==pins[key]) verifyPin(key,value);
         }
       }
       console.log(name,"ok");
-    } catch(error) {console.error(name,error.message);process.exitCode=1;}
+    } catch(error) {console.error(name,error.message,"Run all-in-1-swarm refresh-binaries for stale paths or reinstall for missing modules.");process.exitCode=1;}
   }
 }

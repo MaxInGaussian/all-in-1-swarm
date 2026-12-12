@@ -59,15 +59,13 @@ export function candidateIndices(state) {
   const map = new Map();
   const baseline = state?.archive?.baseline;
   if (baseline) map.set(baseline, 0);
-  const ordered = Object.values(state?.tickets ?? {}).sort((a, b) => a.ordinal - b.ordinal);
-  let next = Object.keys(state?.tickets ?? {}).length + 1;
-  for (const ticket of ordered) {
-    if (ticket.artifact && !map.has(ticket.artifact)) {
-      map.set(ticket.artifact, (state.tickets[state.history?.[ticket.artifact]?.ticket]?.ordinal ?? ticket.ordinal) + 1);
-    }
+  for (const [id,record] of Object.entries(state?.history ?? {})) {
+    const ordinal=state.tickets?.[record.ticket]?.ordinal;
+    if(!map.has(id) && Number.isInteger(ordinal)) map.set(id,ordinal+1);
   }
-  for (const id of Object.keys(state?.history ?? {}).sort(compare)) {
-    if (!map.has(id)) map.set(id, next++);
+  for (const ticket of Object.values(state?.tickets ?? {}).sort((a,b)=>a.ordinal-b.ordinal)) {
+    for(const id of [ticket.original,ticket.artifact])
+      if(id && !map.has(id)) map.set(id,ticket.ordinal+1);
   }
   return map;
 }
@@ -367,11 +365,11 @@ function formatEventLines(entry) {
   return lines;
 }
 
-export function buildScoreSummary(config, state, candidate, parent = null, stages = null, previous = null) {
+export function buildScoreSummary(config, state, candidate, parent = null, stages = null, previous = undefined) {
   const cId = combinedId(config);
   const cCoord = coordMap(config).get(cId);
   const baseline = state.history?.[state.archive?.baseline];
-  const prevBest = previous ?? progress(state.archive, state.history, config).best;
+  const prevBest = previous===undefined ? progress(state.archive, state.history, config).best : previous;
 
   const bestId=config.version>=3 ? config.release.endpoint : cId;
   const score=x=>x?.vector?.[bestId] ?? (bestId===cId ? x?.scalar : null) ?? null;
@@ -383,7 +381,7 @@ export function buildScoreSummary(config, state, candidate, parent = null, stage
   const mbDelta = mbBefore !== null && mbAfter !== null ? mbAfter - mbBefore : null;
 
   const deltaParent = valScalar !== null && parentScalar !== null ? valScalar - parentScalar : null;
-  const deltaBest = valScalar !== null ? valScalar - prevBest : null;
+  const deltaBest = valScalar !== null && prevBest!=null ? valScalar - prevBest : null;
   const deltaBase = valScalar !== null && baseScalar !== null ? valScalar - baseScalar : null;
 
   return {

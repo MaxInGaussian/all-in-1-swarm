@@ -28,6 +28,7 @@ export async function checkClaudeOAuthStatus(claudeBin) {
       api_provider: parsed.apiProvider || null,
       subscription_type: parsed.subscriptionType || null,
       email: parsed.email || null,
+      account_id: parsed.accountId ?? parsed.account_id ?? parsed.userId ?? null,
       login_expires_at: parsed.loginExpiresAt || null,
     };
   } catch {

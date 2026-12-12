@@ -3,6 +3,8 @@ set -euo pipefail
 
 DATA_DIR="${ALL_IN_1_SWARM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/all-in-1-swarm}"
 [[ "$DATA_DIR" == /* ]] || DATA_DIR="$PWD/$DATA_DIR"
+INSTALL_ACTION=install
+REPO_DIR=""
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 SCRIPT_DIR=""
 if [[ -n "${SCRIPT_SOURCE}" && "${SCRIPT_SOURCE}" != bash && "${SCRIPT_SOURCE}" != - && -f "${SCRIPT_SOURCE}" ]]; then
@@ -31,16 +33,16 @@ else
       exit 1
     }
     WORKTREE_STATUS="$(git -C "${INSTALL_DIR}" status --porcelain)"
-    if [[ -z "${WORKTREE_STATUS}" ]]; then
-      git -C "${INSTALL_DIR}" fetch --depth 1 -- origin "${REPO_REF}"
-      git -C "$INSTALL_DIR" cat-file -e FETCH_HEAD:evolve-engine/lib/machine.mjs
-      git -C "$INSTALL_DIR" checkout --detach FETCH_HEAD
-    else
-      echo "Warning: ${INSTALL_DIR} has local changes. Using this checkout as-is." >&2
+    if [[ -n "${WORKTREE_STATUS}" ]]; then
+      echo "Warning: $INSTALL_DIR has local changes. Using this checkout as-is." >&2
+      REPO_DIR="$INSTALL_DIR"
     fi
-  else
-    mkdir -p "$(dirname "${INSTALL_DIR}")"
-    [[ ! -e "$INSTALL_DIR" ]] || { echo "Refusing existing source directory" >&2; exit 1; }
+  elif [[ -e "$INSTALL_DIR" ]]; then
+    echo "Refusing existing source directory" >&2
+    exit 1
+  fi
+  if [[ -z "${REPO_DIR:-}" ]]; then
+    mkdir -p "$DATA_DIR"
     stage="$(mktemp -d "$DATA_DIR/.source-XXXXXXXX")"
     trap 'if [[ -d "$stage" && ! -L "$stage" ]]; then rm -rf -- "$stage"; fi' EXIT
     git clone --no-checkout --depth 1 -- "$REPO_URL" "$stage"
@@ -48,11 +50,9 @@ else
     git -C "$stage" checkout --detach FETCH_HEAD
     [[ -f "$stage/evolve-engine/lib/machine.mjs" ]] || exit 1
     git -C "$stage" rev-parse --verify 'HEAD^{commit}' >/dev/null
-    [[ ! -e "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]] || exit 1
-    mv "$stage" "$INSTALL_DIR"
-    trap - EXIT
+    INSTALL_ACTION=install-source
+    REPO_DIR="$stage"
   fi
-  REPO_DIR="${INSTALL_DIR}"
 fi
 
 AGY_CONFIG_DIR="${HOME}/.gemini/config"
@@ -173,55 +173,11 @@ echo "    cursor:   ${CURSOR_BIN:-not found}"
 echo "    devin:    ${DEVIN_BIN:-not found}"
 echo "    lark-cli: ${LARK_BIN:-not found (optional — required for Feishu mobile bridge)}"
 
-mkdir -p "${PLUGINS_DIR}" "${SKILLS_DIR}"
-if [[ ! -d "${HOME}/.config" ]]; then
-  mkdir -m 700 -p "${HOME}/.config"
-fi
-
-# 5. Initialize ~/.config/coding-bridge.env (never overwrite existing keys)
-if [[ -L "$ENV_FILE" ]]; then exit 1
-elif [[ -f "${ENV_FILE}" ]]; then
-  chmod 600 "${ENV_FILE}"
-  echo "==> Kept existing ${ENV_FILE} (mode 0600)."
-elif [[ -e "${ENV_FILE}" || -L "${ENV_FILE}" ]]; then
-  echo "Error: Expected a regular credentials file at ${ENV_FILE}." >&2
-  exit 1
-else
-  (
-    umask 077
-    set -o noclobber
-    cat < "${REPO_DIR}/coding-bridge.env.example" > "${ENV_FILE}"
-  )
-  chmod 600 "${ENV_FILE}"
-  echo "==> Created ${ENV_FILE} (mode 0600). Edit it to add your API keys."
-fi
-
-# 5b. Initialize ~/.config/feishu-bridge.env (never overwrite existing config or follow symlinks)
-if [[ -f "${REPO_DIR}/feishu-bridge.env.example" ]]; then
-  if [[ -L "${FEISHU_ENV_FILE}" ]]; then
-    echo "Error: Expected a regular config file at ${FEISHU_ENV_FILE}, found symlink." >&2
-    exit 1
-  elif [[ -f "${FEISHU_ENV_FILE}" ]]; then
-    chmod 600 "${FEISHU_ENV_FILE}"
-    echo "==> Kept existing ${FEISHU_ENV_FILE} (mode 0600)."
-  elif [[ -e "${FEISHU_ENV_FILE}" ]]; then
-    echo "Error: Expected a regular config file at ${FEISHU_ENV_FILE}." >&2
-    exit 1
-  else
-    (
-      umask 077
-      set -o noclobber
-      cat < "${REPO_DIR}/feishu-bridge.env.example" > "${FEISHU_ENV_FILE}"
-    )
-    chmod 600 "${FEISHU_ENV_FILE}"
-    echo "==> Created ${FEISHU_ENV_FILE} (mode 0600). Edit it to enable Feishu mobile control."
-  fi
-fi
-
 # The shared installer validates staged plugins, entrypoints and shims before publication.
 export CODEX_BIN CLAUDE_BIN GROK_BIN CURSOR_BIN DEVIN_BIN
 FEISHU_DEFAULT_AGY_BIN="$AGY_BIN" FEISHU_DEFAULT_LARK_BIN="$LARK_BIN" \
-  ALL_IN_1_SWARM_DIR="$DATA_DIR" "$NODE_BIN" "$REPO_DIR/evolve-engine/bin/admin.mjs" install "$REPO_DIR"
+  ALL_IN_1_SWARM_DIR="$DATA_DIR" "$NODE_BIN" "$REPO_DIR/evolve-engine/bin/admin.mjs" "$INSTALL_ACTION" "$REPO_DIR"
+chmod 600 "$ENV_FILE" "$FEISHU_ENV_FILE"
 
 echo ""
 echo "Done! Next steps:"

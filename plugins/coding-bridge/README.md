@@ -40,6 +40,8 @@ The bridge runs `devin -p --prompt-file <0600 tmpfile> --permission-mode <MODE> 
 
 ## Readiness and review coverage
 
+API workers need positive readiness evidence before run, reply or review. Authorize a check with `coding-bridge status --args '{"verify_new":true}'`. Empty CLI input skips new API checks. Use JSON booleans for probe controls. Start a fresh session after changing credentials or accounts.
+
 Successful API probes expire after 12 hours and failed probes after 20 seconds. Use `force_verify` to refresh. Pipe `{"verify_new":false}` to `coding-bridge status` to skip new API probes. Use `--stdin` for delayed input.
 
 Only `api_key` uses `claude --bare`. Bearer mode sets `ANTHROPIC_AUTH_TOKEN` and an empty `ANTHROPIC_API_KEY`. Bearer and Claude OAuth use strict MCP configuration and empty setting sources without `--bare`. Use a separate sandbox for untrusted code.

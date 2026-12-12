@@ -22,7 +22,7 @@ const args=process.argv.slice(2);
 require('fs').appendFileSync(process.env.LOG,JSON.stringify(args)+'\\n');
 if (args[0]==='--version') console.log("codex 0.177.3");
 else if (args[0]==='login') console.log('not logged in');
-else if(args[0]==='debug') console.log(JSON.stringify({models:[{slug:"m",supported_reasoning_levels:
+else if(args[0]==='debug') console.log(JSON.stringify({models:[{slug:"m",is_default:true,supported_reasoning_levels:
   [{effort:"persistent"},{effort:"ultra"}],service_tiers:[{id:"priority",name:"Fast"},{id:"standard"}]}]}));
 else if(process.env.EMPTY) process.exit(0);
 else if(process.env.MALFORMED) console.log("not JSON");
@@ -47,7 +47,14 @@ else if(args.includes("exec")){
         self.assertTrue(result.stdout, result.stderr)
         return json.loads(result.stdout)
 
+    def verify_api(self,**env):
+        hook=self.home/"positive.cjs"
+        hook.write_text("global.fetch=async()=>({ok:true,status:200,text:async()=>JSON.stringify({type:'message',content:[{text:'ok'}]})});")
+        result=self.invoke("coding","status",{"force_verify":True},**env,NODE_OPTIONS="--require="+str(hook))
+        self.assertEqual(result["providers"]["glm"]["state"],"READY")
+
     def test_fail_closed_before_spawn_and_no_empty_success(self):
+        self.verify_api()
         for name, key in [("codex", "sandbox"), ("coding", "mode")]:
             args = dict(self.input, provider="glm")
             before = self.log.read_text() if self.log.exists() else ""
@@ -71,6 +78,7 @@ else if(args.includes("exec")){
             self.assertFalse(self.invoke("codex", "reply", dict(reply, **change))["ok"])
 
     def test_omitted_modes_are_read_only(self):
+        self.verify_api()
         self.assertTrue(self.invoke("codex", "run", dict(self.input, model="m", speed="standard"))["ok"])
         command = json.loads(self.log.read_text().splitlines()[-1])
         self.assertIn('service_tier="standard"', command)
@@ -79,6 +87,7 @@ else if(args.includes("exec")){
         self.assertNotIn("bypassPermissions", self.log.read_text())
 
     def test_coding_readonly_alias_and_default_reply(self):
+        self.verify_api()
         args = dict(self.input, provider="glm")
         self.assertTrue(self.invoke("coding", "run", dict(args, mode="read-only"))["ok"])
         reply = dict(args, session_id="session-1")
@@ -110,7 +119,8 @@ else if(args.includes("exec")){
         self.assertEqual(result["error"], "INCOMPLETE_REVIEW")
         self.assertEqual(result["files_expected"], 1)
         self.assertEqual(result["files_examined"], 0)
-        self.assertEqual(result["bytes_examined"], 80000)
+        self.assertEqual(result["bytes_prepared"], 80000)
+        self.assertEqual(result["bytes_examined"], 0)
         self.assertFalse(result["complete"])
         args["expected_diff_sha256"] = "0"*64
         self.assertEqual(self.invoke("coding", "review", args)["error"], "DIFF_HASH_MISMATCH")
@@ -157,6 +167,7 @@ else if(args.includes("exec")){
             for msg in messages:
                 self.assertEqual(len(json.loads(msg["result"]["content"][0]["text"])["available_models"]), 1)
         self.vendor.write_text(self.vendor.read_text().replace('"answer"', '"文".repeat(50000)'))
+        self.verify_api()
         for name, tool in [("codex","codex_run"), ("coding","coding_agent_run")]:
             args = dict(self.input, provider="glm")
             self.assertGreater(len(self.invoke(name,"run",args)["final_message"].encode()), 65536)
@@ -216,6 +227,7 @@ else if (args[0]==='--version')"""))
         self.assertIn("UNSUPPORTED",self.invoke("codex","review",dict(self.input,output_schema="no"))["error"])
 
     def test_large_review_partition(self):
+        self.verify_api()
         patch="".join("diff --git a/f%d b/f%d\n+%s\n"%(i,i,"x"*7600) for i in range(85))
         git=self.home/"git"
         (self.home/"patch").write_text(patch)
@@ -274,6 +286,10 @@ else if (args[0]==='--version')"""))
         moved.write_bytes(self.vendor.read_bytes())
         moved.chmod(0o755)
         env["PATH"]=str(moved.parent)+os.pathsep+env["PATH"]
+        stale=subprocess.run([admin,"doctor"],env=env,capture_output=True,text=True)
+        self.assertNotEqual(stale.returncode,0)
+        self.assertIn("stale CODEX_BIN",stale.stderr)
+        self.assertIn("refresh-binaries",stale.stderr)
         subprocess.run([admin,"refresh-binaries"],env=env,capture_output=True,check=True)
         self.assertIn(str(moved),(bin_dir/"codex-bridge").read_text())
         config=json.loads((self.home/".gemini/config/plugins/codex-bridge/mcp_config.json").read_text())
@@ -297,3 +313,99 @@ else if (args[0]==='--version')"""))
         worker=(ROOT/"skills/all-in-1-swarm-evolve/references/worker-briefs.md").read_text()
         for needle in ("unsigned","codex-bridge run","coding-bridge run","predictedGain","signDispatch"):
             self.assertIn(needle,worker)
+
+    def test_delayed_invalid_and_idle_input_cannot_probe(self):
+        import time
+        probe=self.home/"never.cjs"
+        probe.write_text("global.fetch=async()=>{require('fs').writeFileSync(process.env.HOME+'/probe','called');throw Error()}")
+        env=dict(self.env,NODE_OPTIONS="--require="+str(probe))
+        script=ROOT/"plugins/coding-bridge/scripts/coding-mcp-server.mjs"
+        for data in ('{"verify_new":false}', '{"verify_new":"false"}','{"force_verify":1}',None):
+            with subprocess.Popen(["node",script,"status","--json"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,text=True,env=env) as proc:
+                if data:
+                    time.sleep(.25)
+                    out,_=proc.communicate(data,timeout=4)
+                else:
+                    proc.wait(timeout=3)
+                    out=proc.stdout.read()
+                self.assertFalse((self.home/"probe").exists())
+                if data is None or data.endswith("false}"):
+                    self.assertEqual(json.loads(out)["providers"]["glm"]["state"],"CONFIGURED")
+                else:
+                    self.assertNotEqual(proc.returncode,0)
+                    self.assertIn("boolean",json.loads(out)["error"])
+
+    def test_cold_expired_and_rotated_api_identity(self):
+        args=dict(self.input,provider="glm")
+        self.assertIn("UNVERIFIED",self.invoke("coding","run",args)["error"])
+        self.assertFalse(self.log.exists())
+        self.verify_api()
+        self.assertTrue(self.invoke("coding","run",args)["ok"])
+        cache=Path(self.env["CODING_BRIDGE_CACHE"])
+        records=json.loads(cache.read_text())
+        records["glm"]["expires"]=0
+        cache.write_text(json.dumps(records))
+        self.assertIn("UNVERIFIED",self.invoke("coding","run",args)["error"])
+        file=Path(self.env["CODING_BRIDGE_ENV"])
+        file.write_text(file.read_text().replace("fixture","rotated-key"))
+        self.verify_api()
+        self.assertIn("MISMATCH",self.invoke("coding","reply",dict(args,session_id="session-1"))["error"])
+        for saved in (self.home/".local/state/coding-bridge/sessions").glob("*.json"):
+            self.assertNotRegex(saved.read_text(),"fixture|rotated-key")
+
+    def test_catalog_identity_speed_unpinned_default_and_dry_run(self):
+        self.vendor.write_text(self.vendor.read_text().replace("is_default:true","is_default:false")
+                              .replace(',{id:"standard"}',''))
+        (self.home/".codex").mkdir()
+        (self.home/".codex/config.toml").write_text('service_tier = "priority"\n')
+        args=dict(self.input,speed="standard",dry_run=True)
+        for _ in range(2):
+            argv=self.invoke("codex","run",args)["args"]
+            self.assertIn('service_tier="standard"',argv)
+            self.assertNotIn("-m",argv)
+        self.assertEqual(self.log.read_text().count('"debug"'),1)
+        self.vendor.write_text(self.vendor.read_text().replace("0.177.3","0.177.4"))
+        self.invoke("codex","run",args)
+        self.assertEqual(self.log.read_text().count('"debug"'),2)
+        self.assertIn("UNSUPPORTED_SPEED",self.invoke("codex","run",dict(args,speed="fast"))["error"])
+        for name in ("generate-image","reply"):
+            self.assertIn("UNSUPPORTED_DRY_RUN",self.invoke("codex",name,args)["error"])
+        self.assertNotIn('"exec"',self.log.read_text())
+        missing=self.bridge("codex","doctor","--offline",CODEX_BIN="/definitely/missing/node-fake")
+        self.assertNotEqual(missing.returncode,0)
+        self.assertIn("refresh-binaries",missing.stdout)
+
+    def test_unavailable_reviewer_does_not_claim_coverage(self):
+        patch="diff --git a/a b/a\n+change\n"
+        git=self.home/"git"
+        git.write_text("#!/bin/sh\nprintf '%s' '"+patch+"'")
+        git.chmod(0o755)
+        args=dict(self.input,provider="glm",target="range",base_sha="a"*40,head_sha="b"*40,
+                  expected_diff_sha256=hashlib.sha256(patch.encode()).hexdigest())
+        for reason in ("UNVERIFIED","failed"):
+            if reason=="failed":
+                self.verify_api()
+            result=self.invoke("coding","review",args,EMPTY="1")
+            self.assertIn(reason,result["reason"])
+            self.assertFalse(result["complete"])
+            self.assertEqual(result["files_prepared"],1)
+            self.assertEqual(result["bytes_prepared"],len(patch))
+            self.assertEqual(result["files_examined"],0)
+            self.assertEqual(result["bytes_examined"],0)
+
+    def test_oauth_refresh_invalidates_session_after_account_switch(self):
+        cfg=Path(self.env["CODING_BRIDGE_ENV"])
+        cfg.write_text(cfg.read_text().replace("CLAUDE_OAUTH_ENABLED=false","CLAUDE_OAUTH_ENABLED=true"))
+        self.vendor.write_text(self.vendor.read_text().replace("if (args[0]==='--version')",
+            """if(args[0]==='auth') console.log(JSON.stringify({loggedIn:true,accountId:process.env.ACCOUNT}));
+else if (args[0]==='--version')"""))
+        args=dict(self.input,provider="claude-oauth")
+        self.assertTrue(self.invoke("coding","run",args,ACCOUNT="first-account")["ok"])
+        self.verify_api(ACCOUNT="second-account")
+        result=self.invoke("coding","reply",dict(args,session_id="session-1"),ACCOUNT="second-account")
+        self.assertIn("SESSION_MISMATCH",result["error"])
+        self.assertNotIn("--resume",self.log.read_text())
+        files=list((self.home/".local/state/coding-bridge/sessions").glob("*.json"))
+        self.assertTrue(files)
+        self.assertNotIn("first-account",files[0].read_text())

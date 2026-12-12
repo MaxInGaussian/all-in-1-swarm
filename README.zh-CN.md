@@ -79,7 +79,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 
 - **真正异构的团队** —— Codex、Claude、Grok（xAI / SuperGrok OAuth）、Cursor Agent CLI（单个 Cursor 订阅切换多家族模型）、Devin CLI（单个 Devin 订阅调用 SWE 系列与前沿模型）、GLM、MiniMax、DeepSeek、Kimi、通义千问、MiMo、Hy4、OpenRouter、原生 Gemini，以及你之后添加的任意自定义网关。
 - **真正的并行** —— 每个编码工蜂都在各自隔离的 `workspace: "share"` 工作副本中编辑，并通过实时 Swarm 消息看板汇报。
-- **对抗式验证** —— 由**另一个模型家族**审查 diff 并运行真实测试套件，通过后才落地。
+- **对抗式验证** —— 由独立评审者审查 diff 并运行真实测试。其他模型家族已就绪且能带来额外价值时可跨家族评审，也可使用同一家族的独立样本。
 - **专业化路由** —— 网页搜索固定走 Antigravity 原生 Google 搜索；位图生成优先交给 Codex `image_gen`。
 - **优雅降级与原生 `/swarm` 回退** —— 每次调用都会实时预检，严格跳过未登录 OAuth 或未配置 API Key 的后端（绝不派发未就绪的工蜂）；当所有外部模型都未登录/未配置时，自动无缝回退到 Antigravity 原生 `/swarm`。
 
@@ -114,7 +114,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 | **模型多样性** | 仅 Gemini 家族 | **15 个内置外部 Provider（`codex` + 14 个 `coding-bridge` 内置 Provider）+ 原生 Gemini + 无限自定义 `<PREFIX>_*`** |
 | **订阅复用** | 只消耗 Antigravity 额度 | 复用已有的 **ChatGPT Plus/Pro、Claude Pro/Max、Grok（xAI / SuperGrok）、Cursor Agent CLI、Devin CLI，以及国内 / 国际 Coding Plan** |
 | **认证与官方 CLI 安全** | 不适用 | 直接调用官方本地 `codex`、`claude`、`grok`（`grok-build`）、`cursor-agent`（`agent`）与 `devin` CLI —— **无第三方 OAuth 反向代理，无 Token 抓取** |
-| **跨模型评审** | 同一模型家族自我评审 | **真正跨家族的对抗式 `@verifier` 修复闭环**，基于真实 diff 与真实测试 |
+| **跨模型评审** | 同一模型家族自我评审 | **独立的 `@verifier` 修复闭环**，适合时跨家族评审，基于真实 diff 与真实测试 |
 | **专业化路由** | 一个模型包打天下 | 网页搜索固定走 **Antigravity 原生 Google 搜索**；位图生成优先走 **Codex `image_gen`** |
 | **子工蜂 MCP 兼容** | 子工蜂内 MCP 被禁用 | **双模式 MCP + `~/.local/bin/{codex-bridge,coding-bridge}` CLI 垫片**，透明绕开子工蜂 MCP 限制 |
 | **移动端 IM 控制** | 仅桌面 CLI / IDE | **内置飞书（`lark-cli`）移动端桥接** —— `/new`、`/resume` 会话选择器、自然对话续聊与实时分色工蜂看板卡片 |
@@ -315,6 +315,8 @@ Claude OAuth 会话、全局 Hook、插件、LSP、自动记忆与 `CLAUDE.md`�
 
 Bearer 模式设置 `ANTHROPIC_AUTH_TOKEN` 并清空 `ANTHROPIC_API_KEY`。Bearer 和 Claude OAuth 都省略 `--bare`，使用严格的 MCP 配置和空的 `--setting-sources`。运行不受信任的代码仍需操作系统沙箱。
 
+API 派发需要有效的成功探测记录。用 `coding-bridge status --args '{"verify_new":true}'` 授权 API 探测。命令行输入为空时跳过新的 API 探测。v3 每次预检要求所有工蜂和评审者都带有 `state:"READY"`。未签名的 v3 快照仅供查看，请保留原件并新建运行。
+
 向 `coding-bridge status` 传入管道数据 `{"verify_new":false}` 可跳过新 API 探测。输入有延迟时请加 `--stdin`。`doctor` 默认离线。只有工作区评审包含未被忽略的未跟踪文件内容。完整评审按文件拆分，最多 16 份，每份 80,000 字节。覆盖不全时须在本地核对全部变更。
 
 **`grok -p` 隔离（`grok-oauth`）。** `coding-bridge` 把官方 `grok`（`grok-build`）CLI 直接作为本地子进程运行
@@ -392,7 +394,7 @@ all-in-1-swarm-feishu start    # 实时监听飞书消息并推送 Swarm 卡片
 
 **实时工蜂卡片体验**
 
-以下完整内容仅在私聊展示。群聊仅展示进度与分数，隐藏工作区、任务、工蜂消息、审批内容、完整回复和超长补发。只有明确请求应用预览时才会列出待修改的路径。
+请在私聊中发起 Evolve 或 Optimize 访谈。以下完整内容仅在私聊展示。群聊仅展示进度与分数，隐藏工作区、任务、工蜂消息、审批内容、完整回复和超长补发。只有明确请求应用预览时才会列出待修改的路径。
 
 - **实时总览看板卡片**：原地 Patch 刷新（节流合并 + 哈希去重 + 24 KB UTF-8 体积保护），展示目标、状态色、耗时、工蜂花名册与最新看板摘要。
 - **分工蜂看板消息卡片**：按模型/角色分色（`codex`、`claude`、`grok`、`glm`、`minimax`、`verifier` 等），以话题回复归档在任务消息下（默认 `FEISHU_STREAM_BRIEFS=compact` 推送 `[done]`、审批、`@verifier`、阻塞、报错与提问，减少刷屏）。

@@ -25,7 +25,7 @@ export async function appendCommonModelArgs(args, input) {
       configured=section?.match(/^\s*model\s*=\s*["']([^"']+)["']/m)?.[1] ?? configured;
     }
     const m = model || configured ? models.find(x=>x.slug===(model || configured)) :
-      models.find(x=>x.is_default) ?? models[0];
+      models.find(x=>x.is_default);
     if (!model && m && speed) {
       input.model=m.slug;
       args.push("-m",m.slug);
@@ -37,8 +37,10 @@ export async function appendCommonModelArgs(args, input) {
         .map(t => typeof t === "string" ? t : t?.id);
       const selected = (speed === "fast" ? ["priority","fast"] : ["standard","default"])
         .find(t => tiers.includes(t));
-      if (!selected && speed==="fast") throw new Error("UNSUPPORTED_SPEED");
-      if (selected) args.push("-c", "service_tier="+JSON.stringify(selected));
+      if (!selected && speed==="fast") throw new Error("UNSUPPORTED_SPEED. Specify a model with a fast tier.");
+      // Standard is the normal service class and is often omitted from
+      // catalogs listing only extra tiers. Override inherited priority.
+      args.push("-c", "service_tier="+JSON.stringify(selected ?? "standard"));
     }
   }
   if (effort) args.push("-c", 'model_reasoning_effort='+JSON.stringify(effort));
@@ -180,6 +182,7 @@ export async function handleCodexRun(input) {
 }
 
 export async function handleCodexReply(input) {
+  if(input.dry_run) throw Error("UNSUPPORTED_DRY_RUN");
   const cwd = validateCwd(input.cwd);
   if (!input.thread_id || typeof input.thread_id !== "string" || !input.thread_id.trim()) {
     throw new Error("`thread_id` is required.");
@@ -224,6 +227,7 @@ export async function handleCodexReply(input) {
 }
 
 export async function handleCodexGenerateImage(input) {
+  if(input.dry_run) throw Error("UNSUPPORTED_DRY_RUN");
   const cwd = validateCwd(input.cwd);
   if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
     throw new Error("`prompt` is required.");

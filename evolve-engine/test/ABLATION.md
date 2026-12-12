@@ -1,39 +1,23 @@
 # Scheduler regression experiment
 
-Run `node --test evolve-engine/test/policy-simulation.test.mjs` from the repository root. The TAP diagnostics include the sample means and paired differences. The benchmark uses the production scheduling, reward, parent sampling, archive, trust update and statistical decision functions. Proposals, critique, timing and judges are simulated. The CLI tests separately cover signing, recovery, verification and release.
+Run `node --test evolve-engine/test/policy-simulation.test.mjs`. TAP diagnostics include held-out means, paired differences and component costs. The experiment uses the engine’s scheduler, panel selection, budget arithmetic, archive, reward functions, trust update and statistical tests. Workers, evaluator responses, reviewer outcomes and timing are synthetic. Separate engine tests exercise signatures, replay, recovery and release.
 
-## Population and measurements
+## Workload
 
-Two components start at reliability 0.5. End-to-end reliability is their product. Two local workers favor opposite components. A third worker targets the weaker measured component but has a lower ceiling. The simulator generates noisy observations of both components. The scheduler sees only those observations and the public results.
+Two components start at reliability 0.5. End-to-end reliability is their product. Two workers favor opposite components. A third targets the weaker measured component and has a lower ceiling. The roster declares the first two workers’ metric specialties and the third worker’s flexible focus. These declarations tell the scheduler which component a worker targets. They reveal neither its ceiling nor any future draw. An unstaffed target and a repeatedly unsuccessful specialist can trigger a backup proposal. Non-contributors can also serve as integrators.
 
-One noisy screen costs one call. A critic sees the screen and may request one independent revision from the same proposer. That costs another proposal, a quarter unit of critic work and another screen. The better screen wins. The simulator gives no worker access to the latent score or to future draws.
+A duplicate of the baseline or a prior draft incurs proposal cost and no evaluator calls. A critic observes a noisy screen and the parent’s public scores. An independent revision by the original proposer costs another proposal, a quarter unit of critic work and another screen. The better observed screen wins. An integrated proposal must have a distinct eligible worker, a common ancestor, sufficient estimated improvement above the public noise bounds and a funded panel. It competes for dispatch through the scheduler. Optimize can only combine within its escape allowance.
 
-Public admission requires a one-sided fixed-horizon sign test with eight noisy pairs, a 0.01 effect floor and 0.05 significance level. Eligible variants may skip confirmation after screening or stop on exact futility. A latent improvement that fails admission counts as a false elimination. A fresh sealed comparison uses separate noise and a split-specific shift. Utility is the measured sealed score on release and 0.25 otherwise. Ground truth is available to the generator, judges and diagnostics only.
+Public confirmation uses eight noisy pairs, a 0.01 effect floor and a one-sided sign test at 0.05. Screened variants can stop on exact futility. Only unconditional observations and randomized audits enter calibration. A latent improvement that fails confirmation counts toward false elimination. The sealed split has independent noise and a split-specific shift. Utility is its observed score on release and 0.25 otherwise.
 
-## Comparisons
+## Accounting
 
-Each experiment limits one resource at a time to 32 money units, 32 time units or 216 calls. A proposal costs one unit of money and time. Parallel time uses the slower proposal. Each call adds 1/16 money and 1/8 time except in the free-evaluation experiment. Every run reserves 16 calls for sealed evaluation. Unaffordable batches contribute no outcomes.
+Each experiment caps one resource at 32 money units, 32 active time units or 216 calls. It reserves two baseline calls and sixteen sealed calls, including for runs without a release. Each proposal costs one money and time unit. An evaluator call adds 1/16 money and 1/8 time except in the free-evaluation scenario. Active time sums worker durations across the batch.
 
-- Self-MoA repeats a single family. Each family runs separately. The gate uses the strongest mean.
-- Independent workers keep separate parent chains. The roles comparator rotates families over a shared incumbent.
-- The v2 comparator uses the legacy operator chooser, weights, rewards and parent rule.
-- Fidelity and full share a roster. Full adds adaptive transfer of observed improvements between parents. Local Optimize proposals all share one incumbent, so this switch has no effect for an all-reflective roster. The v2 comparison exercises the difference in local search and trust adjustment.
-- The two-family fidelity comparison separately removes the third arm. Changing the roster changes both proposal quality and exploration costs.
+The simulated panel has two independent reviewers. Funding includes replay and a possible retry for each seat. A reviewer passes on the first attempt, costing one replay and 0.125 units each of money and time. The benchmark disables optional archive resampling. It releases unused capacity after each batch. Tests check the cap, duplicate call count, reviewer spending, and Optimize escape count.
 
-The regression cohorts are seeds 0–199 and the overlapping subset 24–199. Seeds 0–23 also give a component breakdown. The first two cohorts are development checks. Their mean differences are neither independent replications nor significance claims. The test exercises one synthetic distribution. Performance on a repository or on other worker mixes requires its own measurements.
+## Gates and interpretation
 
-## Additional seed check
+Seeds 0–199 and their overlapping subset 24–199 retain the comparisons with the strongest single family, independent chains, sequential search, v2, and the same-roster fidelity policy. The two-family fidelity comparison remains separate. Seeds 400–799 repeat the strongest single-family and fidelity checks and measure two paired changes to the full policy, removing the flexible family and disabling critique.
 
-The review run also evaluated seeds 200–399 with the same budgets. These are mean sealed utilities in the synthetic workload. The Self-MoA column takes the maximum of the three single-family means for that scenario.
-
-| Mode and cap | Full | Fidelity | Two-family fidelity | Self-MoA | v2 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Evolve money | 0.80787 | 0.75325 | 0.75630 | 0.71686 | 0.73770 |
-| Evolve time | 0.83150 | 0.78459 | 0.79649 | 0.73337 | 0.77543 |
-| Evolve calls | 0.79713 | 0.73375 | 0.73454 | 0.68857 | 0.69266 |
-| Evolve time with free evaluation | 0.93165 | 0.90518 | 0.92623 | 0.78241 | 0.89487 |
-| Optimize money | 0.79746 | 0.79746 | 0.80833 | 0.71686 | 0.77322 |
-| Optimize time | 0.82913 | 0.82913 | 0.84497 | 0.73337 | 0.80671 |
-| Optimize calls | 0.78776 | 0.78776 | 0.79652 | 0.68857 | 0.73159 |
-
-Two families did better in this Optimize workload across both seed sets. In Evolve with free evaluation the two-family mean was also higher on seeds 0–199 (0.93012 versus 0.92594). That difference reversed on seeds 200–399. This check does not establish a universal advantage from adding a family. The automated two-family comparison gates the three paid Evolve budgets. The same-roster and Self-MoA comparisons cover all seven scenarios.
+Full must beat the strongest single family and match or beat fidelity. The marginal comparisons allow half the public minimum effect (0.005) on the smaller development cohorts and the engine’s practical gain threshold (0.002) on the 400-seed cohort. These tolerances are absolute score differences. A passing comparison can have a small negative mean. These are regression checks on a known synthetic workload, not independent evidence that adding a family improves every run.

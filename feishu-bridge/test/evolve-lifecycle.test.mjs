@@ -1389,3 +1389,65 @@ test("B3 group turn suppresses sensitive agent output including overflow",async 
   assert.equal(lark.markdowns.length,0);
   assert.doesNotMatch(JSON.stringify(lark),/SECRET_REPOSITORY|secret-file/);
 });
+
+test("M10 M11 M13 distinguish unavailable data, zero, unsigned runs and log tail selection",async t=>{
+  const {evolutionDetail,buildFinalCardWithMeta}=await import("../lib/cards.mjs");
+  const root=makeTempDir("legacy-ux-"),repo=join(root,"repo"),evolveStateDir=join(root,"state"),runId="unsigned";
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  mkdirSync(repo);
+  writeMockEvolveRun({repo,evolveStateDir,runId,baselineScalar:600000});
+  const dir=join(computeEvolveProjectDir(evolveStateDir,repo).projectDir,runId);
+  function revise(name,update) {
+    const file=join(dir,name+".json"), value=JSON.parse(readFileSync(file));
+    update(value);
+    writeFileSync(file,canonicalJson(value));
+  }
+  revise("config",config=>{
+    config.version=3;
+    config.evaluation.coords[1].direction="min";
+  });
+  revise("state",state=>{
+    state.version=3;
+    state.usage.money=0;
+    delete state.usage.activeMs;
+  });
+  const snap=readEvolveRunPublic(evolveStateDir,repo,runId).snapshot;
+  assert.ok(snap.inspectOnly);
+  assert.equal(snap.best.scalar,null);
+  assert.equal(snap.best.endpointScore,null);
+  const report=evolutionDetail(snap,"report");
+  assert.match(report,/Inspect-only.*throughput unavailable/is);
+  const budget=evolutionDetail(snap,"budget");
+  assert.match(budget,/money  +0 used \+ unavailable reserved/);
+  assert.match(budget,/activeMs  +unavailable used/);
+  assert.match(evolutionDetail(snap,"log"),/log unavailable/);
+  const picker=JSON.stringify(buildEvolveRunPickerCard([snap],{action:"log",tail:17}));
+  assert.match(picker,/log --run unsigned --tail 17/);
+  for(const card of [picker,JSON.stringify(buildEvolveStartCard(snap)),JSON.stringify(buildEvolveRoundCard(snap)),
+      JSON.stringify(buildEvolveSummaryCardWithMeta(snap).card)]) {
+    assert.match(card,/unavailable/);
+    assert.doesNotMatch(card,/1000\.00|NaN/);
+  }
+  const waiting=JSON.stringify(buildFinalCardWithMeta({group:true,status:"waiting_input",response:"secret-file.js"}));
+  assert.match(waiting,/direct message/);
+  assert.doesNotMatch(waiting,/secret-file|Reply in plain text/);
+});
+
+test("Group interviews require a direct message before creating a run",async t=>{
+  const root=makeTempDir("private-interview-");
+  const config=loadConfig({env:{FEISHU_ALLOWED_OPEN_IDS:"ou_owner1",FEISHU_ALLOW_GROUPS:"true",
+    FEISHU_ALLOWED_CHAT_IDS:"oc_grp0001",FEISHU_BOT_OPEN_ID:"ou_bot999",FEISHU_DEFAULT_CWD:root,
+    FEISHU_STATE_DIR:join(root,"state"),AGY_HOME:root},homeDir:root,cwd:root});
+  const lark=makeFakeLark();
+  let turns=0;
+  const bridge=new FeishuBridge(config,{larkClient:lark,runAgyTurnImpl:async()=>{turns++;}});
+  t.after(async()=>{await bridge.stop();rmSync(root,{recursive:true,force:true});});
+  for(const command of ["evolve","optimize"]) {
+    await bridge.handleIncomingEvent({message_id:"m_"+command,chat_id:"oc_grp0001",chat_type:"group",
+      sender_id:"ou_owner1",sender_type:"user",message_type:"text",content:"@_user_1 /"+command+" improve secret-file.js",
+      mentions:[{id:"ou_bot999",key:"@_user_1",name:"Bot"}]});
+    assert.match(JSON.stringify(lark.sent.at(-1)),/direct message/);
+  }
+  assert.equal(turns,0);
+  assert.doesNotMatch(JSON.stringify(lark),/secret-file/);
+});
