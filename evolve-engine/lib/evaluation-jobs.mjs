@@ -239,15 +239,23 @@ function listJobPidFiles(store, jobId) {
   return files;
 }
 
-function terminateOnePidFile(pidFile, jobId, coordinatorKey) {
+function terminateOnePidFile(store, pidFile, jobId, coordinatorKey, contractHash, lease) {
   if (!exists(pidFile)) return true;
+  // Require canonical pids/<64-hex>.pid filename inside job's pids/ directory; reject legacy/renamed files without signaling.
+  const expectedPidsDir = path.resolve(jobPidsDir(store, jobId));
+  const resolvedPidFile = path.resolve(pidFile);
+  const base = path.basename(resolvedPidFile);
+  const opMatch = /^([a-f0-9]{64})\.pid$/.exec(base);
+  if (path.dirname(resolvedPidFile) !== expectedPidsDir || !opMatch) {
+    return false;
+  }
   let raw;
   try {
     raw = read(pidFile);
   } catch {
     return false;
   }
-  // Authenticate PID record via HMAC-SHA256 bound to jobId, opKey filename, invocationId, and lease (M1).
+  // Authenticate PID record via HMAC-SHA256 bound to jobId, contractHash-derived opKey, invocationId, and lease (M1).
   let info;
   try {
     info = verifyJobRecord(coordinatorKey, "job-pid-v1", raw);
@@ -255,16 +263,28 @@ function terminateOnePidFile(pidFile, jobId, coordinatorKey) {
     // Unauthenticated or tampered PID record: NEVER signal process group; retain evidence and block recovery!
     return false;
   }
-  const base = path.basename(pidFile);
-  const opMatch = /^([a-f0-9]{64})\.pid$/.exec(base);
   if (
     info.jobId !== jobId ||
     !isHash(info.invocationId) ||
     !Number.isSafeInteger(info.leaseGeneration) || info.leaseGeneration < 1 ||
-    typeof info.leaseNonce !== "string" || info.leaseNonce.length < 16 ||
-    (opMatch && info.opKey !== opMatch[1])
+    typeof info.leaseNonce !== "string" || info.leaseNonce.length < 16
   ) {
-    // Cross-job or cross-op substituted PID record: NEVER signal process group; retain evidence!
+    // Cross-job or malformed PID record: NEVER signal process group; retain evidence!
+    return false;
+  }
+  const expectedOpKey = hash("job-operation", [contractHash, jobId, info.invocationId]);
+  if (info.opKey !== expectedOpKey || opMatch[1] !== expectedOpKey) {
+    // Cross-contract or cross-op substituted PID record: NEVER signal process group; retain evidence!
+    return false;
+  }
+  // Validate PID record lease binding against the job's trusted lease.json; refuse to signal if absent/corrupt/stale!
+  if (
+    !isRecord(lease) ||
+    !Number.isSafeInteger(lease.generation) || lease.generation < 1 ||
+    typeof lease.nonce !== "string" || lease.nonce.length < 16 ||
+    info.leaseGeneration !== lease.generation ||
+    info.leaseNonce !== lease.nonce
+  ) {
     return false;
   }
   const pgid = info?.pgid;
@@ -300,11 +320,22 @@ function terminateOnePidFile(pidFile, jobId, coordinatorKey) {
   return gone;
 }
 
-export function terminateJobChild(store, jobId, coordinatorKey = null) {
+export function terminateJobChild(store, jobId, coordinatorKey = null, expectedLease = undefined) {
+  const pidFiles = listJobPidFiles(store, jobId);
+  if (pidFiles.length === 0) return true;
   const key = coordinatorKey ?? store.inputs().coordinatorKey;
+  const contractHash = store.config().contractHash;
+  let lease = expectedLease;
+  if (lease === undefined) {
+    try {
+      lease = readJobLease(store, jobId);
+    } catch {
+      lease = null;
+    }
+  }
   let allGone = true;
-  for (const pidFile of listJobPidFiles(store, jobId)) {
-    if (!terminateOnePidFile(pidFile, jobId, key)) allGone = false;
+  for (const pidFile of pidFiles) {
+    if (!terminateOnePidFile(store, pidFile, jobId, key, contractHash, lease)) allGone = false;
   }
   return allGone;
 }
@@ -445,7 +476,7 @@ export function recoverOwnedJobLease(store, jobId) {
     if (lease && !lease.released && !ownerHasExited(lease)) {
       throw new EngineError("BUSY", "Evaluation job is already running", 3);
     }
-    const childStopped = terminateJobChild(store, jobId);
+    const childStopped = terminateJobChild(store, jobId, null, lease);
     requireThat(childStopped, "BUSY", "Prior evaluation child process is still exiting", 3);
     const nextGen = (lease && Number.isSafeInteger(lease.generation)) ? lease.generation + 1 : 1;
     const next = makeLease(nextGen);

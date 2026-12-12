@@ -496,6 +496,7 @@ export function logPerformance(store, payload) {
     cacheHit: typeof payload?.cacheHit === "boolean" ? payload.cacheHit : null,
     cacheSource: safeStr(payload?.cacheSource),
     lockWaitMs: safeInt(payload?.lockWaitMs),
+    ordinalWaitMs: safeInt(payload?.ordinalWaitMs),
     lockHeldMs: safeInt(payload?.lockHeldMs),
     queueMs: safeInt(payload?.queueMs),
     processMs: safeInt(payload?.processMs),
