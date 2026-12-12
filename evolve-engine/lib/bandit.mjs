@@ -140,9 +140,9 @@ export function assignCredit(amount, assisted) {
   return { proposer, research: assisted ? amount - proposer : 0 };
 }
 
-export function relativeReward(child,parent,config,{hvQ=0,qdQ=0,hv=hvQ/1e6,qd=qdQ/1e6,novelty=0}={}) {
+export function relativeReward(child,parent,config,{hvQ=0,qdQ=0,hv=hvQ/1e6,qd=qdQ/1e6,novelty=0}={},{paired:useMatched=true}={}) {
   if (!child?.vector || child.correct===false) return -250000;
-  const paired=config.version===3 && child.pairedGain!=null;
+  const paired=useMatched && config.version===3 && child.pairedGain!=null;
   const relative=id=>{
     if(!paired) return (child.vector[id]-parent.vector[id])/Math.max(50000,1e6-parent.vector[id]);
     // Other dimensions have no paired estimate. Their hard floors still apply.

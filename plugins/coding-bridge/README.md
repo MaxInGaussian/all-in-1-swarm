@@ -33,14 +33,14 @@ The bridge runs `devin -p --prompt-file <0600 tmpfile> --permission-mode <MODE> 
 
 ## Tools Provided
 - `coding_bridge_status` — Auto-discover built-in and custom providers, inspect Claude/Grok/Cursor/Devin OAuth status and Cursor/Devin `available_models`, run first-time Anthropic `/v1/messages` handshake verification (cached by config fingerprint), and inspect `default_model` / `default_effort`
-- `coding_agent_run` — Run a task on any configured provider (returns `session_id`)
+- `coding_agent_run` — Run a task on a provider with current verified readiness (returns `session_id`)
 - `coding_agent_reply` — Resume an existing `session_id` for multi-turn fixes
 - `coding_agent_review` — Strict read-only cross-model code review for Swarm `@verifier`
 
 
 ## Readiness and review coverage
 
-API workers need positive readiness evidence before run, reply or review. Authorize a check with `coding-bridge status --args '{"verify_new":true}'`. Empty CLI input skips new API checks. Use JSON booleans for probe controls. Start a fresh session after changing credentials or accounts.
+API workers need positive readiness evidence before run, reply or review. Authorize a check with `coding-bridge status --args '{"verify_new":true}'`. CLI status requires explicit `verify_new: true` or `force_verify: true` to send a Messages probe. Verification requires HTTP `2xx` and a JSON response with `type: "message"` or a `content` array. Use JSON booleans for probe controls. Start a fresh session after changing credentials or accounts.
 
 Successful API probes expire after 12 hours and failed probes after 20 seconds. Use `force_verify` to refresh. Pipe `{"verify_new":false}` to `coding-bridge status` to skip new API probes. Use `--stdin` for delayed input.
 

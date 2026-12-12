@@ -12,7 +12,32 @@ export function stateMac(key, state) {
   return signDispatch(key,["engine-state-v3",body]);
 }
 
+// Unversioned authenticated snapshots came from two different v3 writers.
+// Only the earlier one predates explicit readiness attestations.
+export const POLICY_REVISION=3;
+function rewardRevision(state) {
+  return state.policyRevision ?? (state.readiness[0].arms.every(a=>a.state===undefined) ? 1 : 2);
+}
+
+// Called only inside the writer lock after the original MAC, receipts,
+// accounting and revision-specific rewards have passed verification.
+export function migratePolicy(config,state) {
+  if(config.version!==3 || state.policyRevision!=null) return;
+  state.previousPolicyRevision=rewardRevision(state);
+  state.policyRevision=POLICY_REVISION;
+  state.calibration=[];
+  for(const ticket of Object.values(state.tickets)) {
+    ticket.calibration=[];
+    if(state.previousPolicyRevision===1 && (ticket.status==="SELECTED" || ticket.status==="CRITIQUING"))
+      ticket.requiresPreflight=true;
+  }
+  for(const x of Object.values(state.history)) if(x.ticket && state.tickets[x.ticket])
+    x.ordinal=state.tickets[x.ticket].ordinal;
+  deriveRewards(config,state,true);
+}
+
 export function deriveRewards(config,state,settle=false) {
+  const revision=rewardRevision(state);
   const rewards=new Map();
   const attributions=new Map();
   const proposer=t=>state.dispatches.findLast(d=>d.ticket===t.id && d.arm===t.arm);
@@ -25,13 +50,13 @@ export function deriveRewards(config,state,settle=false) {
     if (t.status==="INCOMPLETE" && (!Number.isSafeInteger(x?.scalar) ||
         /^(EVALUATOR_|RUNNER_|PROVIDER_|INTERRUPTED|INVALID_(JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(t.reason))) continue;
     const parent=t.parents.map(id=>state.history[id]).sort((a,b)=>b.scalar-a.scalar || compare(a.artifact,b.artifact))[0];
-    const scored=["ADMITTED","INCOMPLETE"].includes(t.status) ? x : null;
-    const amount=relativeReward(scored,parent,config,t.contribution);
+    const scored=t.status==="ADMITTED" || revision<3 && t.status==="INCOMPLETE" ? x : null;
+    const amount=relativeReward(scored,parent,config,t.contribution,{paired:revision!==1});
     rewards.set(worker.id,amount);
     const researchers=state.dispatches.filter(d=>d.ticket===t.id &&
       (t.researchDispatch===d.id || t.researchDispatches?.includes(d.id)));
     for(const r of researchers) if (r.card) rewards.set(r.id,amount>0 ? Math.round(amount/(researchers.length+1)) : 0);
-    if (t.status==="ADMITTED" && t.cross?.score!=null && t.cross.correct!==false) {
+    if (t.status==="ADMITTED" && t.cross?.score!=null && (revision===1 || t.cross.correct!==false)) {
       const credit=shapley(...t.cross.reference,t.cross.score,x.attributionScore ?? x.scalar);
       for(const k of ["phiA","phiB"]) credit[k]=Math.round(credit[k]);
       if(settle) t.credit=credit;
@@ -63,6 +88,7 @@ export function deriveRewards(config,state,settle=false) {
 export function auditState(store,config,state,key) {
   requireThat(state.schema_version===3 && config.schema_version===3,"SCHEMA_DRIFT",undefined,3);
   requireThat(state.authentication,"MISSING_AUDIT_EVIDENCE","No authenticated v3 snapshot. Preserve this run for inspection and start a new run.",3);
+  requireThat(state.policyRevision===undefined || state.policyRevision===POLICY_REVISION,"UNKNOWN_POLICY_REVISION",undefined,3);
   let usage=zeroBudget();
   const charge=amount=>{ usage=budgetAdd(usage,amount); };
   const workerCost=d=>charge({dispatches:1,money:d.money,activeMs:d.ms});

@@ -1,15 +1,15 @@
 import { selectCritic,validateCritique } from "./critique.mjs";
-import { schedule,recordTrust,forecastGain } from "./policy.mjs";
+import { schedule,recordTrust,forecastGain,canIntegrate,escapeAllowance } from "./policy.mjs";
 import { pairKey,pairState,mechanism } from "./crossover.mjs";
-import { deriveRewards } from "./audit.mjs";
+import { deriveRewards, POLICY_REVISION } from "./audit.mjs";
 import { calibrationSample } from "./fidelity.mjs";
 import { retrieve } from "./evidence.mjs";
 import { mergeSamples } from "./descriptors.mjs";
-import { publicCalls } from "./contract.mjs";
+import { armNeed, addNeeds, calls, publicNeed, unionNeed, track, release, fundPanel, fundProposal, duplicateReason } from "./planning.mjs";
 import { workerBrief } from "./brief.mjs";
 import { roster } from "./dispatch.mjs";
 import { activeTicketIds, syncActive, spending } from "./accounting.mjs";
-import { observedGain, utility, selectIncumbent, compareIncumbents, isReleaseEligible } from "./objectives.mjs";
+import { observedGain, utility, selectIncumbent, isReleaseEligible } from "./objectives.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,8 +19,8 @@ import {
   requireThat, sorted, weightedDraw,
 } from "./canonical.mjs";
 import {
-  BUDGET_KEYS, ambiguity, budgetAdd, budgetSub, combinedId, crystallize, fits, fullCalls, product,
-  readiness, validateFocus, validateInputs, zeroBudget,
+  BUDGET_KEYS, ambiguity, combinedId, crystallize, fits,
+  eligibleProposer, readiness, validateFocus, validateInputs, zeroBudget,
 } from "./contract.mjs";
 import {
   artifactHash, capture, entriesByPath, materialize, outsideRepo,
@@ -28,7 +28,7 @@ import {
 import { inspectChanges, mergeFile, optionalFiles, unitContents } from "./scope.mjs";
 import { fingerprints, preNovelty, smallEdit } from "./novelty.mjs";
 import {
-  admit, rewardReference, marginalContribution, admissionRoute, classifyAdmissionRoute, distill, eligiblePairs, emptyArchive, endpointIncumbent,
+  admit, openingArchive, rewardReference, marginalContribution, qualificationRoute, distill, eligiblePairs, emptyArchive, endpointIncumbent,
   envelope, finalist, parentProbabilities, paretoTarget, progress, rebuild, scratchpad,
 } from "./archive.mjs";
 import { assignCredit, chooseOperators, reward } from "./bandit.mjs";
@@ -113,7 +113,7 @@ function candidateRecord(artifact, snapshot, ticket = null, units = [], changedB
 }
 
 function initialState(config, ready, baseline) {
-  return { version: config.version, ...(config.version===3 ? {schema_version:3} : {}), config: config.contractHash, rev: 0, phase: "ACTIVE", reason: null,
+  return { version: config.version, ...(config.version===3 ? {schema_version:3,policyRevision:POLICY_REVISION} : {}), config: config.contractHash, rev: 0, phase: "ACTIVE", reason: null,
     round: 0, nextAttempt: 0, readyEpoch: ready.epoch, readiness: [ready], activeTicket: null,
     tickets: record(), history: record([[baseline.artifact, baseline]]), archive: emptyArchive(baseline.artifact, config),
     dispatches: [], ledger: [], replays: [], lessons: [], rounds: [], usage: zeroBudget(),
@@ -350,27 +350,10 @@ const reviewers = (state, ticket) => {
 };
 const available = (config, state) => record(BUDGET_KEYS.map(key =>
   [key, Math.max(0, config.limits[key] - state.usage[key] - state.reserved[key])]));
-const armNeed = arm => ({ dispatches: 1, money: arm.maxMoney, activeMs: arm.maxMs });
-const addNeeds = needs => needs.reduce(budgetAdd, zeroBudget());
-const calls = (number, runner) => ({ evalCalls: number, activeMs: product(number, runner.timeoutMs) });
-const attributionCalls = config => config.evaluation.rubric ? 2 : 1;
-const extraMeasurement = (config,cross) => cross && cross.level!==3 && config.evaluation.tier!=="deterministic";
-const publicNeed = (config,cross) => calls(publicCalls(config) +
-  (extraMeasurement(config,cross) ? attributionCalls(config) : 0), config.evaluation.runner);
-const unionNeed = config => calls(attributionCalls(config)*(config.evaluation.tier==="deterministic" ? 1 : 4),
-  config.evaluation.runner);
 const hiddenContext = (config, state) => ({
   evalCalls: config.limits.hiddenReserve.evalCalls, dispatches: config.limits.hiddenReserve.dispatches,
   money: config.limits.hiddenReserve.money, activeMs: config.limits.hiddenReserve.activeMs,
 });
-const track = (state, ticket, amount) => {
-  state.reserved = budgetAdd(state.reserved, amount);
-  ticket.reservation = budgetAdd(ticket.reservation, amount);
-};
-function release(tx, ticket, amount = ticket.reservation) {
-  tx.release(amount);
-  ticket.reservation = budgetSub(ticket.reservation, amount);
-}
 const historySorted = state => Object.values(state.history).sort((a, b) => compare(a.artifact, b.artifact));
 const roundTickets = state => Object.values(state.tickets).filter(ticket => ticket.round === state.round)
   .sort((a, b) => a.ordinal - b.ordinal);
@@ -444,11 +427,21 @@ function startingPoint(store, config, state, ticket) {
   return { snapshot, permitted: sorted(new Set(units.flat())) };
 }
 
-function bestPair(store, config, state) {
+export function bestPair(store, config, state, count=1) {
+  const ready=latest(state);
+  const room=available(config,state);
+  const escape=config.version===3 && escapeAllowance(config,state,count)>0;
+  if(config.version===3 && config.mode==="optimize" && !escape) return null;
   const pairs = eligiblePairs(state.archive, state.history, config,
     (a, b) => pairFacts(store, config, state, a.artifact, [b.artifact])[0]);
   for (const { parents, ancestor, units } of pairs) {
     const cross=config.version===3 ? mechanism({parents,ancestor},parents.map(id=>state.history[id]),units) : null;
+    if(cross) {
+      const sources=parents.map(id=>state.tickets[state.history[id].ticket]).filter(Boolean);
+      cross.contributors=sorted(new Set([...cross.contributors,...sources.flatMap(t=>repairExclusions(state,t))]));
+    }
+    if(cross && !ready.arms.some(arm=>canIntegrate(state,arm,cross) &&
+        fundProposal(config,ready.reviewers,arm,cross,room))) continue;
     if(cross?.level===3) return cross;
     try {
       const snapshot = unionSnapshot(store, config, { units, ancestorSnapshot: state.history[ancestor].snapshot,
@@ -466,7 +459,8 @@ function bestPair(store, config, state) {
 
 function reviewAuthor(state,ticket) {
   return {...ticketArm(state,ticket),critic:ticket.critic,
-    contributors:[...(ticket.exclusions ?? []),...(ticket.cross?.contributors ?? [])]};
+    contributors:[...(ticket.exclusions ?? []),...(ticket.cross?.contributors ?? []),
+      ...ticketResearchDispatches(state,ticket).map(d=>state.readiness.find(r=>r.epoch===d.epoch).arms.find(a=>a.id===d.arm).principal)]};
 }
 
 function repairExclusions(state,ticket) {
@@ -484,14 +478,8 @@ function currentArm(state,previous) {
     a.maxMoney<=previous.maxMoney && a.maxMs<=previous.maxMs);
 }
 
-function fundedPlan(config, state, author, room, initial = zeroBudget()) {
-  const timeout = config.evaluation.verifierRunner.timeoutMs;
-  if (!fits(initial, room)) return null;
-  const possible = selectPanel(latest(state).reviewers, author);
-  if (!possible.panel.length) return config.version===3 ? null : { ...possible, need: initial };
-  const allowed = selectPanel(latest(state).reviewers, author,
-    panel => fits(budgetAdd(initial, panelBudget(panel, timeout)), room));
-  return allowed.panel.length ? { ...allowed, need: budgetAdd(initial, panelBudget(allowed.panel, timeout)) } : null;
+function fundedPlan(config,state,author,room,initial) {
+  return fundPanel(config,latest(state).reviewers,author,room,initial);
 }
 
 function dispatch(state, ticket, arm, seq = 0) {
@@ -586,6 +574,7 @@ function protectedMetricsFor(config, parent, target) {
 }
 
 function proposalBrief(store, config, state, ticket) {
+  requireThat(!ticket.requiresPreflight,"PREFLIGHT_REQUIRED","Resume with current readiness before dispatching",3);
   const { snapshot, permitted } = startingPoint(store, config, state, ticket);
   const arm = ticketArm(state, ticket);
   const repair = ticket.repairOf ? state.history[ticket.repairOf] : null;
@@ -593,6 +582,7 @@ function proposalBrief(store, config, state, ticket) {
   const prior = researchList.findLast(item => item.status === "pending") ?? researchList.at(-1) ?? null;
   const settledCards = researchList.filter(item => item.card).map(item => ({ receipt: item.card, ...store.json(item.card) }));
   const proposer = state.dispatches.findLast(item => item.ticket === ticket.id && item.arm === ticket.arm);
+  if(config.version===3 && proposer.status==="pending" && prior?.status!=="pending") proposer.handedOff=true;
   const parents = ticket.parents.map(id => state.history[id]);
   const primary = primaryOf(state, ticket);
   const focus = permitted ?? sorted(new Set(parents.flatMap(parent =>
@@ -644,10 +634,10 @@ function proposalBrief(store, config, state, ticket) {
 function portfolio(store,config,state,count) {
   const room=available(config,state);
   const arms=latest(state).arms;
-  const pair=arms.some(a=>a.role==="combine") ? bestPair(store,config,state) : null;
-  return schedule(config,state,arms,count,(arm,pair)=>fundedPlan(config,state,
-    {...arm,contributors:pair?.contributors},room,addNeeds([publicNeed(config,pair),armNeed(arm),
-      ...(pair?.level===1?[unionNeed(config)]:[])])),needs=>fits(addNeeds(needs),room),pair);
+  const pair=arms.some(a=>a.role==="combine") ? bestPair(store,config,state,count) : null;
+  const judges=latest(state).reviewers;
+  return schedule(config,state,arms,count,(arm,pair)=>fundProposal(config,judges,arm,pair,room),
+    needs=>fits(addNeeds(needs),room),pair);
 }
 
 function selectTransition(store, config, state, tx, { parallel = false, action = null } = {}) {
@@ -675,9 +665,11 @@ function selectTransition(store, config, state, tx, { parallel = false, action =
   let choice = null;
   if (pending) {
     const prior = ticketArm(state, pending);
-    const arm = arms.find(arm => arm.id === prior.id && affordable([arm])) ??
-      arms.find(arm => arm.role === prior.role && affordable([arm]));
-    if (arm) choice = { arm, research: null, pair: null };
+    const eligible=arm=>repairAllowed(config,state,arm) && affordable([arm]);
+    const arm = arms.find(arm => arm.id === prior.id && eligible(arm)) ??
+      arms.find(arm => arm.role === prior.role && eligible(arm));
+    if (arm) choice = { arm, research: null, pair: null,
+      escape:config.version===3 && config.mode==="optimize" && arm.role!=="reflective_diff" };
     else {
       pending.status = "REJECTED";
       pending.reason = "REPAIR_UNAVAILABLE";
@@ -687,7 +679,10 @@ function selectTransition(store, config, state, tx, { parallel = false, action =
   const isV2 = config.version >= 2;
   const incumbent = isV2 ? endpointIncumbent(state.archive, state.history, config) : null;
   let forceExploit = false;
-  if (!choice && config.version===3) choice=action ?? portfolio(store,config,state,1)[0];
+  if (!choice && config.version===3) {
+    if(action?.escape && !escapeAllowance(config,state,1)) action=null;
+    choice=action ?? portfolio(store,config,state,1)[0];
+  }
   if (!choice && config.version===2) {
     const streak = nonmaterialRoundStreak(state);
     const alreadyExploitedIncumbent = current.some(ticket =>
@@ -717,9 +712,11 @@ function selectTransition(store, config, state, tx, { parallel = false, action =
   if (!choice) return { phase: state.phase, reason: arms.some(arm => !["research", "combine"].includes(arm.role))
     ? "UNFUNDED_PATH" : "NO_READY_PROPOSER", closeRound: config.version===3 || arms.some(arm => !["research", "combine"].includes(arm.role)) };
   const { arm, research, pair } = choice;
-  const plan = fundedPlan(config, state, {...arm,contributors:repairing ? exclusions : pair?.contributors}, remaining, addNeeds([publicNeed(config,pair), armNeed(arm),
+  const contributors=repairing ? exclusions : research && config.version===3 ? [research.principal] : pair?.contributors;
+  const plan = fundedPlan(config, state, {...arm,contributors}, remaining, addNeeds([publicNeed(config,pair), armNeed(arm),
     ...(pair?.level===1 ? [unionNeed(config)] : []),
     ...(research ? [armNeed(research)] : [])]));
+  requireThat(plan,"UNFUNDED_PATH",undefined,5);
   const ordinal = state.nextAttempt++;
   const id = hash("ticket", [config.contractHash, ordinal]);
   const island = repairing ? pending.island : choice.island ?? ordinal % config.profile.islands;
@@ -756,7 +753,11 @@ function selectTransition(store, config, state, tx, { parallel = false, action =
     ticket.fidelity="F0";
     ticket.blindPanel=true;
     ticket.calibration=(state.calibration ?? []).filter(row=>row.length===3).map(row=>row.slice(0,2));
-    if (choice.escape) state.escapes=(state.escapes ?? 0)+1;
+    if (choice.escape) {
+      requireThat(escapeAllowance(config,state,0)>0,"ESCAPE_QUOTA_EXCEEDED",undefined,3);
+      ticket.escape=true;
+      state.escapes=(state.escapes ?? 0)+1;
+    }
     if(config.mode==="optimize" && !choice.escape)
       ticket.editBudget={maxUnits:config.profile.exploitMaxUnits,maxPatchBytes:state.trust?.radius ?? config.profile.exploitMaxPatchBytes};
     if (pair) {
@@ -773,7 +774,8 @@ function selectTransition(store, config, state, tx, { parallel = false, action =
   if (pair && config.version!==3) state.archive.usedPairs.push(pair.parents);
   for (const parent of new Set(parents)) state.archive.offspring[parent] = (state.archive.offspring[parent] ?? 0) + 1;
   if (research) ticket.researchDispatch = dispatch(state, ticket, research).id;
-  dispatch(state, ticket, arm);
+  const issued=dispatch(state, ticket, arm);
+  if(config.version===3) issued.handedOff=!research;
   state.tickets[id] = ticket;
   syncActive(state);
   const slotNum = current.filter(t => !t.repairOf).length + (repairing ? 0 : 1);
@@ -845,8 +847,9 @@ export function selectBatch(store, input) {
     requireThat(Number.isSafeInteger(requested) && requested >= 1 && requested <= config.profile.slots,
       "INVALID_BATCH_COUNT");
     const selected = [];
+    const slotsLeft=config.profile.slots-roundTickets(state).filter(t=>!t.repairOf).length;
     const actions=config.version===3 && !roundTickets(state).some(t=>t.status==="REPAIRABLE")
-      ? portfolio(store,config,state,Math.min(requested,config.limits.attempts-state.nextAttempt)) : [];
+      ? portfolio(store,config,state,Math.min(requested,slotsLeft,config.limits.attempts-state.nextAttempt)) : [];
     let stopInfo = null;
     for (let i = 0; i < requested; i++) {
       const res = selectTransition(store, config, state, tx, { parallel: true,action:actions[i] });
@@ -889,6 +892,7 @@ export function requestResearch(store, input) {
     else {
       ticket.researchDispatches = [...new Set([...ticketResearchIds(ticket), item.id])];
     }
+    if(config.version===3) requireThat(replanPending(config,state,tx,ticket),"UNFUNDED_PATH","Independent verification required",5);
     const bottleneck = typeof input.bottleneck === "string" && input.bottleneck.trim()
       ? input.bottleneck.trim() : ticket.target;
     logEvent(store, config, state, {
@@ -967,7 +971,10 @@ function finish(config, state, tx, ticket, status, reason, candidate = null, ext
   if (candidate) candidate.status = status;
   if (config.version===3 && candidate && status!=="ADMITTED") {
     state.archive.experimentalPopulation ??= [];
-    if(!state.archive.experimentalPopulation.includes(candidate.artifact)) state.archive.experimentalPopulation.push(candidate.artifact);
+    if(!state.archive.experimentalPopulation.includes(candidate.artifact)) {
+      state.archive.experimentalPopulation.push(candidate.artifact);
+      state.archive.experimentalPopulation.sort(compare);
+    }
   }
   if (ticket.pairKey) pairState(state.archive,ticket.parents,
     ["INCOMPLETE","CANCELLED"].includes(status)?"infra":candidate?.scalar!=null?"evaluated":"invalid");
@@ -1028,6 +1035,7 @@ function candidateGuard(store, config, state, ticket, workspace) {
   store.putSnapshot(imported.entries, imported.blobs);
   const candidate = candidateRecord(artifactHash(config.baseline, imported.hash), imported.hash, ticket);
   if (config.version===3) {
+    candidate.ordinal=ticket.ordinal;
     candidate.author=ticketArm(state,ticket).principal;
     candidate.model=ticketArm(state,ticket).model;
   }
@@ -1064,6 +1072,7 @@ function candidateGuard(store, config, state, ticket, workspace) {
 export function submit(store, input) {
   return store.mutate(requestId(input), ["submit", input], (config, state, tx) => {
     const ticket = state.tickets[input.ticket];
+    requireThat(!ticket?.requiresPreflight,"PREFLIGHT_REQUIRED","Resume with current readiness before dispatching",3);
     if(ticket?.status==="CRITIQUING") {
       const review=validateCritique(input.critique,config.scope);
       const task=state.dispatches.find(d=>d.id===ticket.criticOperation);
@@ -1169,12 +1178,13 @@ export function submit(store, input) {
     }
     const { candidate, inspection, start, units, reason } = guarded;
     const prior = state.history[candidate.artifact];
-    if (reason || prior && ticket.original!==candidate.artifact) {
+    const rejection=duplicateReason(candidate.artifact,prior,ticket.original,reason);
+    if (rejection) {
       if (!prior) {
         state.history[candidate.artifact] = candidate;
         candidate.eval = store.receipt({ ticket: ticket.id, stage: "guard", decision: reason });
       }
-      const out = finish(config, state, tx, ticket, "REJECTED", reason ?? "EXACT_DUPLICATE", prior ? null : candidate);
+      const out = finish(config, state, tx, ticket, "REJECTED", rejection, prior ? null : candidate);
       logEvent(store, config, state, {
         event: "candidate_evaluated", ticketObj: ticket, artifact: candidate.artifact, status: out.status, reason: out.reason,
       });
@@ -1203,8 +1213,9 @@ export function submit(store, input) {
     const prevBest = progress(state.archive, state.history, config).best;
     const context = evaluationContext(store, config, store.inputs(), tx, ticket.id);
     if(config.version===3) {
-      context.archive=state.archive;
-      context.history=state.history;
+      const opening=state.rewardBase ? openingArchive(state.rewardBase,state.history,config) : state;
+      context.archive=opening.archive;
+      context.history=opening.history;
       if(config.profile.critique && !ticket.critique) {
         const author=ticketArm(state,ticket);
         const stats=state.dispatches.filter(d=>d.arm===author.id && d.reward!==null);
@@ -1271,6 +1282,8 @@ export function submit(store, input) {
         if(config.version===3) {
           ticket.fidelity="F5";
         }
+        if(config.version===3 && !panelCurrent(state,ticket) && !replanPending(config,state,tx,ticket))
+          return finish(config,state,tx,ticket,"INCOMPLETE","VERIFIER_UNAVAILABLE",candidate);
         ticket.status = "VERIFYING";
         candidate.status = "VERIFYING";
         if (!ticket.panel.length) {
@@ -1346,8 +1359,9 @@ export function retryEval(store, input) {
     const prevBest = progress(state.archive, state.history, config).best;
     const context = evaluationContext(store, config, store.inputs(), tx, ticket.id);
     if(config.version===3) {
-      context.archive=state.archive;
-      context.history=state.history;
+      const opening=state.rewardBase ? openingArchive(state.rewardBase,state.history,config) : state;
+      context.archive=opening.archive;
+      context.history=opening.history;
     }
     const evalStarted = Date.now();
     const cCoord = combinedCoordOf(config);
@@ -1384,6 +1398,8 @@ export function retryEval(store, input) {
         if(config.version===3) {
           ticket.fidelity="F5";
         }
+        if(config.version===3 && !panelCurrent(state,ticket) && !replanPending(config,state,tx,ticket))
+          return finish(config,state,tx,ticket,"INCOMPLETE","VERIFIER_UNAVAILABLE",candidate);
         ticket.status = "VERIFYING";
         candidate.status = "VERIFYING";
         if (!ticket.panel.length) {
@@ -1406,8 +1422,8 @@ export function retryEval(store, input) {
 }
 
 function recordCalibration(state,ticket,stages) {
-  const sample=calibrationSample(stages.promotion,stages.minibatch?.candidateScalar,
-    stages.validation?.firstScalar,ticket.ordinal);
+  const sample=calibrationSample(stages.promotion,stages.minibatch?.candidateEndpoint,
+    stages.validation?.firstEndpoint,ticket.ordinal);
   if(!sample) return;
   // Old pairs have no sampling provenance. Do not fit to selectively
   // promoted observations or count a retried ticket twice.
@@ -1428,13 +1444,8 @@ function settleEvaluation(store,config,state,candidate,evaluation,parent) {
     const pending={...candidate,vector:evaluation.vector,scalar:evaluation.scalar,
       instances:evaluation.instances,correct:evaluation.correct,bounds:evaluation.bounds,
       pairedGain:evaluation.pairedGain};
-    route=classifyAdmissionRoute(state.archive,state.history,config,pending,parent);
-    if (route==="none" && config.version===3 && isReleaseEligible(pending,config)) {
-      // A matched gain can be significant even when an unpaired point
-      // estimate or a clipped QD bound fails to improve.
-      const best=selectIncumbent(state.archive,state.history,config);
-      if (!best || compareIncumbents(pending,best,config)<0) route="release_gain";
-    }
+    const opening=config.version===3 && state.rewardBase ? openingArchive(state.rewardBase,state.history,config) : state;
+    route=qualificationRoute(opening.archive,opening.history,config,pending,parent);
     if (route==="none") evaluation.decision="NO_ADMISSION_ROUTE";
   }
   if (config.version>=2) {
@@ -1460,6 +1471,8 @@ function readonlyEvidence(store, bundle, receipt) {
 export function verifyEval(store, input) {
   return store.mutate(requestId(input), ["verify-eval", input], (config, state, tx) => {
     const ticket = verifyingTicket(state, input);
+    if(config.version===3 && hasContradiction(store,state,ticket))
+      return finish(config,state,tx,ticket,"INCOMPLETE","REPLAY_FAILED",state.history[ticket.artifact],{passed:false});
     const candidate = state.history[ticket.artifact];
     let found = state.replays.find(item => item.ticket === ticket.id && item.bundle === ticket.bundle &&
       item.planEpoch === ticket.planEpoch && item.seat === input.seat);
@@ -1475,7 +1488,7 @@ export function verifyEval(store, input) {
         runner: hash("runner", verifierRunner), environment: config.environment,
         evaluation: response.execution, passed: response.passed };
       const receipt = store.receipt({ ...replay, error: response.error });
-      found = { ...replay, evaluation: receipt };
+      found = { ...replay, evaluation: receipt, ...(config.version===3 ? {error:response.error ?? null} : {}) };
       state.replays.push(found);
       if (!response.passed) {
         state.phase = "WAITING_VERIFIER";
@@ -1497,6 +1510,12 @@ export function verifyEval(store, input) {
         headline: `Round ${state.round + 1}: Replay seat ${input.seat} ${response.passed ? "PASS" : "FAIL"}`,
         verifyDetail: `Seat ${input.seat} (${seatReviewer?.model ?? seatReviewer?.principal ?? "reviewer"}): replay ${response.passed ? "PASS — awaiting vote" : `FAIL (${response.error})`}`,
       });
+      if(config.version===3 && response.error==="REPLAY_MISMATCH")
+        return finish(config,state,tx,ticket,"INCOMPLETE","REPLAY_FAILED",candidate,{passed:false,receipt});
+      if(config.version===3 && !panelCurrent(state,ticket)) {
+        refreshPanel(config,state,tx,ticket);
+        return ticketResult(ticket,{reason:"STALE_VERIFICATION"});
+      }
       return replayResult(state,ticket,found);
       });
     }
@@ -1516,6 +1535,7 @@ function verifyingTicket(state, input, forVote = false) {
   const ticket = state.tickets[input.ticket];
   requireThat(ticket && ticket.bundle === input.bundle && ticket.planEpoch === input.planEpoch &&
     isNatural(input.seat) && input.seat < ticket.panel.length, "STALE_VERIFICATION", undefined, 3);
+  if(state.version===3) requireThat(panelCurrent(state,ticket),"STALE_VERIFICATION","Refresh verification with resume",3);
   const existing = currentVotes(state, ticket).filter(vote => vote.seat === input.seat);
   requireThat(!forVote || !existing.some(vote => vote.verdict !== "INCOMPLETE"), "CONFLICT", "Seat already voted", 3);
   requireThat(activeTicketIds(state).includes(ticket.id) && ticket.status === "VERIFYING" &&
@@ -1524,16 +1544,22 @@ function verifyingTicket(state, input, forVote = false) {
   return ticket;
 }
 
+function repairAllowed(config,state,arm) {
+  return config.version!==3 || eligibleProposer(config,arm,escapeAllowance(config,state,1)>0);
+}
+
 function repairFunded(config, state, original) {
   const room = available(config, state);
   const author = ticketArm(state, original);
-  return latest(state).arms.some(arm => (arm.id === author.id || arm.role === author.role) &&
+  return latest(state).arms.some(arm => (arm.id === author.id || arm.role === author.role) && repairAllowed(config,state,arm) &&
     fundedPlan(config, state, {...arm,contributors:config.version===3 ? repairExclusions(state,original) : []}, room, addNeeds([publicNeed(config), armNeed(arm)])));
 }
 
 export function vote(store, input) {
   return store.mutate(requestId(input), ["vote", input], (config, state, tx) => {
     const ticket = verifyingTicket(state, input, true);
+    if(config.version===3 && hasContradiction(store,state,ticket))
+      return finish(config,state,tx,ticket,"INCOMPLETE","REPLAY_FAILED",state.history[ticket.artifact]);
     const replay = state.replays.find(item => item.ticket === ticket.id && item.bundle === ticket.bundle &&
       item.planEpoch === ticket.planEpoch && item.seat === input.seat && item.evaluation === input.receipt);
     requireThat(replay?.passed, "REPLAY_REQUIRED", undefined, 4);
@@ -1789,15 +1815,17 @@ export function closeRound(store, input) {
     const ready = config.version===3 || latest(state).arms.some(arm => !["research", "combine"].includes(arm.role));
     requireThat(full || reason || ready && !funded, "ROUND_HAS_AVAILABLE_SLOTS", undefined, 3);
     if (tickets.length) {
-      const prevRoundBest = state.rounds.length
-        ? state.rounds.at(-1).best
-        : config.version<3 ? baselineOf(state).scalar : utility(baselineOf(state),config);
-      const baseScalar = config.version<3 ? baselineOf(state).scalar : utility(baselineOf(state),config);
+      const baseline=baselineOf(state);
+      const baseScalar=config.version<3 ? baseline.scalar : utility(baseline,config);
+      const prevRoundBest=state.rounds.length ? state.rounds.at(-1).best :
+        config.version<3 || isReleaseEligible(baseline,config) ? baseScalar : null;
       const number = state.rounds.length + 1;
       rebuild(state.archive, state.history, config, number % config.profile.migration === 0);
       state.lessons = lessonsFrom(store, config, state);
       const summary = progress(state.archive, state.history, config);
-      const material = config.version===3 ? (config.mode==="optimize" ? summary.best!=null && (state.lastCheckpoint.best==null || summary.best-state.lastCheckpoint.best>config.profile.practicalGain) :
+      const material = config.version===3 ? (config.mode==="optimize" ? summary.incumbent!=null &&
+        (state.lastCheckpoint.incumbent==null || observedGain(state.history[summary.incumbent],
+          state.history[state.lastCheckpoint.incumbent],config)>config.profile.practicalGain) :
         summary.coverage>state.lastCheckpoint.coverage || summary.hv>state.lastCheckpoint.hv ||
         BigInt(summary.hvExact ?? 0)>BigInt(state.lastCheckpoint.hvExact ?? 0) || summary.best!=null && (state.lastCheckpoint.best==null || summary.best>state.lastCheckpoint.best)) : summary.best > state.lastCheckpoint.best &&
         summary.best - state.lastCheckpoint.best >= config.profile.scoreProgress ||
@@ -1851,9 +1879,10 @@ function cancelOutstanding(config, state, tx, ticket, reason="USER_STOP") {
   const pendingResearch = state.dispatches.some(d => researchIds.has(d.id) && d.status === "pending");
   for (const item of state.dispatches.filter(item => item.ticket === ticket.id && item.status === "pending")) {
     const arm = state.readiness.find(ready => ready.epoch === item.epoch).arms.find(arm => arm.id === item.arm);
-    // A selected researcher runs first. If it is unfinished, its child could not have begun.
+    // On-demand research can overlap an already issued proposal. Waive a
+    // v3 charge only for an explicitly withheld initial handoff.
     const isResearch = researchIds.has(item.id);
-    const charge = isResearch || !pendingResearch;
+    const charge = isResearch || !pendingResearch || config.version===3 && item.handedOff!==false;
     if (charge) {
       const { dispatches, activeMs, money } = armNeed(arm);
       if(config.version===3) item.cancelledCharge=true;
@@ -1886,7 +1915,33 @@ export function stop(store, input) {
   });
 }
 
+// Before a public result there have been no replay/vote charges. Replace
+// only the panel portion, leaving proposer, critic and evaluator funds alone.
+function replanPending(config,state,tx,ticket) {
+  release(tx,ticket,panelBudget(reviewers(state,ticket),config.evaluation.verifierRunner.timeoutMs));
+  const plan=fundedPlan(config,state,reviewAuthor(state,ticket),available(config,state));
+  if(!plan) return false;
+  ticket.planEpoch=state.readyEpoch;
+  ticket.panel=plan.panel.map(x=>x.principal);
+  ticket.tier=plan.tier;
+  delete ticket.requiresPreflight;
+  track(state,ticket,plan.need);
+  return true;
+}
+
+function panelCurrent(state,ticket) {
+  const old=reviewers(state,ticket);
+  const ready=latest(state).reviewers;
+  const author=reviewAuthor(state,ticket);
+  return old.length>0 && old.every(worker=>worker && ready.some(item=>canonical(item)===canonical(worker))) &&
+    selectPanel(ready,author,panel=>panel.length===old.length && panel.every(w=>ticket.panel.includes(w.principal))).panel.length>0;
+}
+
 function refreshPanel(config, state, tx, ticket) {
+  if(config.version===3 && hasContradiction(tx.store,state,ticket)) {
+    finish(config,state,tx,ticket,"INCOMPLETE","REPLAY_FAILED",state.history[ticket.artifact]);
+    return;
+  }
   const veto=state.ledger.find(v=>v.bundle===ticket.bundle && v.verdict==="VETO");
   if (ticket.blindPanel && veto) {
     finish(config,state,tx,ticket,"REJECTED","HARD_VETO",state.history[ticket.artifact]);
@@ -1897,7 +1952,7 @@ function refreshPanel(config, state, tx, ticket) {
   const nextReady = latest(state);
   const seat = expectedSeat(state, ticket);
   const old = reviewers(state, ticket);
-  const available = old.length && seat !== null && old.slice(seat).every(worker => nextReady.reviewers.some(item =>
+  const available = config.version===3 ? panelCurrent(state,ticket) : old.length && seat !== null && old.slice(seat).every(worker => nextReady.reviewers.some(item =>
     item.principal === worker.principal && item.family === worker.family && item.model === worker.model && item.transport === worker.transport));
   const replay = state.replays.find(item => item.ticket === ticket.id && item.planEpoch === ticket.planEpoch && item.seat === seat);
   if (available) {
@@ -1918,6 +1973,11 @@ function refreshPanel(config, state, tx, ticket) {
   state.phase = ticket.panel.length ? "ACTIVE" : "WAITING_VERIFIER";
   ticket.reason = ticket.panel.length ? null : "WAITING_VERIFIER";
   if (plan) track(state, ticket, plan.need);
+}
+
+function hasContradiction(store,state,ticket) {
+  return state.replays.some(r=>r.bundle===ticket.bundle && !r.passed &&
+    (r.error==="REPLAY_MISMATCH" || r.error===undefined && store.readReceipt(r.evaluation).error==="REPLAY_MISMATCH"));
 }
 
 const availableBudget = available;
@@ -1962,6 +2022,9 @@ export function resume(store, input) {
       if (ticket?.status === "VERIFYING") refreshPanel(config, state, tx, ticket);
       else if (config.version===3 && ["SELECTED","CRITIQUING"].includes(ticket?.status) && !currentProposer(state,ticket))
         cancelOutstanding(config,state,tx,ticket,"PROPOSER_UNAVAILABLE");
+      else if(config.version===3 && ["SELECTED","CRITIQUING"].includes(ticket?.status)) {
+        if(!replanPending(config,state,tx,ticket)) cancelOutstanding(config,state,tx,ticket,"VERIFIER_UNAVAILABLE");
+      }
       else if (ticket?.status === "SELECTED" && !ready.arms.some(item => item.id === ticket.arm &&
           item.principal === ticketArm(state, ticket).principal)) cancelOutstanding(config, state, tx, ticket);
     }
@@ -2037,7 +2100,7 @@ export function exportReport(store) {
     const route = candidate?.admissionRoute ?? (
       ticket.status === "ADMITTED"
         ? (endpointDelta !== null && endpointDelta > 0 ? "scalar_gain" : "pareto_frontier")
-        : ["REJECTED", "INCOMPLETE", "CANCELLED"].includes(ticket.status) ? "none" : "unknown"
+        : ["REJECTED", "INCOMPLETE", "CANCELLED"].includes(ticket.status) ? "none" : "pending"
     );
     let archiveContribution = "none";
     if (ticket.status === "ADMITTED" && candidate?.vector && Number.isSafeInteger(candidate.vector[endpoint])) {

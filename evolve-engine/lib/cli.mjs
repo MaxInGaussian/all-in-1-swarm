@@ -31,7 +31,7 @@ Commands
   example --mode optimize   Print a v3 policy template
   plan --input FILE         Validate a frozen contract without executing evaluators
   status --compact|--brief  Print a one-line summary
-  explain C2                Explain a candidate by C# or ticket ID
+  explain C2|TICKET_ID      Explain a candidate by label or full ticket ID
   audit                     Verify receipts, reservations, bundles and private manifest
   compare --artifacts A,B   Compare normalized scores
   init             Freeze the baseline and evaluate it
@@ -77,8 +77,11 @@ function argumentsFor(argv) {
   let command;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--compact" || arg==="--brief") flags.compact = true;
-    else if (command==="explain" && /^C(?:0|[1-9][0-9]*)$/i.test(arg) && !seen.has("ticket")) {
+    if (arg === "--compact" || arg==="--brief") {
+      requireThat(!flags.compact,"USAGE","Use only one of --brief or --compact");
+      flags.compact = true;
+    }
+    else if (command==="explain" && (isHash(arg) || /^C(?:0|[1-9][0-9]*)$/i.test(arg)) && !seen.has("ticket")) {
       seen.add("ticket");
       flags.ticket=arg;
     }
@@ -96,6 +99,17 @@ function argumentsFor(argv) {
     } else {
       requireThat(!command && commands.has(arg), "USAGE", `Unexpected argument ${arg}`);
       command = arg;
+    }
+  }
+  if(!flags.help) {
+    const allowed={
+      mode:["example","plan","init"], tail:["log"], ticket:["explain"],
+      artifacts:["compare"], compact:["status"], input:["plan","init","ambiguity","materialize",...transitions.keys()],
+    };
+    for(const [field,commands] of Object.entries(allowed)) {
+      if(flags[field]===undefined || commands.includes(command)) continue;
+      const option=field==="compact" ? "--compact/--brief" : "--"+field;
+      throw new EngineError("USAGE",option+" is not supported by "+command);
     }
   }
   return { ...flags, command };
@@ -195,15 +209,26 @@ function execute(flags, stdin) {
   const input = readInput(source, stdin, command === "materialize");
   if (command === "ambiguity") return ambiguity(Array.isArray(input) ? input : input?.interview);
   requireThat(isRecord(input), "INPUT_REQUIRED", `${command} requires a JSON object`);
-  if (command === "plan") {
+  if (command === "init" || command === "plan") {
     requireThat(flags.mode===undefined || flags.mode===input.config?.mode,"USAGE",
       "--mode must match the input contract. Generate a new example to change modes.");
+    if(command==="init") return init(flags,input);
     const {config}=planInit(flags,input);
     return {valid:true,version:config.version,mode:config.mode,baseline:config.baseline,limits:config.limits};
   }
-  if (command === "init") return init(flags, input);
   const store = openRun(flags);
   return (command === "materialize" ? exportSnapshot : transitions.get(command))(store, input);
+}
+
+function ticketDetail(ticket) {
+  const step={
+    SELECTED:"Awaiting proposal · submit the worker result",
+    CRITIQUING:"Awaiting critique · submit the critic result",
+    EVALUATING:"Evaluation in progress · check status",
+    VERIFYING:"Awaiting verifier evidence · run verify-eval and vote",
+    REPAIRABLE:"Repair available · run select",
+  }[ticket.status];
+  return step ?? ticket.reason ?? ticket.admissionRoute;
 }
 
 function human(result) {
@@ -226,7 +251,7 @@ export function main(argv = process.argv.slice(2), { stdin = process.stdin, stdo
     if(flags.json || ["schema","example"].includes(flags.command)) stdout.write(canonical(result)+"\n");
     else if(flags.command==="explain") {
       const ticket=result.ticket;
-      const title=ticket ? [result.label,ticket.status,ticket.reason || ticket.admissionRoute,
+      const title=ticket ? [result.label,ticket.status,ticketDetail(ticket),
         ticket.intent,ticket.target].filter(Boolean).join(" · ") : "C0 · Frozen baseline";
       const events=result.events.slice(-6).map(e=>[e.event,e.status,e.reason,e.verifier?.verdict].filter(Boolean).join(" · "));
       stdout.write([title,ticket?.hypothesis,...events,"Use --json for complete evidence."].filter(Boolean).join("\n")+"\n");
@@ -237,7 +262,7 @@ export function main(argv = process.argv.slice(2), { stdin = process.stdin, stdo
       const details=flags.command==="report" ? [
         "Stop reason "+(result.reason ?? "—")+" · Frontier "+result.frontierCount+" · Attempts "+result.attempts,
         "Finalist "+(result.finalist?.artifact ?? "none"),
-        ...result.ticketSummary.slice(-8).map(x=>"C"+(x.ordinal+1)+" "+x.status+" "+(x.reason || x.admissionRoute)),
+        ...result.ticketSummary.slice(-8).map(x=>"C"+(x.ordinal+1)+" "+x.status+" "+ticketDetail(x)),
         ...Object.entries(result.byProvider).map(([name,row])=>name+"  "+row.dispatches+" dispatches  "+row.money+" "+result.currency),
         "Use report --json for full evidence and lineage."] : [];
       stdout.write([...(result.warning ? [result.warning] : []),summary,...details].join("\n")+"\n");

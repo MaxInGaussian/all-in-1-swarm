@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { deploy,diagnose } from "./deployment.mjs";
+import { deploy,diagnose,uninstall } from "./deployment.mjs";
 import { fileURLToPath } from "node:url";
 
 const [command,flag] = process.argv.slice(2);
@@ -10,9 +10,6 @@ const legacyHome=path.join(home,".local","share","all-in-1-swarm");
 const base=path.resolve(process.env.ALL_IN_1_SWARM_DIR || (process.env.XDG_DATA_HOME ?
   path.join(process.env.XDG_DATA_HOME,"all-in-1-swarm") : legacyHome));
 const config = path.join(home,".gemini","config");
-const bin = path.join(home,".local","bin");
-const windows = process.platform === "win32";
-const tools = ["codex-bridge","coding-bridge","all-in-1-swarm-evolve","all-in-1-swarm-feishu","all-in-1-swarm"];
 const installed = fs.existsSync(config) &&
   path.resolve(path.dirname(fileURLToPath(import.meta.url)),"../..") === fs.realpathSync(config);
 
@@ -101,13 +98,7 @@ else if (command === "doctor") {
 } else if (command === "refresh-binaries" && installed) {
   deploy({home,base,refresh:true});
 } else if (command === "uninstall" && flag === "--keep-state" && installed) {
-  // Quarantine installed files for rollback, including local modifications.
-  const suffix = ".uninstalled-"+Date.now();
-  for (const target of [...tools.map(t=>path.join(bin,t+(windows?".cmd":""))),
-    ...["plugins/coding-bridge","plugins/codex-bridge","skills/all-in-1-swarm","skills/all-in-1-swarm-evolve",
-      "skills/all-in-1-swarm-optimize","feishu-bridge","evolve-engine"].map(t=>path.join(config,t))]) {
-    if (fs.lstatSync(target,{throwIfNoEntry:false})) fs.renameSync(target,target+suffix);
-  }
+  uninstall(home);
 } else {
   console.log("all-in-1-swarm doctor | version | refresh-binaries | uninstall --keep-state");
   if(!["--help","-h","help",undefined].includes(command)) process.exitCode=2;

@@ -1920,8 +1920,11 @@ export class FeishuBridge {
         }, resolved.repo);
       }
       if (parsed.subcommand !== "status") {
-        await this.#sendNoticeSafe(chatId,{title:cmd+" "+parsed.subcommand,template:"indigo",
-          body:evolutionDetail(event.chat_type==="group" ? groupSnapshot(resolved.readRes.snapshot) : resolved.readRes.snapshot,parsed.subcommand,parsed.tail)});
+        const snapshot=resolved.readRes.snapshot;
+        const mode=snapshot.mode==="optimize" ? "optimize" : "evolve";
+        await this.#sendNoticeSafe(chatId,{
+          title:"/all-in-1-swarm-"+mode+" "+parsed.subcommand+" · "+resolved.runId,template:"indigo",
+          body:evolutionDetail(event.chat_type==="group" ? groupSnapshot(snapshot) : snapshot,parsed.subcommand,parsed.tail)});
         return;
       }
       await this.#sendEvolveStatusCard(chatId, event.chat_type==="group"?groupSnapshot(resolved.readRes.snapshot):resolved.readRes.snapshot);

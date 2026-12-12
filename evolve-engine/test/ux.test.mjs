@@ -184,3 +184,63 @@ test("M5/M14 explain labels and isolate read-only verifier evidence from proposa
   assert.match(invoke(f,"explain","--ticket","C0").data,/Frozen baseline/);
   assert.equal(JSON.parse(invoke(f,"explain","--ticket","C1","--json").data).ticket.id,choice.ticket.id);
 });
+
+test("round 3 rejects irrelevant flags and mode mismatches before evaluation",t=>{
+  const f=fixture(t,{version:3,start:false});
+  const file=f.root+"/init.json";
+  fs.writeFileSync(file,JSON.stringify(f.input));
+  for(const cmd of ["plan","init"]) {
+    for(const flags of [["--mode","optimize"],["--mode","bad"],["--brief"],["--ticket","C1"],
+        ["--artifacts","A,B"],["--tail","2"]]) {
+      const out=invoke(f,cmd,"--input",file,...flags);
+      assert.equal(out.code,2,out.data);
+      assert.match(out.data,/USAGE/);
+    }
+  }
+  for(const flags of [["--mode","evolve"],["--input",file],["--tail","2"],["--ticket","C1"],
+      ["--artifacts","A,B"],["--brief","--compact"]]) {
+    const out=invoke(f,"status",...flags);
+    assert.equal(out.code,2,out.data);
+    assert.match(out.data,/USAGE/);
+  }
+  assert.equal(f.calls().length,0);
+  for(const cmd of ["plan","init"]) {
+    const out=invoke(f,cmd,"--input",file,"--mode","evolve","--json");
+    assert.equal(out.code,0,out.data);
+  }
+});
+
+test("pending reports and both positional explain identifiers give actionable steps",t=>{
+  const f=fixture(t,{version:3});
+  const {ticket}=f.select();
+  const label=invoke(f,"explain","C1");
+  assert.equal(label.code,0,label.data);
+  for(const args of [[ticket.id],["--ticket",ticket.id],["--ticket","C1"]])
+    assert.deepEqual(invoke(f,"explain",...args),label);
+  for(const text of [label.data,invoke(f,"report").data]) {
+    assert.match(text,/C1.*SELECTED.*submit/);
+    assert.doesNotMatch(text,/SELECTED.*unknown|workspaceSeed/);
+  }
+});
+
+test("an ineligible opening baseline supplies no previous best or round delta",t=>{
+  const f=fixture(t,{version:3,start:false});
+  f.input.config.release.floors.quality=500000;
+  f.startRun("eligible");
+  const selection=f.select();
+  f.edit(selection,"score 50\n","quality 70\n");
+  let result=f.submit(selection);
+  assert.equal(result.status,"VERIFYING",result.reason);
+  while(result.status==="VERIFYING") result=f.vote(f.verify(result),"PASS");
+  assert.equal(result.status,"ADMITTED");
+  f.close();
+  const events=readRunLog(f.store).events;
+  const summary=events.find(e=>e.event==="round_closed").roundSummary;
+  assert.equal(summary.prevBest,null);
+  assert.equal(summary.prevBestDisplay,"n/a");
+  assert.equal(summary.deltaRoundDisplay,"n/a");
+  assert.equal(summary.best,500000);
+  const log=events.map(e=>e.message).join("\n");
+  assert.match(log,/Δbest n\/a/);
+  assert.doesNotMatch(log,/Δbest null/);
+});

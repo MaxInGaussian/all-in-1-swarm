@@ -1,4 +1,4 @@
-import { configFingerprint,readProbeCache } from "./cache.mjs";
+import { configFingerprint } from "./cache.mjs";
 import { assertProviderReady } from "./diagnostics.mjs";
 import { resolveProviderConfig } from "./config.mjs";
 import { createHash } from "node:crypto";
@@ -9,13 +9,11 @@ import { join, isAbsolute } from "node:path";
 const root = join(process.env.PLUGIN_DATA || join(homedir(), ".local","state"), "coding-bridge","sessions");
 const file = id => join(root,createHash("sha256").update(id).digest("hex")+".json");
 
-function fingerprint(input) {
-  const cfg=resolveProviderConfig(input.provider);
+function fingerprint(input,cfg,account) {
   const files=[join(homedir(),".claude","settings.json"),join(input.cwd,".claude","settings.json"),
     join(input.cwd,".claude","settings.local.json")];
-  const account=cfg.authMode==="oauth" ? readProbeCache()[cfg.provider]?.result : null;
   const defaults=[configFingerprint(cfg),account?.email,account?.account_id,account?.user_id,
-    account?.auth_method,account?.api_provider,cfg.provider,cfg.defaultModel,cfg.defaultEffort,cfg.baseUrl,cfg.authMode,
+    account?.auth_method,account?.api_provider,account?.raw_status,cfg.provider,cfg.defaultModel,cfg.defaultEffort,cfg.baseUrl,cfg.authMode,
     process.env.ANTHROPIC_MODEL,process.env.CLAUDE_CODE_EFFORT_LEVEL];
   const hash=createHash("sha256").update(JSON.stringify(defaults));
   for (const file of files) {
@@ -40,9 +38,9 @@ export async function inSession(input, reply, invoke) {
     if (!isAbsolute(input.cwd)) throw new Error("ABSOLUTE_CWD_REQUIRED");
     input.cwd=realpathSync(input.cwd);
   }
+  let saved;
   if (reply) {
     if (input.output_schema !== undefined) throw new Error("RESUME_SCHEMA_UNSUPPORTED");
-    let saved;
     try { saved = JSON.parse(readFileSync(file(id),"utf8")); } catch { throw new Error("UNKNOWN_SESSION"); }
     for (const [field,value] of Object.entries(saved)) {
       if (field==="fingerprint") continue;
@@ -52,16 +50,17 @@ export async function inSession(input, reply, invoke) {
         throw new Error("SESSION_MISMATCH " + field);
       input[field] = requested;
     }
-    const cfg=resolveProviderConfig(input.provider);
-    if(cfg.authMode==="oauth") await assertProviderReady(cfg);
-    if (!saved.fingerprint || fingerprint(input)!==saved.fingerprint) throw Error("SESSION_MISMATCH defaults");
     input[idKey] = id;
   }
   if (!input.cwd) throw new Error("ABSOLUTE_CWD_REQUIRED");
   const cfg=resolveProviderConfig(input.provider);
-  if(!reply && cfg.authMode==="oauth") await assertProviderReady(cfg);
-  const identity=fingerprint(input);
-  const result = await invoke(input);
+  // Recheck the live account before binding or resuming a conversation.
+  // Carry that exact result into the fingerprint instead of rereading a
+  // shared cache that a concurrent preflight may already have changed.
+  const status=await assertProviderReady(cfg,{refreshAccount:true});
+  const identity=fingerprint(input,cfg,cfg.authMode==="oauth" ? status : null);
+  if(reply && identity!==saved.fingerprint) throw Error("SESSION_MISMATCH defaults");
+  const result = await invoke(input,cfg);
   if (result.isError || input.ephemeral || input.dry_run) return result;
   const payload = JSON.parse(result.text);
   const session = payload[idKey] || id;

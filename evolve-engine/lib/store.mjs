@@ -1,4 +1,4 @@
-import { auditState,stateMac } from "./audit.mjs";
+import { auditState,migratePolicy,stateMac } from "./audit.mjs";
 import { EvaluationLease, recoverLeases } from "./operations.mjs";
 import { projection } from "./projection.mjs";
 import { activeTicketIds, checkLedger, syncActive } from "./accounting.mjs";
@@ -360,6 +360,7 @@ export class Store {
         else this.publish(view,state);
         return this.json(cached.resultHash);
       }
+      migratePolicy(config,state);
       const transaction = new Transaction(this, state, requestId, inputHash);
       const recovered=transaction.reconcile();
       if(recovered) {

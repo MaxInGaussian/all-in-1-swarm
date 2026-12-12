@@ -240,7 +240,7 @@ CORP_GW_ROLE=Internal codebase auditing and compliance verification
 **First-run cached `/v1/messages` probe.** On startup, `/all-in-1-swarm` calls `coding_bridge_status(verify_new: true)`:
 
 1. New or expired API entries receive a 16-token `POST <BASE_URL>/v1/messages` probe. The cache key includes provider, authentication mode, endpoint, model, credential and CLI version.
-2. A provider joins `ready_providers` only if it returns HTTP `200` with a valid Anthropic Messages body (`type: "message"` or a `content` array). OpenAI-style `choices` payloads, `401`s, and bad model ids fail loudly with actionable diagnostics.
+2. A provider joins `ready_providers` only if it returns an HTTP `2xx` success status with a valid Anthropic Messages body (`type: "message"` or a `content` array). OpenAI-style `choices` payloads, `401`s, and bad model ids fail loudly with actionable diagnostics.
 3. Verified fingerprints are cached in `~/.gemini/antigravity/plugin_data/coding-bridge/probe-cache.json` (`0600`), with a 12-hour lifetime for successful probes and 20 seconds for failures. Pass `force_verify: true` to re-test.
 
 </details>
@@ -300,7 +300,7 @@ Antigravity Native Swarm Coordinator (your main model)
 
 **`claude --bare -p` isolation.** Only `api_key` providers run under `--bare`, which ignores your OS keychain, Claude OAuth session, global hooks, plugins, LSP, auto-memory, and `CLAUDE.md`. Per-child env injection sets `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, while deleting `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, and Bedrock/Vertex/Foundry flags. Bearer mode sets `ANTHROPIC_AUTH_TOKEN` and an empty `ANTHROPIC_API_KEY`. Bearer and Claude OAuth omit `--bare` and use strict MCP configuration and empty `--setting-sources`. Use an OS sandbox for untrusted code.
 
-API dispatch requires a fresh successful check. Use `coding-bridge status --args '{"verify_new":true}'` to authorize API probes. Empty CLI input skips new API probes. Include `state:"READY"` on every v3 arm and reviewer at each preflight. Preserve unsigned v3 snapshots for inspection and start a new run to continue work.
+API dispatch requires a fresh successful check. Use `coding-bridge status --args '{"verify_new":true}'` to authorize API probes. CLI status skips new API probes unless `verify_new` or `force_verify` is explicitly true. Include `state:"READY"` on every v3 arm and reviewer at each preflight. Preserve unsigned v3 snapshots for inspection and start a new run to continue work.
 
 Pipe `{"verify_new":false}` to `coding-bridge status` to skip new API probes. Use `--stdin` for delayed input. The doctor command defaults to offline checks. Only workspace reviews include non-ignored untracked file contents. Complete reviews split at file boundaries into up to 16 parts of 80,000 bytes each. Review the entire change locally if coverage is incomplete.
 

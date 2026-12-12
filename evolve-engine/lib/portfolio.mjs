@@ -10,7 +10,7 @@ export function complementarity(state,arms) {
   for(const d of state.dispatches) {
     const t=state.tickets[d.ticket], arm=index.get(d.arm);
     if(!arm || !t || t.arm!==d.arm || !Number.isInteger(d.reward)) continue;
-    const won=d.reward>0;
+    const won=t.status==="ADMITTED" && d.reward>0;
     for(const name of ["target/"+t.target,"role/"+arm.role]) {
       const key=JSON.stringify([arm.family,name]);
       const stats=groups.get(key) ?? {n:0,wins:0};

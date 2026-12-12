@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { PROBE_TIMEOUT_SEC, runProcess } from "./process.mjs";
 import { BUILTIN_PROVIDERS, getEnvFilePath, discoverAllProviders } from "./config.mjs";
-import { fresh, boundedMap, configFingerprint, readProbeCache, writeProbeCache } from "./cache.mjs";
+import { fresh, sharedProbe, cachedProbe, configFingerprint, readProbeCache, writeProbeCache } from "./cache.mjs";
 import { probeAnthropicEndpoint } from "../providers/anthropic-compatible.mjs";
 import { checkClaudeOAuthStatus } from "../providers/claude.mjs";
 import { maskKey, resolveClaudeBin, resolveGrokBin, resolveCursorBin, resolveDevinBin, buildGrokEnv, buildCursorEnv, buildDevinEnv } from "./capabilities.mjs";
@@ -40,12 +40,22 @@ export async function pingEndpoint(baseUrl) {
   }
 }
 
-function dispatchFingerprint(cfg,bin) {
+function executableIdentity(bin) {
   const stat=bin && statSync(bin,{throwIfNoEntry:false});
-  return configFingerprint({...cfg,cliVersion:[bin,stat?.mtimeMs,stat?.size]});
+  return [bin,stat?.mtimeMs,stat?.size];
+}
+
+function capability(cfg,bin,version) {
+  return configFingerprint({...cfg,cliVersion:[...executableIdentity(bin),version.stdout,version.stderr]});
+}
+
+function readVersion(bin,env) {
+  return sharedProbe("version:"+JSON.stringify(executableIdentity(bin)),()=>
+    runProcess(bin,["--version"],{cwd:homedir(),env:env?.(),timeoutSec:PROBE_TIMEOUT_SEC}));
 }
 
 export function validateProbeControls(input) {
+  if(!input || typeof input!=="object" || Array.isArray(input)) throw Error("Expected a JSON object");
   for(const key of Object.keys(input)) {
     if(!["verify_new","force_verify","ping"].includes(key) || typeof input[key]!=="boolean")
       throw Error("Invalid probe control "+key+". Use a JSON boolean.");
@@ -65,35 +75,26 @@ export async function handleBridgeStatus(input={}) {
     for (const key of Object.keys(cache)) delete cache[key];
     writeProbeCache(cache);
   }
-  let cacheDirty = false;
-  async function cached(key, fingerprint, probe, ttl, ok) {
-    if (fresh(cache[key],fingerprint)) return cache[key].result;
-    const result = await probe();
-    cache[key] = {fingerprint,result,expires:Date.now()+(ok(result) ? ttl : 20000)};
-    cacheDirty = true;
-    return result;
-  }
   async function inspect([slug, bin, auth, env, list]) {
     const cfg = allProviders.get(slug);
     const enabled = cfg && !cfg.disabledByConfig;
     const missing = {exitCode:-1,stdout:"",stderr:""};
     if (!bin || (!enabled && !(slug === "claude-oauth" && [...allProviders.values()].some(c => c.authMode !== "oauth" && c.configured))))
       return [missing,{logged_in:false},[]];
-    const version = await runProcess(bin,["--version"],{cwd:homedir(),env:env?.(),timeoutSec:PROBE_TIMEOUT_SEC});
+    const version = await readVersion(bin,env);
     if (!enabled || version.exitCode !== 0) return [version,{logged_in:false},[]];
-    const fp = configFingerprint({...cfg,cliVersion:[bin,version.stdout,version.stderr]});
-    const status = await cached(slug,fp,()=>auth(bin),45000,x=>x.logged_in);
-    cache[slug].dispatch=dispatchFingerprint(cfg,bin);
-    const models = list && status.logged_in ? await cached(slug+"-models",fp,()=>list(bin),1800000,x=>x.length) : [];
+    const fp = capability(cfg,bin,version);
+    const status = await cachedProbe(slug,fp,()=>auth(bin),45000,x=>x.logged_in,forceVerify);
+    const models = list && status.logged_in ? await cachedProbe(slug+"-models",fp,()=>list(bin),1800000,x=>x.length,forceVerify) : [];
     return [version,status,models];
   }
   const [[ver,oauthStatus],[grokVer,grokStatus],[cursorVer,cursorStatus,cursorModels],
-    [devinVer,devinStatus,devinModels]] = await boundedMap([
+    [devinVer,devinStatus,devinModels]] = await Promise.all([
       ["claude-oauth",claudeBin,checkClaudeOAuthStatus],
       ["grok-oauth",grokBin,checkGrokOAuthStatus,buildGrokEnv],
       ["cursor-oauth",cursorBin,checkCursorOAuthStatus,buildCursorEnv,listCursorModels],
       ["devin-oauth",devinBin,checkDevinOAuthStatus,buildDevinEnv,listDevinModels],
-    ],inspect);
+    ].map(inspect));
   const doPing = input?.ping === true;
   const verifyNew = input?.verify_new !== false;
   const claudeAvailable = ver.exitCode === 0;
@@ -101,7 +102,7 @@ export async function handleBridgeStatus(input={}) {
   const cursorAvailable = cursorVer?.exitCode === 0;
   const devinAvailable = devinVer?.exitCode === 0;
   const entries = [...allProviders.values()];
-  const results = await boundedMap(entries,async (cfg) => {
+  const results = await Promise.all(entries.map(async (cfg) => {
       if (cfg.authMode === "oauth") {
         const isGrok = cfg.provider === "grok-oauth";
         const isCursor = cfg.provider === "cursor-oauth";
@@ -164,7 +165,7 @@ export async function handleBridgeStatus(input={}) {
 
       let ping = null;
       if (doPing && cfg.baseUrl && cfg.configured && !cfg.disabledByConfig) {
-        ping = await pingEndpoint(cfg.baseUrl);
+        ping = await sharedProbe("ping:"+configFingerprint(cfg),()=>pingEndpoint(cfg.baseUrl));
       }
 
       let anthropicCheck;
@@ -181,7 +182,7 @@ export async function handleBridgeStatus(input={}) {
           error: "Claude CLI (`claude`) is required to run Anthropic-compatible providers.",
         };
       } else {
-        const fp = configFingerprint({...cfg,cliVersion:[claudeBin,ver.stdout,ver.stderr]});
+        const fp = capability(cfg,claudeBin,ver);
         const cachedEntry = cache[cfg.provider];
         if (!forceVerify && fresh(cachedEntry,fp)) {
           anthropicCheck = {
@@ -189,10 +190,9 @@ export async function handleBridgeStatus(input={}) {
             cached: true,
           };
         } else if (verifyNew || forceVerify) {
-          const probe = await probeAnthropicEndpoint(cfg);
+          const probe=await cachedProbe(cfg.provider,fp,()=>probeAnthropicEndpoint(cfg),
+            43200000,x=>x.ok,forceVerify);
           anthropicCheck = { ...probe, cached: false };
-          cache[cfg.provider] = {fingerprint:fp,result:probe,dispatch:dispatchFingerprint(cfg,claudeBin),expires:Date.now()+(probe.ok ? 43200000 : 20000)};
-          cacheDirty = true;
         } else {
           anthropicCheck = {
             status: "unverified",
@@ -222,11 +222,7 @@ export async function handleBridgeStatus(input={}) {
           ...(ping ? { ping } : {}),
         },
       ];
-    });
-
-  if (cacheDirty) {
-    writeProbeCache(cache);
-  }
+    }));
 
   for (const [slug,p] of results) {
     const check = p.anthropic_check;
@@ -275,29 +271,32 @@ export async function handleBridgeStatus(input={}) {
   };
 }
 
-export async function assertProviderReady(cfg) {
+export async function assertProviderReady(cfg,{refreshAccount=false}={}) {
   if (cfg.disabledByConfig) throw new Error("PROVIDER_DISABLED");
-  const [bin,auth] = ({
-    "grok-oauth":[resolveGrokBin,checkGrokOAuthStatus],
-    "cursor-oauth":[resolveCursorBin,checkCursorOAuthStatus],
-    "devin-oauth":[resolveDevinBin,checkDevinOAuthStatus],
+  const [bin,auth,env] = ({
+    "grok-oauth":[resolveGrokBin,checkGrokOAuthStatus,buildGrokEnv],
+    "cursor-oauth":[resolveCursorBin,checkCursorOAuthStatus,buildCursorEnv],
+    "devin-oauth":[resolveDevinBin,checkDevinOAuthStatus,buildDevinEnv],
   })[cfg.provider] ?? [resolveClaudeBin,checkClaudeOAuthStatus];
-  const path=bin(), dispatch=dispatchFingerprint(cfg,path);
-  const cache=readProbeCache(), entry=cache[cfg.provider];
-  if (entry?.dispatch===dispatch && entry.expires>Date.now()) {
-    const result=entry.result;
-    if(result.http_status===429) throw Error("PROVIDER_LIMITED");
-    if((cfg.authMode==="oauth" ? result.logged_in : result.ok)!==true) throw Error("PROVIDER_BLOCKED");
-    return;
+  const oauth=cfg.authMode==="oauth";
+  const entry=readProbeCache()[cfg.provider];
+  if(oauth || entry?.expires>Date.now()) {
+    const path=bin();
+    if(!path) throw Error("PROVIDER_BLOCKED missing CLI");
+    const version=await readVersion(path,env);
+    if(version.exitCode!==0) throw Error("PROVIDER_BLOCKED version check failed");
+    const fp=capability(cfg,path,version);
+    if(oauth) {
+      const status=await cachedProbe(cfg.provider,fp,()=>auth(path),45000,x=>x.logged_in,refreshAccount);
+      if(!status.logged_in) throw Error("PROVIDER_BLOCKED "+(status.status ?? "not logged in"));
+      return status;
+    }
+    const current=readProbeCache()[cfg.provider];
+    if(!fresh(current,fp)) throw Error("PROVIDER_STALE. Verify this CLI version before dispatch.");
+    if(current.result.http_status===429) throw Error("PROVIDER_LIMITED");
+    if(current.result.ok!==true) throw Error("PROVIDER_BLOCKED");
+    return current.result;
   }
-  if(cfg.authMode==="oauth") {
-    const result=await auth(path);
-    cache[cfg.provider]={dispatch,result,expires:Date.now()+(result.logged_in?45000:20000)};
-    writeProbeCache(cache);
-    if(result.logged_in!==true) throw Error("PROVIDER_BLOCKED "+(result.status ?? "not logged in"));
-    return;
-  }
-
   if (!cfg.configured) {
     throw new Error(
       `Provider "${cfg.provider}" (${cfg.envPrefix}) is missing required config fields: ${cfg.missingFields.join(", ")}. Update ${cfg.envFile} (hot-reloaded on next call, no restart needed).`

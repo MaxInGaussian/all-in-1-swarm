@@ -1178,8 +1178,9 @@ export function buildEvolveRoundCard(
   const roundNum = latest?.number || snap.completedRounds || 0;
   const maxRounds = snap.maxRounds || 0;
 
-  const baseScore = scoreOf(snap,snap.baseline) ?? 0;
-  const prevBest = latest && "prevBest" in latest ? latest.prevBest : baseScore;
+  const baseScore = scoreOf(snap,snap.baseline);
+  const prevBest = latest && "prevBest" in latest ? latest.prevBest :
+    snap.baseline?.eligible===false ? null : baseScore;
   const curBest = latest && "best" in latest ? latest.best : scoreOf(snap,snap.best);
   const deltaPrev = difference(curBest,prevBest);
   const deltaBase = difference(curBest,baseScore);
@@ -1187,7 +1188,8 @@ export function buildEvolveRoundCard(
   const improved = Boolean(latest?.material) || deltaPrev > 0;
   const hasSplitOrVeto = Boolean(latest?.split) || (latest?.vetoedCount || 0) > 0;
   const template = improved ? "green" : hasSplitOrVeto ? "orange" : "blue";
-  const arrow = deltaPrev > 0 ? "▲" : deltaPrev < 0 ? "▼" : "→";
+  const change=deltaPrev==null ? null : snap.scoreCoord?.direction==="min" ? -deltaPrev : deltaPrev;
+  const arrow = change==null ? "" : change>0 ? "▲" : change<0 ? "▼" : "→";
 
   const tags = [
     { text: `R${roundNum}/${maxRounds || "?"}`, color: template },

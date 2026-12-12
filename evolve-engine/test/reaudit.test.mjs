@@ -65,8 +65,10 @@ for(const change of ["removed","repriced","available"]) test("critique refresh w
 });
 
 test("opposite approval orders produce identical rewards and next route",t=>{
+  // Fresh fixture paths change the pinned evaluator and its experiment key.
+  const f=fixture(t,{version:3,arms,profile:{slots:2},start:false});
   function run(reverse) {
-    const f=fixture(t,{version:3,arms,profile:{slots:2}});
+    f.startRun(reverse?"reverse":"forward");
     const pending=selectBatch(f.store,f.request()).selected.map((s,i)=>{
       f.edit(s,"score 60\nnote "+i+"\n");
       return f.submit(s);
@@ -75,7 +77,7 @@ test("opposite approval orders produce identical rewards and next route",t=>{
     f.close();
     audit(f);
     const next=f.select();
-    return {rewards:f.store.state().dispatches.slice(0,2).map(d=>d.reward),family:next.brief.arm.family};
+    return {experiment:f.store.config().experimentKey,rewards:f.store.state().dispatches.slice(0,2).map(d=>d.reward),family:next.brief.arm.family};
   }
   assert.deepEqual(run(true),run(false));
 });
@@ -102,6 +104,9 @@ test("matched gains govern noisy Optimize trust and proposer credit",t=>{
   assert.equal(state.tickets[x.ticket].observedGain,100000);
   assert.ok(state.dispatches[0].reward>0);
   assert.ok(state.trust.radius>=8192);
+  f.close();
+  assert.equal(f.store.state().rounds[0].material,true);
+  assert.equal(f.store.state().lastCheckpoint.incumbent,x.artifact);
   audit(f);
 });
 

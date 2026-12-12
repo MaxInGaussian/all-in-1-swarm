@@ -43,6 +43,7 @@ export async function checkCursorOAuthStatus(cursorBin) {
       return {
         logged_in: loggedIn,
         status: loggedIn ? "verified" : "not_logged_in",
+        account_id: parsed.accountId ?? parsed.account_id ?? parsed.userId ?? parsed.user_id ?? null,
         ...(parsed.email ? { email: parsed.email } : {}),
         ...(!loggedIn ? { instructions } : {}),
       };

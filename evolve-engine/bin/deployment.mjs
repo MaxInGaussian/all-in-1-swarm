@@ -37,12 +37,53 @@ function realDirectory(dir,create=false) {
   if(!stat(dir)?.isDirectory()) throw Error("Unsafe install directory "+dir);
 }
 
-function validateParents(root,file) {
+function validateParents(root,file,{allowMissing=false}={}) {
+  realDirectory(root);
   let dir=root;
   for(const segment of path.relative(root,path.dirname(file)).split(path.sep).filter(Boolean)) {
+    if(segment==="..") throw Error("Unsafe target "+file);
     dir=join(dir,segment);
+    if(allowMissing && !stat(dir)) return;
     realDirectory(dir);
   }
+}
+
+// Installed skills may themselves be links. Only move their directory
+// entries, and never traverse a linked parent (including NTFS junctions).
+export function uninstall(home,windowsLayout=windows) {
+  const bin=join(home,".local","bin"), config=join(home,".gemini","config");
+  const targets=[
+    ...Object.keys(routes).map(name=>join(bin,name+(windowsLayout?".cmd":""))),
+    ...["plugins/coding-bridge","plugins/codex-bridge","skills/all-in-1-swarm",
+      "skills/all-in-1-swarm-evolve","skills/all-in-1-swarm-optimize",
+      "feishu-bridge","evolve-engine"].map(name=>join(config,name)),
+  ];
+  for(const target of targets) validateParents(home,target,{allowMissing:true});
+  const suffix=".uninstalled-"+randomUUID();
+  const moved=[];
+  try {
+    for(const target of targets) {
+      validateParents(home,target,{allowMissing:true});
+      if(!stat(target)) continue;
+      fs.renameSync(target,target+suffix);
+      moved.push(target);
+    }
+  } catch(error) {
+    for(const target of moved.reverse()) {
+      validateParents(home,target);
+      if(!stat(target)) fs.renameSync(target+suffix,target);
+    }
+    throw error;
+  }
+}
+
+const pluginArgument=name=>"${PLUGIN_ROOT}/scripts/"+path.basename(routes[name]);
+function usablePin(value) {
+  if(typeof value!=="string" || !path.isAbsolute(value)) return false;
+  try {
+    fs.accessSync(value,fs.constants.X_OK);
+    return fs.statSync(value).isFile();
+  } catch { return false; }
 }
 
 function check(command,args) {
@@ -108,12 +149,16 @@ export function deploy({home,base,source,refresh=false,publishSource=false,prepa
       const data=JSON.parse(fs.readFileSync(input));
       const server=data.mcpServers[key];
       server.command=process.execPath;
+      if(refresh) server.args=[pluginArgument(name)];
+      if(!Array.isArray(server.args) || server.args.length!==1 || server.args[0]!==pluginArgument(name))
+        throw Error("Invalid MCP entrypoint for "+name);
       const env=envs[name]={};
       if(key==="models") env.CODING_BRIDGE_ENV=join(home,".config","coding-bridge.env");
       server.env??={};
       for(const k of key==="codex"?["CODEX_BIN"]:["CLAUDE_BIN","GROK_BIN","CURSOR_BIN","DEVIN_BIN"]) {
+        const pin=tools[k] || (refresh && usablePin(server.env[k]) ? server.env[k] : "");
         delete server.env[k];
-        if(tools[k]) env[k]=tools[k];
+        if(pin) env[k]=pin;
       }
       Object.assign(server.env,env);
       const output=join(stage,rel);
@@ -195,7 +240,10 @@ export function diagnose(home) {
       if(name.endsWith("-bridge")) {
         const data=JSON.parse(fs.readFileSync(join(config,"plugins",name,"mcp_config.json")));
         const server=data.mcpServers[name==="codex-bridge"?"codex":"models"];
-        if(server.command!==process.execPath) throw Error("stale Node command");
+        if(server.command!==process.execPath || !usablePin(server.command)) throw Error("stale Node command");
+        if(!Array.isArray(server.args) || server.args.length!==1 ||
+            ![pluginArgument(name),entry].includes(server.args[0]))
+          throw Error("stale MCP entrypoint for "+name);
         for(const [key,value] of Object.entries(server.env??{})) if(key.endsWith("_BIN")) {
           if(!content.includes(value)) throw Error("stale "+key);
           verifyPin(key,value);

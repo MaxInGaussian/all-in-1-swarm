@@ -137,7 +137,7 @@ export function fixture(t, { mode = "evolve", version, tier = "deterministic", p
     profile: { slots: 1, batch: 2, ...profile },
   } };
   const result = start ? machine.init(options, input) : null;
-  const store = start ? machine.openRun(options) : null;
+  let store = start ? machine.openRun(options) : null;
   let id = 0;
   const request = () => ({ requestId: `test-${++id}` });
   function signed(operation, worker, response, status = "ok") {
@@ -146,7 +146,12 @@ export function fixture(t, { mode = "evolve", version, tier = "deterministic", p
     return { ...body, mac: signDispatch(inputs.coordinatorKey, body) };
   }
   return {
-    root, repo, options, input, preflight, store, result, request, signed, failMarker,
+    root, repo, options, input, preflight, get store() { return store; }, result, request, signed, failMarker,
+    startRun(run) {
+      const target={...options,run};
+      machine.init(target,{...input,...request()});
+      store=machine.openRun(target);
+    },
     setEvalFailure(rule) {
       if (rule === null) fs.rmSync(failMarker, { force: true });
       else fs.writeFileSync(failMarker, JSON.stringify(rule));

@@ -244,7 +244,7 @@ CORP_GW_ROLE=Internal codebase auditing and compliance verification
 `coding_bridge_status(verify_new: true)`：
 
 1. 新配置和缓存过期的 API 会收到一次 16 token 的 `POST <BASE_URL>/v1/messages` 探测。缓存按服务商、认证模式、地址、模型、凭据和 CLI 版本区分。
-2. 只有返回 HTTP `200` 且响应体是合法 Anthropic Messages 结构（`type: "message"` 或 `content` 数组）的 Provider 才会进入 `ready_providers`。OpenAI 风格的 `choices` 响应、`401`、错误模型 ID 都会立刻失败并给出可操作的诊断信息。
+2. 只有返回 HTTP `2xx` 成功状态且响应体是合法 Anthropic Messages 结构（`type: "message"` 或 `content` 数组）的 Provider 才会进入 `ready_providers`。OpenAI 风格的 `choices` 响应、`401`、错误模型 ID 都会立刻失败并给出可操作的诊断信息。
 3. 已验证的指纹会缓存到 `~/.gemini/antigravity/plugin_data/coding-bridge/probe-cache.json`（`0600`），成功记录有效期为 12 小时，失败记录为 20 秒。传入 `force_verify: true` 可重新测试。
 
 </details>
@@ -315,7 +315,7 @@ Claude OAuth 会话、全局 Hook、插件、LSP、自动记忆与 `CLAUDE.md`�
 
 Bearer 模式设置 `ANTHROPIC_AUTH_TOKEN` 并清空 `ANTHROPIC_API_KEY`。Bearer 和 Claude OAuth 都省略 `--bare`，使用严格的 MCP 配置和空的 `--setting-sources`。运行不受信任的代码仍需操作系统沙箱。
 
-API 派发需要有效的成功探测记录。用 `coding-bridge status --args '{"verify_new":true}'` 授权 API 探测。命令行输入为空时跳过新的 API 探测。v3 每次预检要求所有工蜂和评审者都带有 `state:"READY"`。未签名的 v3 快照仅供查看，请保留原件并新建运行。
+API 派发需要有效的成功探测记录。用 `coding-bridge status --args '{"verify_new":true}'` 授权 API 探测。命令行状态查询仅在显式设置 `verify_new` 或 `force_verify` 为 true 时才会发起新的 API 探测。v3 每次预检要求所有工蜂和评审者都带有 `state:"READY"`。未签名的 v3 快照仅供查看，请保留原件并新建运行。
 
 向 `coding-bridge status` 传入管道数据 `{"verify_new":false}` 可跳过新 API 探测。输入有延迟时请加 `--stdin`。`doctor` 默认离线。只有工作区评审包含未被忽略的未跟踪文件内容。完整评审按文件拆分，最多 16 份，每份 80,000 字节。覆盖不全时须在本地核对全部变更。
 

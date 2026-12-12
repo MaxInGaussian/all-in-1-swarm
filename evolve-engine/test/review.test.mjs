@@ -239,7 +239,7 @@ test("M1–M4 cold-start diversification, island allocation and learned pair cre
   assert.ok(counts.slice(1).every(n=>n>counts[0]*2),String(counts));
   const cold=complementarity(s,arms)(arms[0],"score");
   s.dispatches=arms.map((arm,i)=>({ticket:String(i),arm:arm.id,reward:i===0?100000:-100000}));
-  for(const [i,arm] of arms.entries()) Object.assign(s.tickets[i],{target:"score",arm:arm.id,round:0});
+  for(const [i,arm] of arms.entries()) Object.assign(s.tickets[i],{target:"score",arm:arm.id,round:0,status:i===0?"ADMITTED":"REJECTED"});
   const warm=complementarity(s,arms)(arms[0],"score");
   assert.ok(warm.probabilities["target/score"]>cold.probabilities["target/score"]);
   assert.ok(warm.complements.get(arms[1].family)>0);

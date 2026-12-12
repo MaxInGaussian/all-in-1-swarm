@@ -678,7 +678,14 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId, {exact=false}={
   const baselineScore=config.version>=3 ? baselineEndpoint : baselineScalar;
 
   const rounds = [];
-  let prevBest = baselineScore;
+  // v3 keeps the measured baseline even when it fails a release floor.
+  // Older snapshots may lack the archive's release-candidate index.
+  const eligibleBaseline=config.version<3 || (Array.isArray(archive.releaseCandidates)
+    ? archive.releaseCandidates.includes(baselineArtifact)
+    : baselineRec?.correct!==false && coords.every(({id,hardFloor})=>
+      Number.isSafeInteger(baselineRec?.vector?.[id]) &&
+      baselineRec.vector[id]>=Math.max(hardFloor ?? 0,config.release?.floors?.[id] ?? 0)));
+  let prevBest = eligibleBaseline ? baselineScore : null;
   for (const r of rawRounds) {
     const rBest = config.version>=3 && !r.incumbent ? null : Number.isFinite(r?.best) ? r.best : prevBest;
     const rTicketIds = Array.isArray(r?.tickets) ? r.tickets : [];
@@ -932,6 +939,7 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId, {exact=false}={
     combinedId: combinedCoord,
     baseline: {
       artifact: baselineArtifact,
+      eligible:eligibleBaseline,
       admitted: baselineRec?.status === "ADMITTED",
       scalar: baselineScalar,
       endpointScore: baselineEndpoint,

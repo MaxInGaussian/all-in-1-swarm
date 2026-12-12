@@ -35,16 +35,37 @@ export function writeProbeCache(cache) {
   }
 }
 
-export async function boundedMap(items, fn, width = 4) {
-  const values = [];
-  let next = 0;
-  await Promise.all(Array.from({length:Math.min(width,items.length)}, async () => {
-    while (next < items.length) {
-      const i = next++;
-      values[i] = await fn(items[i]);
-    }
-  }));
-  return values;
+// Requests share a single process-wide pool. Register queued work before
+// waiting for capacity so a second caller joins even a not-yet-started probe.
+const flights=new Map(), queue=[];
+let running=0;
+export function sharedProbe(key,probe) {
+  if(flights.has(key)) return flights.get(key);
+  const slot=new Promise(resolve=>{
+    if(running<4) { running++; resolve(); }
+    else queue.push(resolve);
+  });
+  const work=slot.then(probe).finally(()=>{
+    flights.delete(key);
+    if(queue.length) queue.shift()();
+    else running--;
+  });
+  flights.set(key,work);
+  return work;
+}
+
+export async function cachedProbe(key,fingerprint,probe,ttl,ok,force=false) {
+  const existing=readProbeCache()[key];
+  if(!force && fresh(existing,fingerprint)) return existing.result;
+  return sharedProbe(key+":"+fingerprint,async()=>{
+    const result=await probe();
+    // Merge with the latest records, including other providers which
+    // completed while this job was waiting for the network.
+    const cache=readProbeCache();
+    cache[key]={fingerprint,result,expires:Date.now()+(ok(result)?ttl:20000)};
+    writeProbeCache(cache);
+    return result;
+  });
 }
 
 export function fresh(entry, fingerprint) {

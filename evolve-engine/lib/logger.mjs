@@ -284,7 +284,7 @@ function formatEventLines(entry) {
     if (entry.status === "VERIFYING") {
       const bestMark = entry.isBetterThanBest ? " ★ NEW BEST CANDIDATE" : "";
       lines.push(
-        `${tag} | Submit -> VERIFYING] ${entry.candidateLabel} by ${who} | ${mbPart ? `${mbPart} [PASS] | ` : ""}Valset: ${s.validationDisplay} (Δparent ${s.deltaParentDisplay}, Δbest ${s.deltaBestDisplay}, Δbase ${s.deltaBaseDisplay}${bestMark}) | Route: ${entry.admissionRoute ?? "pass"} | Panel: ${entry.panelSize} | ${evalPart}`
+        `${tag} | Submit -> VERIFYING] ${entry.candidateLabel} by ${who} | ${mbPart ? `${mbPart} [PASS] | ` : ""}Valset: ${s.validationDisplay} (Δparent ${s.deltaParentDisplay}, Δbest ${s.deltaBestDisplay ?? "n/a"}, Δbase ${s.deltaBaseDisplay}${bestMark}) | Route: ${entry.admissionRoute ?? "pass"} | Panel: ${entry.panelSize} | ${evalPart}`
       );
       const objStr = formatObjectiveLine(s?.objectives);
       if (objStr) lines.push(`  Objectives: ${objStr}`);
@@ -398,7 +398,7 @@ export function buildScoreSummary(config, state, candidate, parent = null, stage
     deltaParentQ: deltaParent,
     deltaParentDisplay: deltaParent !== null ? formatCoordDelta(deltaParent, metric) : null,
     deltaBestQ: deltaBest, delta_previous_best: deltaBest,
-    deltaBestDisplay: deltaBest !== null ? formatCoordDelta(deltaBest, coordMap(config).get(bestId)) : null,
+    deltaBestDisplay: formatCoordDelta(deltaBest, metric),
     deltaBaseQ: deltaBase,
     deltaBaseDisplay: deltaBase !== null ? formatCoordDelta(deltaBase, metric) : null,
     objectives: objectiveBreakdown(config, candidate?.vector, parent?.vector ?? baseline?.vector),

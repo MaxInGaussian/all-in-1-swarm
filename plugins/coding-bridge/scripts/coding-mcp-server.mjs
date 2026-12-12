@@ -283,7 +283,11 @@ async function handleRequest(msg) {
 
     if (method === "tools/call") {
       const toolName = params?.name;
-      const args = params?.arguments || {};
+      const args = Object.hasOwn(params ?? {},"arguments") ? params.arguments : {};
+      if (!args || typeof args!=="object" || Array.isArray(args)) {
+        sendError(id,-32602,"Tool arguments must be a JSON object");
+        return;
+      }
       const res = await dispatchTool(toolName, args);
       if (!res) {
         sendError(id, -32601, `Unknown tool: ${toolName}`);
@@ -396,7 +400,10 @@ async function runCliMode(cliArgs) {
     }
   }
 
-  if(isOptionalArgsTool) validateProbeControls(parsedArgs);
+  if(isOptionalArgsTool) {
+    validateProbeControls(parsedArgs);
+    parsedArgs.verify_new ??= false;
+  }
   if (toolName === "doctor" || ["status","coding_bridge_status"].includes(toolName) && (cliArgs.includes("--brief") || cliArgs.includes("--offline"))) {
     const { discoverAllProviders } = await import("./lib/config.mjs");
     const providers = [...discoverAllProviders().values()].map(c => [c.provider,

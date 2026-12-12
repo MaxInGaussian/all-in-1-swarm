@@ -14,10 +14,10 @@ export function normalizeMode(mode = "readonly") {
   return mode;
 }
 
-export async function handleAgentRun(input) {
+export async function handleAgentRun(input,verifiedConfig) {
   const mode = normalizeMode(input.mode);
-  const cfg = resolveProviderConfig(input.provider);
-  await assertProviderReady(cfg);
+  const cfg = verifiedConfig ?? resolveProviderConfig(input.provider);
+  if(!verifiedConfig) await assertProviderReady(cfg);
 
   const cwd = validateCwd(input.cwd);
   if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
@@ -82,10 +82,10 @@ export async function handleAgentRun(input) {
   });
 }
 
-export async function handleAgentReply(input) {
+export async function handleAgentReply(input,verifiedConfig) {
   const mode = normalizeMode(input.mode ?? "readonly");
-  const cfg = resolveProviderConfig(input.provider);
-  await assertProviderReady(cfg);
+  const cfg = verifiedConfig ?? resolveProviderConfig(input.provider);
+  if(!verifiedConfig) await assertProviderReady(cfg);
 
   const cwd = validateCwd(input.cwd);
   if (

@@ -100,7 +100,7 @@ else if(args.includes("exec")){
         hook.write_text("""global.fetch=async()=>({ok:!process.env.FAIL,status:process.env.FAIL?429:200,
             text:async()=>JSON.stringify({type:'message',content:[{text:'OK'}]})});""")
         def check(force=False, fail=""):
-            return self.invoke("coding", "status", {"force_verify": force}, FAIL=fail,
+            return self.invoke("coding", "status", {"verify_new": True, "force_verify": force}, FAIL=fail,
                                NODE_OPTIONS="--require="+str(hook))["providers"]["glm"]["anthropic_check"]
         self.assertTrue(check()["ok"])
         self.assertTrue(check()["cached"])
@@ -205,7 +205,7 @@ else if (args[0]==='--version')"""))
         self.assertTrue(self.invoke("coding","run",args)["ok"])
         reply=dict(args,session_id="session-1")
         self.assertTrue(self.invoke("coding","reply",reply)["ok"])
-        self.assertEqual(self.log.read_text().count('"auth"'),1)
+        self.assertEqual(self.log.read_text().count('"auth"'),3)  # one per status, run and reply
         config.write_text(config.read_text()+"CLAUDE_OAUTH_MODEL=changed\n")
         self.assertIn("MISMATCH",self.invoke("coding","reply",reply)["error"])
         self.assertTrue(self.invoke("codex","run",self.input)["ok"])
@@ -394,6 +394,110 @@ else if (args[0]==='--version')"""))
             self.assertEqual(result["files_examined"],0)
             self.assertEqual(result["bytes_examined"],0)
 
+    def test_concurrent_status_coalesces_nine_probes_and_accepts_201(self):
+        cfg=Path(self.env["CODING_BRIDGE_ENV"])
+        with cfg.open("a") as out:
+            for i in range(8):
+                out.write(f"TEST{i}_BASE_URL=https://fixture{i}.invalid\nTEST{i}_MODEL=model\nTEST{i}_API_KEY=fake\n")
+        hook=self.home/"concurrent.cjs"
+        hook.write_text("""const fs=require("node:fs");
+let active=0;
+global.fetch=async url=>{
+  fs.appendFileSync(process.env.HOME+"/requests",JSON.stringify([url,++active])+"\\n");
+  await new Promise(r=>setTimeout(r,50));
+  active--;
+  return {ok:true,status:201,text:async()=>JSON.stringify({type:"message",content:[]})};
+};""")
+        opts=dict(NODE_OPTIONS="--require="+str(hook))
+        def mcp(args):
+            lines=[json.dumps(dict(jsonrpc="2.0",method="tools/call",id=i,
+                        params=dict(name="coding_bridge_status",arguments=x))) for i,x in enumerate(args)]
+            proc=self.bridge("coding",data="\n".join(lines)+"\n",**opts)
+            self.assertEqual(proc.returncode,0,proc.stderr)
+            return [json.loads(x) for x in proc.stdout.splitlines()]
+        errors=mcp([False,[],None,0,""])
+        self.assertEqual([item["error"]["code"] for item in errors],[-32602]*5)
+        self.assertFalse(self.log.exists())
+        for args in ({},{"force_verify":False},{"ping":False}):
+            self.assertEqual(self.invoke("coding","status",args,**opts)["providers"]["glm"]["state"],"CONFIGURED")
+        self.assertFalse((self.home/"requests").exists())
+        for controls in [{"verify_new":True},{"force_verify":True}]:
+            rows=mcp([controls,controls])
+            self.assertEqual(len(rows),2)
+            for row in rows:
+                body=json.loads(row["result"]["content"][0]["text"])
+                self.assertEqual(len(body["ready_providers"]),9)
+                self.assertEqual(body["providers"]["glm"]["anthropic_check"]["http_status"],201)
+            log=self.home/"requests"
+            probes=[json.loads(x) for x in log.read_text().splitlines()]
+            self.assertEqual(len(probes),9)
+            self.assertEqual(len(set(url for url,_ in probes)),9)
+            self.assertLessEqual(max(n for _,n in probes),4)
+            log.unlink()
+
+    def test_changed_version_with_same_executable_is_stale(self):
+        self.vendor.write_text(self.vendor.read_text().replace('console.log("codex 0.177.3")',
+                              'console.log(process.env.VENDOR_VERSION)'))
+        self.verify_api(VENDOR_VERSION="one")
+        args=dict(self.input,provider="glm")
+        self.assertTrue(self.invoke("coding","run",args,VENDOR_VERSION="one")["ok"])
+        change=dict(VENDOR_VERSION="two")
+        result=self.invoke("coding","status",{},**change)
+        self.assertEqual(result["providers"]["glm"]["state"],"STALE")
+        before=self.log.read_text().count('"--output-format"')
+        self.assertIn("PROVIDER_STALE",self.invoke("coding","run",args,**change)["error"])
+        self.assertEqual(before,self.log.read_text().count('"--output-format"'))
+        self.verify_api(**change)
+        self.assertTrue(self.invoke("coding","run",args,**change)["ok"])
+
+    def test_codex_session_is_bound_to_effective_login(self):
+        auth=self.home/".codex/auth.json"
+        auth.parent.mkdir()
+        def write(account,token):
+            auth.write_text(json.dumps({"tokens":{"account_id":account,"access_token":token}}))
+        write("first-account","secret-token")
+        self.assertTrue(self.invoke("codex","run",self.input)["ok"])
+        reply=dict(self.input,thread_id="thread-1")
+        write("first-account","rotated-token")
+        self.assertTrue(self.invoke("codex","reply",reply)["ok"])
+        write("second-account","rotated-token")
+        self.assertIn("SESSION_MISMATCH",self.invoke("codex","reply",reply)["error"])
+        write("first-account","rotated-token")
+        self.assertIn("SESSION_MISMATCH",self.invoke("codex","reply",reply,OPENAI_API_KEY="changed-key")["error"])
+        for path in (self.home/".local/state/codex-bridge/sessions").glob("*.json"):
+            self.assertNotRegex(path.read_text(),"first-account|secret-token|changed-key")
+
+    def test_refresh_preserves_external_pin_and_repairs_mcp_argv(self):
+        outside=self.home/"outside"
+        outside.mkdir()
+        pin=outside/"vendor-codex"
+        self.vendor.rename(pin)
+        # Deterministically simulate rediscovery missing codex even on developer machines.
+        which=self.home/"which"
+        which.write_text('#!/bin/sh\nif [ "$1" = codex ]; then exit 1; fi\nexec /usr/bin/which "$@"\n')
+        which.chmod(0o755)
+        env=dict(self.env,CLAUDE_BIN=str(pin),CODEX_BIN=str(pin))
+        subprocess.run(["node",str(ROOT/"evolve-engine/bin/admin.mjs"),"install",str(ROOT)],
+                       env=env,check=True,capture_output=True)
+        env.pop("CODEX_BIN")
+        admin=self.home/".local/bin/all-in-1-swarm"
+        path=self.home/".gemini/config/plugins/codex-bridge/mcp_config.json"
+        def refresh():
+            subprocess.run([admin,"refresh-binaries"],env=env,check=True,capture_output=True)
+            server=json.loads(path.read_text())["mcpServers"]["codex"]
+            self.assertEqual(server["env"]["CODEX_BIN"],str(pin))
+            self.assertIn(str(pin),(admin.parent/"codex-bridge").read_text())
+        refresh()
+        for field,bad in [("args",["${PLUGIN_ROOT}/scripts/missing.mjs"]),("command","/missing/node")]:
+            cfg=json.loads(path.read_text())
+            cfg["mcpServers"]["codex"][field]=bad
+            path.write_text(json.dumps(cfg))
+            result=subprocess.run([admin,"doctor"],env=env,capture_output=True,text=True)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn("refresh-binaries",result.stderr)
+            refresh()
+        subprocess.run([admin,"doctor"],env=env,check=True,capture_output=True)
+
     def test_oauth_refresh_invalidates_session_after_account_switch(self):
         cfg=Path(self.env["CODING_BRIDGE_ENV"])
         cfg.write_text(cfg.read_text().replace("CLAUDE_OAUTH_ENABLED=false","CLAUDE_OAUTH_ENABLED=true"))
@@ -402,6 +506,8 @@ else if (args[0]==='--version')"""))
 else if (args[0]==='--version')"""))
         args=dict(self.input,provider="claude-oauth")
         self.assertTrue(self.invoke("coding","run",args,ACCOUNT="first-account")["ok"])
+        immediate=self.invoke("coding","reply",dict(args,session_id="session-1"),ACCOUNT="second-account")
+        self.assertIn("SESSION_MISMATCH",immediate["error"])
         self.verify_api(ACCOUNT="second-account")
         result=self.invoke("coding","reply",dict(args,session_id="session-1"),ACCOUNT="second-account")
         self.assertIn("SESSION_MISMATCH",result["error"])

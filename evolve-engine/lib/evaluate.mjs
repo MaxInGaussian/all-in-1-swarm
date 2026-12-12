@@ -443,7 +443,7 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
     significant && !significant.passed ? "SIGN_TEST_FAILED" : !released ? "RELEASE_GAIN_FAILED" : "PASS";
   return { ...(config.version===3 ? {gradients:retrieve(diagnostics),futile:stopping?.futile ?? false,
     criterion:config.profile.criterion,eValue:stopping?.e?.toString() ?? null,
-    firstScalar:observations[0].vector[combinedId(config)],samples:observations.map(x=>x.vector[config.release.endpoint])} : {}),vector, instances, effect, pNumerator: significant?.pNumerator ?? null, pDenominator: significant?.pDenominator ?? null,
+    firstEndpoint:observations[0].vector[config.release.endpoint],samples:observations.map(x=>x.vector[config.release.endpoint])} : {}),vector, instances, effect, pNumerator: significant?.pNumerator ?? null, pDenominator: significant?.pDenominator ?? null,
     correct: gates, scalar: vector[combinedId(config)], checks, trials, receipts, decision,
     asi: observations.flatMap(item => item.asi) };
 }
@@ -532,6 +532,7 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
     parentScalar: Number.isSafeInteger(previous.vector?.[cId]) ? previous.vector[cId] : null,
     parentInstances: previous.instances ?? null,
     candidateVector: observation.vector ?? null,
+    ...(config.version===3 ? {candidateEndpoint:observation.vector?.[config.release.endpoint] ?? null} : {}),
     candidateScalar: Number.isSafeInteger(observation.vector?.[cId]) ? observation.vector[cId] : null,
     candidateInstances: observation.instances ?? null,
     improved: false,
@@ -546,7 +547,7 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
     owns(previous.vector, id) && score - previous.vector[id] >= config.profile.coordGain);
   stages.minibatch.improved = improved;
   if (config.version===3) {
-    const decision=promote(ticket.calibration ?? [],observation.vector[cId],config,ticket.ordinal);
+    const decision=promote(ticket.calibration ?? [],observation.vector[config.release.endpoint],config,ticket.ordinal);
     stages.promotion=decision;
     if(!decision.promote) return fail("F2_PRUNED",fields);
     fidelity="F3";
@@ -605,7 +606,7 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
   stages.validation = {
     cases: e.validation.cases,
     vector: full.vector ?? null,
-    ...(config.version===3 ? {firstScalar:full.firstScalar ?? null} : {}),
+    ...(config.version===3 ? {firstEndpoint:full.firstEndpoint ?? null} : {}),
     scalar: Number.isSafeInteger(full.scalar) ? full.scalar : null,
     instances: fullInstances ?? null,
     checks: full.checks ?? {},

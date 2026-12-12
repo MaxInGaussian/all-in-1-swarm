@@ -1451,3 +1451,48 @@ test("Group interviews require a direct message before creating a run",async t=>
   assert.equal(turns,0);
   assert.doesNotMatch(JSON.stringify(lark),/secret-file/);
 });
+
+test("inspection replies use the resolved run and mode even across aliases",async t=>{
+  const root=makeTempDir("resolved-mode-"), repo=join(root,"repo"), evolveStateDir=join(root,"runs");
+  mkdirSync(repo);
+  const config=loadConfig({env:{FEISHU_ALLOWED_OPEN_IDS:"ou_owner1",FEISHU_DEFAULT_CWD:repo,
+    FEISHU_STATE_DIR:join(root,"bridge"),EVOLVE_STATE_DIR:evolveStateDir,AGY_HOME:root},homeDir:root,cwd:repo});
+  const lark=makeFakeLark();
+  const bridge=new FeishuBridge(config,{larkClient:lark,runAgyTurnImpl:async()=>assert.fail("inspection dispatched work")});
+  t.after(async()=>{await bridge.stop();rmSync(root,{recursive:true,force:true});});
+  const runId="optim-demo";
+  writeMockEvolveRun({evolveStateDir,repo,runId,mode:"optimize"});
+  bridge.state.registerEvolveRun(runId,{repo,ownerScopeKey:"default:oc_chat_a:ou_owner1",mode:"optimize",status:"active"});
+  for(const action of ["budget","log","why","report"]) {
+    await bridge.handleIncomingEvent({chat_id:"oc_chat_a",chat_type:"p2p",message_id:"m_"+action,
+      sender_id:"ou_owner1",sender_type:"user",message_type:"text",content:"/evolve "+action+" --run "+runId});
+    const title=lark.sent.at(-1).card.header.title.content;
+    assert.match(title,new RegExp("all-in-1-swarm-optimize "+action+".*optim-demo"));
+  }
+});
+
+test("minimized metrics use physical direction and exclude an ineligible initial best",t=>{
+  const root=makeTempDir("min-baseline-"),repo=join(root,"repo"),evolveStateDir=join(root,"state"),runId="min";
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  mkdirSync(repo);
+  writeMockEvolveRun({repo,evolveStateDir,runId,baselineScalar:600000,
+    rounds:[{number:0,tickets:[],best:830000,incumbent:"first"}]});
+  const dir=join(computeEvolveProjectDir(evolveStateDir,repo).projectDir,runId);
+  for(const name of ["config","state"]) {
+    const file=join(dir,name+".json"), value=JSON.parse(readFileSync(file));
+    value.version=3;
+    if(name==="config") {
+      value.evaluation.coords[1].direction="min";
+      value.release.floors.throughput=700000;
+    }
+    writeFileSync(file,canonicalJson(value));
+  }
+  const snap=readEvolveRunPublic(evolveStateDir,repo,runId).snapshot;
+  assert.equal(snap.rounds[0].prevBest,null);
+  assert.equal(snap.rounds[0].deltaFromPrev,null);
+  assert.match(JSON.stringify(buildEvolveRoundCard(snap)),/unavailable/);
+  snap.rounds[0].prevBest=600000;
+  assert.match(JSON.stringify(buildEvolveRoundCard(snap)),/▼ -230.00/);
+  snap.rounds[0].prevBest=930000;
+  assert.match(JSON.stringify(buildEvolveRoundCard(snap)),/▲ \+100.00/);
+});

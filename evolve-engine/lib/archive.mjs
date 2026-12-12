@@ -1,7 +1,7 @@
 import { isHardFeasible,isReleaseEligible } from "./objectives.mjs";
 import { behaviorCell, migrateScore, replacement } from "./descriptors.mjs";
 import { pairKey } from "./crossover.mjs";
-import { measureProgress, selectIncumbent, utility } from "./objectives.mjs";
+import { measureProgress, selectIncumbent, compareIncumbents, utility } from "./objectives.mjs";
 import { MILLION, SCALE, canonical, clamp, compare, div, divide, exp, fromQ, hash, ln, mul, record, requireThat, sorted, toQ } from "./canonical.mjs";
 import { combinedId, coordinateWeights } from "./contract.mjs";
 
@@ -91,13 +91,21 @@ export function emptyArchive(baseline, config) {
 export function rebuild(archive, history, config, migrate = false) {
   const ids = config.evaluation.coords.map(coord => coord.id);
   const baseline = history[archive.baseline];
+  // Settlement order cannot break an uncertainty tie. Reconstruct each
+  // island from native admissions and explicit migrants in experiment order.
+  if(config.version===3) archive.admitted.sort((a,b)=>a===b ? 0 : a===archive.baseline ? -1 : b===archive.baseline ? 1 :
+    (history[a].ordinal ?? -1)-(history[b].ordinal ?? -1) || history[a].round-history[b].round || compare(a,b));
   const admitted = archive.admitted.map(id => history[id]);
   Object.assign(archive, frontier(admitted, ids));
   const frozen = archive.islands.map(island => [...new Set(island.residents)]);
   if (config.version===3) {
+    for(const island of archive.islands) {
+      island.migrants ??= island.residents.filter(id=>id!==archive.baseline && history[id].island!==island.id);
+      frozen[island.id]=admitted.filter(x=>x===baseline || x.island===island.id || island.migrants.includes(x.artifact)).map(x=>x.artifact);
+    }
     archive.releaseCandidates=admitted.filter(x=>isReleaseEligible(x,config)).map(x=>x.artifact);
     archive.globalPareto=[...archive.front];
-    archive.experimentalPopulation=Object.values(history).filter(x=>!archive.admitted.includes(x.artifact)).map(x=>x.artifact);
+    archive.experimentalPopulation=sorted(Object.keys(history).filter(id=>!archive.admitted.includes(id)));
     const cells=new Map();
     for(const x of admitted) {
       const key=cell(x,baseline,config);
@@ -112,10 +120,13 @@ export function rebuild(archive, history, config, migrate = false) {
     }));
     archive.qd=Object.values(archive.behavioralArchive).reduce((sum,c)=>sum+
       (history[c.winner].bounds?.lcb ?? history[c.winner].scalar),0);
-    if(migrate) for(const residents of frozen) {
+    if(migrate) for(const [index,residents] of frozen.entries()) {
       const score=x=>migrateScore(x,residents.map(id=>history[id]),baseline,config);
       const best=admitted.filter(x=>!residents.includes(x.artifact)).sort((a,b)=>score(b)-score(a))[0];
-      if(best && score(best)>0) residents.push(best.artifact);
+      if(best && score(best)>0) {
+        archive.islands[index].migrants.push(best.artifact);
+        residents.push(best.artifact);
+      }
     }
   } else if (migrate) {
     const migrants = frozen.map(residents => residents.filter(id => id !== baseline.artifact)
@@ -125,17 +136,16 @@ export function rebuild(archive, history, config, migrate = false) {
     });
   }
   for (const island of archive.islands) {
-    const residents = [...new Set(frozen[island.id])].map(id => history[id]);
+    const residents = config.version===3 ? admitted.filter(x=>frozen[island.id].includes(x.artifact)) :
+      [...new Set(frozen[island.id])].map(id => history[id]);
     Object.assign(island, frontier(residents, ids));
     const winners = new Map();
-    for (const candidate of residents.sort(eliteOrder)) {
+    for (const candidate of residents) {
       const location = cell(candidate, baseline, config);
-      if (!winners.has(location)) {
-        const local=history[island.cells[location]];
-        const keep=config.version===3 && candidate.bounds && local?.bounds &&
-          replacement(candidate.bounds,local.bounds)!=="replace";
-        winners.set(location,keep ? local.artifact : candidate.artifact);
-      }
+      const local=history[winners.get(location)];
+      if (!local || (config.version===3 && candidate.bounds && local.bounds ?
+          replacement(candidate.bounds,local.bounds)==="replace" : eliteOrder(candidate,local)<0))
+        winners.set(location,candidate.artifact);
     }
     island.cells = record(winners);
     island.residents = sorted(new Set([baseline.artifact, ...winners.values(), ...island.front]));
@@ -151,11 +161,22 @@ export function rewardReference(archive,history) {
   return structuredClone({archive:{baseline,admitted,islands},bounds});
 }
 
-export function marginalContribution(reference,history,config,candidate) {
+export function openingArchive(reference,history,config) {
   const archive=structuredClone(reference.archive);
-  const rows={...history,[candidate.artifact]:candidate};
-  for(const [id,bounds] of Object.entries(reference.bounds)) rows[id]={...history[id],bounds};
+  const rows=Object.fromEntries(archive.admitted.map(id=>[id,history[id]]));
+  for(const [id,bounds] of Object.entries(reference.bounds)) {
+    // An overlapping evaluation may have appended samples already. Use
+    // only the opening prefix for resampling decisions, then merge deltas.
+    const row=history[id];
+    rows[id]={...row,bounds,...(row.samples ? {samples:row.samples.slice(0,bounds.n)} : {})};
+  }
   rebuild(archive,rows,config);
+  return {archive,history:rows};
+}
+
+export function marginalContribution(reference,history,config,candidate) {
+  const {archive,history:rows}=openingArchive(reference,history,config);
+  rows[candidate.artifact]=candidate;
   const before=progress(archive,rows,config), qd=archive.qd;
   admit(archive,rows,config,candidate);
   const after=progress(archive,rows,config);
@@ -166,8 +187,6 @@ export function admit(archive, history, config, candidate) {
   requireThat(isAdmittable(candidate, config), "NON_ADMITTABLE_CANDIDATE", undefined, 3);
   if (!archive.admitted.includes(candidate.artifact)) {
     archive.admitted.push(candidate.artifact);
-    if(config.version===3) archive.admitted.sort((a,b)=>a===b ? 0 : a===archive.baseline ? -1 : b===archive.baseline ? 1 :
-      history[a].round-history[b].round || compare(a,b));
     archive.islands[candidate.island].residents.push(candidate.artifact);
   }
   return rebuild(archive, history, config);
@@ -184,8 +203,17 @@ export function classifyAdmissionRoute(archive, history, config, candidate, pare
   return "none";
 }
 
+export function qualificationRoute(archive,history,config,candidate,parent) {
+  const route=classifyAdmissionRoute(archive,history,config,candidate,parent);
+  if(route!=="none" || config.version!==3 || !isReleaseEligible(candidate,config)) return route;
+  // A matched gain can be significant even when an unpaired point
+  // estimate or a clipped QD bound fails to improve.
+  const best=selectIncumbent(archive,history,config);
+  return !best || compareIncumbents(candidate,best,config)<0 ? "release_gain" : "none";
+}
+
 export function admissionRoute(archive, history, config, candidate, parent) {
-  return classifyAdmissionRoute(archive, history, config, candidate, parent) !== "none";
+  return qualificationRoute(archive, history, config, candidate, parent) !== "none";
 }
 
 export function endpointIncumbent(archive, history, config) {

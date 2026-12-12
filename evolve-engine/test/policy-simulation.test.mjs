@@ -327,11 +327,27 @@ function runMatched(axis,options,names,seeds=200,offset=0) {
       assert.ok(Object.values(result).every(Number.isFinite));
       assert.equal(result.duplicateCalls,0);
       assert.ok(result.money>=result.verifierMoney);
+      assert.equal(result.votes,result.verified*2);
+      assert.equal(result.verifierMoney,result.votes*.125);
       if(options.mode==="optimize") assert.equal(result.merges,result.escapes);
       return result;
     });
   }
   return samples;
+}
+
+// One-sided paired non-inferiority check at the workload's declared
+// minimum meaningful difference (one percentage point). Preserve seed
+// alignment, including ties, instead of treating the arms as independent.
+function pairedGate(a,b,label) {
+  assert.equal(a.length,b.length);
+  const differences=a.map((row,i)=>row.utility-b[i].utility);
+  const n=differences.length;
+  const gain=differences.reduce((s,x)=>s+x,0)/n;
+  const se=Math.sqrt(differences.reduce((s,x)=>s+(x-gain)**2,0)/(n*(n-1)));
+  const lower=gain-1.645*se;
+  assert.ok(lower>=-.01,label+" paired lower bound "+lower);
+  return {gain,se,lower};
 }
 
 const reference=["self","challenger","specialist","independent","sequential"];
@@ -369,6 +385,8 @@ for (const {axis,mode,free} of scenarios) {
     // A separate cohort measures the marginal change in held-out score
     // against the production practical gain threshold (0.002).
     const extra=runMatched(axis,options,["full","twoFamily","noCritic","fidelity","self","challenger","specialist"],400,400);
+    for(const name of ["twoFamily","noCritic","fidelity","self","challenger","specialist"])
+      pairedGate(extra.full,extra[name],name);
     const vsTwo=mean(extra.full)-mean(extra.twoFamily);
     const vsNoCritic=mean(extra.full)-mean(extra.noCritic);
     const vsFidelity=mean(extra.full)-mean(extra.fidelity);
@@ -383,6 +401,20 @@ for (const {axis,mode,free} of scenarios) {
   });
 }
 
+for(const {axis,mode,free} of scenarios) {
+  test("unannotated production roster "+mode+" "+axis+(free?" free":""),t=>{
+    const options={mode,focusMetric:false,...(free?{callTime:0,callCost:0}:{})};
+    for(const offset of [400,800]) {
+      const rows=runMatched(axis,options,["full","twoFamily"],400,offset);
+      const paired=pairedGate(rows.full,rows.twoFamily,"unannotated "+offset);
+      const work=mean(rows.full,"specialistJobs");
+      assert.ok(work>0,"backup roster was never exercised");
+      assert.ok(paired.gain>=-.005,"unannotated specialist dilution "+paired.gain);
+      t.diagnostic(JSON.stringify({offset,work,...paired}));
+    }
+  });
+}
+
 test("component ablations report paired costs, coverage, held-out utility and elimination",t=>{
   for(const axis of ["money","time","calls"]) {
     const rows=runMatched(axis,{mode:"evolve"},variants,24);
@@ -392,4 +424,19 @@ test("component ablations report paired costs, coverage, held-out utility and el
     }
     t.diagnostic(JSON.stringify({axis,means}));
   }
+});
+
+test("unavailable synthetic reviewers consume a retry but cannot admit a candidate",()=>{
+  const seen=[];
+  const x=simulate("full","money",0,{review:({id,seat,retry})=>{
+    seen.push([id,seat,retry]);
+    return "INCOMPLETE";
+  }});
+  assert.ok(seen.length>0);
+  assert.equal(x.votes,seen.length);
+  assert.equal(x.verifierMoney,.125*x.votes);
+  assert.equal(x.verified,0);
+  assert.equal(x.utility,.25);
+  assert.ok(x.money<=limits.money);
+  for(let i=0;i<seen.length;i+=2) assert.deepEqual(seen.slice(i,i+2),[[seen[i][0],0,0],[seen[i][0],0,1]]);
 });

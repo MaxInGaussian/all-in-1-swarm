@@ -18,7 +18,9 @@ class BridgeTimeoutTests(unittest.TestCase):
         self.root = Path(tmp.name)
         vendor = self.root / "vendor"
         vendor.write_text("""#!/usr/bin/env node
-if (process.env.IGNORE_TERM) {
+if (process.argv[2]==="--version") console.log("fixture 1");
+else if (process.argv[2]==="login") console.log("fixture account");
+else if (process.env.IGNORE_TERM) {
   process.on("SIGTERM", () => {});
   setTimeout(() => process.exit(42), 6000);
 } else {
@@ -39,7 +41,7 @@ if (process.env.IGNORE_TERM) {
 const original = global.setTimeout;
 global.setTimeout = (callback, ms, ...args) => {
   process.stderr.write("timer=" + ms + "\\n");
-  const delay = process.env.IGNORE_TERM ? (ms === 10000 ? 1000 : 100) : ms;
+  const delay = process.env.IGNORE_TERM && ms !== 8000 ? (ms === 10000 ? 1000 : 100) : ms;
   return original(callback, delay, ...args);
 };
 """)
@@ -92,7 +94,7 @@ global.setTimeout = (callback, ms, ...args) => {
                 with self.subTest(name=name, mode=mode, value=value):
                     result, timers = self.run_worker(name, mode, value)
                     self.assertTrue(result["ok"], result)
-                    self.assertEqual(timers, expected_ms)
+                    self.assertEqual(timers, [8000, *expected_ms])  # login or capability check, then worker
             config = json.loads((PLUGINS / f"{name}-bridge" / "mcp_config.json").read_text())
             host = next(iter(config["mcpServers"].values()))["timeoutSeconds"]
             self.assertGreater(host, 86400 + 120 + 3 * 300 + 30)
@@ -117,7 +119,7 @@ global.setTimeout = (callback, ms, ...args) => {
             with self.subTest(name=name):
                 result, timers = self.run_worker(name, "cli", 10, IGNORE_TERM="1")
                 self.assertTrue(result["timed_out"])
-                self.assertEqual(timers, [10000, 30000])
+                self.assertEqual(timers, [8000, 10000, 30000])
                 self.assertEqual(result["exit_code"], -1)
 
     def test_status_probe_deadline_covers_the_response_body(self):
@@ -139,7 +141,7 @@ global.fetch = async (url, {signal}) => ({
   }),
 });
 """)
-        cmd = self.cmd("coding") + ["--cli", "status", "--args", '{"ping":true}']
+        cmd = self.cmd("coding") + ["--cli", "status", "--args", '{"ping":true,"verify_new":true}']
         proc = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=10,
                               check=True)
         provider = json.loads(proc.stdout)["providers"]["glm"]
