@@ -102,11 +102,11 @@ test("describeToolStep formats Antigravity-App-style lines and redacts secrets",
     tool_info: {
       parameters: {
         CommandLine:
-          "git -C /Users/zhuofan/Projects/hdw-v2-baseline add config/stage_pipeline.json && " +
-          'git -C /Users/zhuofan/Projects/hdw-v2-baseline commit -m "chore: update" && ' +
+          "git -C /home/dev/Projects/hdw-v2-baseline add config/stage_pipeline.json && " +
+          'git -C /home/dev/Projects/hdw-v2-baseline commit -m "chore: update" && ' +
           "python3 - <<'PY'\nimport json\nprint('ok')\nPY\n" +
-          "rm -rf /Users/zhuofan/.local/share/all-in-1-swarm/evolve/31f152f5 && " +
-          "all-in-1-swarm-evolve init --repo /Users/zhuofan/Projects/hdw-v2-baseline --run evo-1",
+          "rm -rf /home/dev/.local/share/all-in-1-swarm/evolve/31f152f5 && " +
+          "all-in-1-swarm-evolve init --repo /home/dev/Projects/hdw-v2-baseline --run evo-1",
       },
     },
   });

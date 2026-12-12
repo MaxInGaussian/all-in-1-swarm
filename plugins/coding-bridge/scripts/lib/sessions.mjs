@@ -44,12 +44,15 @@ export async function inSession(input, reply, invoke) {
     input.cwd=realpathSync(input.cwd);
   }
   let saved;
+  const canonicalProvider = input.provider !== undefined ? resolveProviderConfig(input.provider).provider : undefined;
   if (reply) {
     if (input.output_schema !== undefined) throw new Error("RESUME_SCHEMA_UNSUPPORTED");
     try { saved = JSON.parse(readFileSync(file(id),"utf8")); } catch { throw new Error("UNKNOWN_SESSION: Start a new run with a verifiable account."); }
     for (const [field,value] of Object.entries(saved)) {
       if (field==="fingerprint") continue;
-      const requested = input[field] === undefined ? value : input[field];
+      const requested = field === "provider"
+        ? (canonicalProvider ?? value)
+        : (input[field] === undefined ? value : input[field]);
       if (field === key ? ranks.indexOf(requested) > ranks.indexOf(value) :
           field === "allow_web_search" ? requested && !value : requested !== value)
         throw new Error("SESSION_MISMATCH " + field);
@@ -78,7 +81,7 @@ export async function inSession(input, reply, invoke) {
   if (session) {
     const saved = {fingerprint:identity,cwd:input.cwd, [key]:input[key] ?? ranks[0],
       allow_web_search:input.allow_web_search ?? false, model:input.model ?? payload.model ?? null,
-      provider:input.provider ?? payload.provider,effort:input.effort ?? payload.effort ?? null};
+      provider:cfg.provider,effort:payload.effort !== undefined ? payload.effort : (input.effort ?? null)};
     if (saved.model?.startsWith("(")) saved.model = null;
     mkdirSync(root,{recursive:true,mode:0o700});
     // Resuming never changes the original permission ceiling.

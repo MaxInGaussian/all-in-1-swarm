@@ -80,9 +80,10 @@ export async function handleBridgeStatus(input={}) {
     const enabled = cfg && !cfg.disabledByConfig;
     const missing = {exitCode:-1,stdout:"",stderr:""};
     if (!bin || (!enabled && !(slug === "claude-oauth" && [...allProviders.values()].some(c => c.authMode !== "oauth" && c.configured))))
-      return [missing,{logged_in:false},[]];
+      return [missing,{logged_in:false,status:!bin ? "not_installed" : "disabled"},[]];
     const version = await readVersion(bin,env);
-    if (!enabled || version.exitCode !== 0) return [version,{logged_in:false},[]];
+    if (!enabled || version.exitCode !== 0)
+      return [version,{logged_in:false,status:!enabled ? "disabled" : "not_installed"},[]];
     const fp = capability(cfg,bin,version);
     const status = await cachedProbe(slug,fp,()=>auth(bin),45000,x=>x.logged_in,forceVerify);
     const models = list && status.logged_in ? await cachedProbe(slug+"-models",fp,()=>list(bin),1800000,x=>x.length,forceVerify) : [];

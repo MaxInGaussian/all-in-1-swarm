@@ -37,20 +37,20 @@ test("truncateUtf8 never splits multibyte UTF-8 characters or exceeds tiny maxBy
 
   assert.equal(
     summarizeDisplayTitle(
-      "基于 /Users/zhuofan/.local/share/all-in-1-swarm/evolve/assets/hdw-blindtest-qingshen-v2/evolve_config_template.json 和隔离基线 /Users/zhuofan/Projects/hdw-v2-baseline 启动全新的 v2 evolution（目标冲击 90+ 分），按以下架构与弹性参数配置",
+      "基于 /home/dev/.local/share/all-in-1-swarm/evolve/assets/hdw-blindtest-qingshen-v2/evolve_config_template.json 和隔离基线 /home/dev/Projects/hdw-v2-baseline 启动全新的 v2 evolution（目标冲击 90+ 分），按以下架构与弹性参数配置",
       { prefix: "Evolve" }
     ),
     "Evolve: hdw-v2-baseline · 启动全新的 v2 evolution（目标冲击 90+ 分）"
   );
   assert.equal(
     summarizeDisplayTitle(
-      "使用 /Users/zhuofan/.local/share/all-in-1-swarm/evolve/assets/hdw-blindtest-qingshen-v2/evolve_config_template.json 优化 hong-dao-writer 写小说质量",
+      "使用 /home/dev/.local/share/all-in-1-swarm/evolve/assets/hdw-blindtest-qingshen-v2/evolve_config_template.json 优化 hong-dao-writer 写小说质量",
       { prefix: "Evolve" }
     ),
     "Evolve: 优化 hong-dao-writer 写小说质量"
   );
   assert.equal(
-    summarizeDisplayTitle("/Users/zhuofan/Projects/hdw-v2-baseline", { prefix: "Evolve" }),
+    summarizeDisplayTitle("/home/dev/Projects/hdw-v2-baseline", { prefix: "Evolve" }),
     "Evolve: hdw-v2-baseline"
   );
 

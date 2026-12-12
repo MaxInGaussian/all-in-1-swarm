@@ -358,7 +358,7 @@ async function handleRequest(msg) {
 function parseCliFlags(toolName, args) {
   const sources=["--args","--args-file"];
   const options=new Map([
-    ["status",["--brief","--json"]],
+    ["status",[...sources,"--brief","--json"]],
     ["doctor",["--offline","--json"]],
     ["models",["--model","--json"]],
     ["run",[...sources,"--dry-run"]],
@@ -380,7 +380,7 @@ function parseCliFlags(toolName, args) {
     } else flags.set(flag,true);
   }
   if(flags.has("--args") && flags.has("--args-file")) throw Error("Choose --args or --args-file");
-  if(flags.has("--brief") && flags.has("--json")) throw Error("Choose --brief or --json");
+  if(flags.has("--brief") && (flags.has("--json") || flags.has("--args") || flags.has("--args-file"))) throw Error("Choose --brief or --json");
   return flags;
 }
 

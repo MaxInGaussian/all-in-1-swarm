@@ -1000,7 +1000,7 @@ function extractProjectHint(paths) {
 
 /**
  * Distills a long/path-heavy prompt into a crisp single-line Feishu card title
- * instead of slicing raw `/Users/...` filesystem paths.
+ * instead of slicing raw filesystem paths.
  */
 export function summarizeDisplayTitle(rawText, { prefix = "", fallback = "", maxChars = 48 } = {}) {
   const original = String(rawText ?? "").trim();
