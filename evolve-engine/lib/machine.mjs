@@ -807,7 +807,7 @@ function credit(config, state, ticket, candidate, status = null) {
   const evaluated = ticket.artifact ? state.history[ticket.artifact] : null;
   const infraIncomplete = status === "INCOMPLETE" && (
     !evaluated || !Number.isSafeInteger(evaluated.scalar) ||
-    /^(?:EVALUATOR_|RUNNER_|PROVIDER_|INTERRUPTED|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(ticket.reason ?? "")
+    /^(?:EVALUATOR_|RUNNER_|PROVIDER_|INTERRUPTED|PID_TRACKING_|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(ticket.reason ?? "")
   );
   if (config.version === 2 && infraIncomplete) {
     if (proposer) proposer.reward = null;
@@ -1045,7 +1045,7 @@ function finalizeEvaluatedCandidate(store, config, state, tx, ticket, candidate,
   saveEvaluation(store, candidate, evaluation);
   const scoreSummary = buildScoreSummary(config, state, candidate, parent, stages);
   if (evaluation.decision !== "PASS") {
-    const incomplete = /^(EVALUATOR_|RUNNER_|INTERRUPTED|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(evaluation.decision);
+    const incomplete = /^(EVALUATOR_|RUNNER_|INTERRUPTED|PID_TRACKING_|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(evaluation.decision);
     const extra = {
       ...extraOut,
       ...(config.version === 2 && evaluation.failure ? { failure: evaluation.failure } : {}),
@@ -1747,7 +1747,7 @@ function retryEvalFenced(store, input) {
     requireThat(state.phase === "ACTIVE", "RUN_NOT_ACTIVE", state.phase, 3);
     const ticket = state.tickets[input.ticket];
     requireThat(ticket && !activeTicketIds(state).includes(ticket.id) && ticket.round === state.round &&
-      ticket.status === "INCOMPLETE" && /^EVALUATOR_/.test(ticket.reason ?? ""), "UNEXPECTED_TICKET", undefined, 3);
+      ticket.status === "INCOMPLETE" && /^(?:EVALUATOR_|PID_TRACKING_)/.test(ticket.reason ?? ""), "UNEXPECTED_TICKET", undefined, 3);
     const retries = ticket.evalRetries ?? 0;
     requireThat(retries < config.profile.maxEvalRetries, "EVAL_RETRY_EXHAUSTED", undefined, 3);
     const candidate = state.history[ticket.artifact];
@@ -1834,7 +1834,7 @@ export function retryEval(store, input) {
     requireThat(state.phase === "ACTIVE", "RUN_NOT_ACTIVE", state.phase, 3);
     const ticket = state.tickets[input.ticket];
     requireThat(ticket && !activeTicketIds(state).includes(ticket.id) && ticket.round === state.round &&
-      ticket.status === "INCOMPLETE" && /^EVALUATOR_/.test(ticket.reason ?? ""), "UNEXPECTED_TICKET", undefined, 3);
+      ticket.status === "INCOMPLETE" && /^(?:EVALUATOR_|PID_TRACKING_)/.test(ticket.reason ?? ""), "UNEXPECTED_TICKET", undefined, 3);
     const retries = ticket.evalRetries ?? 0;
     requireThat(retries < config.profile.maxEvalRetries, "EVAL_RETRY_EXHAUSTED", undefined, 3);
     const candidate = state.history[ticket.artifact];
@@ -2622,10 +2622,13 @@ function completeRelease(store, originalId) {
 
 export function closeRound(store, input) {
   const id = requestId(input);
+  let settledCleanups = [];
   const result = store.mutate(id, ["close-round", input], (config, state, tx) => {
     if (state.phase === "FINALIZING") return statusOf(config, state);
     requireThat(state.phase === "ACTIVE", "RUN_NOT_ACTIVE", state.phase, 3);
     requireThat(activeTicketIds(state).length === 0, "ROUND_UNRESOLVED", undefined, 3);
+    // Pass-17 M2: reconcile eligible pending cancellation settlements BEFORE evaluating stopReason/hasFundedPath/repairFunded!
+    settledCleanups = reconcilePendingCancelSettlements(store, config, state).settledCleanups;
     const tickets = roundTickets(state);
     const reason = stopReason(config, state);
     const funded = hasFundedPath(config, state);
@@ -2691,6 +2694,7 @@ export function closeRound(store, input) {
     } else if (stop) freezeFinalist(config, state, tx, stop);
     return statusOf(config, state);
   });
+  finalizeSettledCleanups(store, settledCleanups);
   return result.phase === "FINALIZING" ? completeRelease(store, id) : result;
 }
 

@@ -7,6 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { canonical, hash, parseJSON, sha256 } from "../lib/canonical.mjs";
 import { BUDGET_KEYS, armId, crystallize, fullCalls, publicGenerationFamily } from "../lib/contract.mjs";
+import { artifactHash, capture } from "../lib/snapshot.mjs";
 import {
   closeRound, init, openRun, reconcilePendingCancelSettlements, requestResearch, resume, retryEval,
   selectBatch, selectTicket, status, stop, submit, verifyEval, vote,
@@ -16,7 +17,7 @@ import { candidateLabel, shortCandidateTag } from "../lib/logger.mjs";
 import { chooseOperators } from "../lib/bandit.mjs";
 import {
   JobExecutor, assertActiveLease, checkInFlightRequestReservation, claimExistingJob, cleanupJob, createJobRecord,
-  evaluatePgidMembers, jobCancelPath, jobDir, jobPidsDir, listJobOperations, markJobCancelled, readJobPlan,
+  evaluatePgidMembers, jobCancelPath, jobDir, jobIdFor, jobPidsDir, listJobOperations, markJobCancelled, readJobPlan,
   readRequestPointer, releaseJobLease, requestPointerPath, signJobRecord, terminateJobChild, writeJobLease,
 } from "../lib/evaluation-jobs.mjs";
 import { evaluationContext, wrapperMaxBuffer } from "../lib/evaluate.mjs";
@@ -1096,7 +1097,7 @@ test("Pass-3 C1+M1+M4+M5+m1: missing results fails closed, actual detached child
   child.stdin.end();
   let childPidInfo = null;
   let jobId1 = null;
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 160; i++) {
     const jid = run.store.state().tickets[s1.ticket.id]?.activeJob;
     if (jid) {
       const pidsDir = jobPidsDir(run.store, jid);
@@ -1929,7 +1930,7 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   const pOrd1 = runCliAsync(ordCli, ordSub1);
   // Explicit completion barrier: wait until ordinal 1 has finished evaluation (completed.json written) and is spinning in Phase C ordinal wait!
   let ord1Ready = false;
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 400; i++) {
     const t1 = ordRun.store.state().tickets[ordBatch.selected[1].ticket.id];
     if (t1?.status === "EVALUATING" && t1.activeJob && fs.existsSync(path.join(jobDir(ordRun.store, t1.activeJob), "completed.json"))) {
       ord1Ready = true;
@@ -1948,6 +1949,115 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.ok(ord1Commit, "expected evaluation_job_committed entry for ordinal 1");
   assert.ok(Number.isSafeInteger(ord1Commit.ordinalWaitMs) && ord1Commit.ordinalWaitMs >= 100, `expected ordinalWaitMs >= 100, got ${ord1Commit.ordinalWaitMs}`);
   assert.ok(Number.isSafeInteger(ord1Commit.lockWaitMs) && ord1Commit.lockWaitMs < ord1Commit.ordinalWaitMs, `expected per-acquisition lockWaitMs (${ord1Commit.lockWaitMs}) < ordinalWaitMs (${ord1Commit.ordinalWaitMs})`);
+
+  // Pass-17 C1: leaderless fallback without positive member identities MUST return "unknown" (never timeout-window match!),
+  // and mismatched or unrecorded live PGID members MUST NEVER match!
+  assert.equal(
+    evaluatePgidMembers(
+      { pid: 999999, pgid: 999999, start: "ps:orig", createdAtMs: Date.now() - 1000, maxEndAtMs: Date.now() + 7200000 },
+      "12345\n",
+      null,
+      () => "ps:reused-member"
+    ),
+    "unknown",
+    "leaderless PGID without recorded positive member identities must return unknown"
+  );
+  assert.equal(
+    evaluatePgidMembers(
+      { pid: 999999, pgid: 999999, start: "ps:orig", members: [{ pid: 12345, start: "ps:orig-gc" }] },
+      "12345\n",
+      null,
+      () => "ps:reused-gc"
+    ),
+    "mismatch",
+    "leaderless PGID with mismatched descendant start identity must return mismatch"
+  );
+  assert.equal(
+    evaluatePgidMembers(
+      { pid: 999999, pgid: 999999, start: "ps:orig", members: [{ pid: 12345, start: "ps:orig-gc" }] },
+      "12345\n67890\n",
+      null,
+      pid => (pid === 12345 ? "ps:orig-gc" : "ps:extra-unrelated")
+    ),
+    "unknown",
+    "leaderless PGID containing an unrecorded live member must return unknown"
+  );
+  assert.equal(
+    evaluatePgidMembers(
+      { pid: 999999, pgid: 999999, start: "ps:orig", members: [{ pid: 12345, start: "ps:orig-gc" }] },
+      "12345\n",
+      null,
+      pid => (pid === 12345 ? "ps:orig-gc" : null)
+    ),
+    "match",
+    "leaderless PGID where every live member matches exact recorded (pid, start) identity returns match"
+  );
+
+  // Pass-17 M1: PID_TRACKING_FAILED is classified as infra INCOMPLETE (null reward, retry-eligible via retryEval)!
+  const pidFailRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1, maxEvalRetries: 2 } });
+  const sPidFail = pidFailRun.select();
+  pidFailRun.edit(sPidFail, "score 78\nnote pid-tracking-retry\n");
+  const subPidFail = pidFailRun.submission(sPidFail, "Trigger PID_TRACKING_FAILED then retry");
+  const pfCfg = pidFailRun.store.config();
+  const pfState0 = pidFailRun.store.state();
+  const pfTicket0 = pfState0.tickets[sPidFail.ticket.id];
+  const pfInHash = hash("request", ["submit", subPidFail]);
+  const pfChildSnap = capture(sPidFail.workspaceSeed, pfCfg.inventory, { strict: true }).hash;
+  const pfCandArtifact = artifactHash(pfCfg.baseline, pfChildSnap);
+  const pfJobId = jobIdFor(pfCfg, subPidFail.requestId, pfInHash, pfTicket0, { artifact: pfCandArtifact, snapshot: pfChildSnap }, "submit");
+  const pfPidsDir = jobPidsDir(pidFailRun.store, pfJobId);
+  fs.mkdirSync(pfPidsDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(pfPidsDir, 0o500);
+  let pfRes;
+  try {
+    pfRes = submit(pidFailRun.store, subPidFail);
+  } finally {
+    try { fs.chmodSync(pfPidsDir, 0o700); } catch { /* may already be cleaned */ }
+  }
+  assert.equal(pfRes.status, "INCOMPLETE", "PID_TRACKING_FAILED must classify as INCOMPLETE, not REJECTED");
+  assert.equal(pfRes.reason, "PID_TRACKING_FAILED");
+  const pfDisp = pidFailRun.store.state().dispatches.find(d => d.ticket === sPidFail.ticket.id && d.arm === pfTicket0.arm);
+  assert.equal(pfDisp.reward, null, "PID_TRACKING_FAILED infra failure must preserve null proposer reward");
+  const pfRetryRes = retryEval(pidFailRun.store, { requestId: "req-retry-pid-fail", ticket: sPidFail.ticket.id });
+  assert.equal(pfRetryRes.status, "VERIFYING", "retryEval must accept PID_TRACKING_FAILED tickets and evaluate cleanly");
+  assertBudgetInvariant(pidFailRun.store);
+
+  // Pass-17 M2: closeRound() reconciles pendingCancelSettlements BEFORE evaluating stopReason/hasFundedPath!
+  const crRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1, minRounds: 3, patience: 3 } });
+  const crCfg = crRun.store.config();
+  const crSel = crRun.select();
+  crRun.edit(crSel, "score 75\nnote close-round-reconcile\n");
+  passPanel(crRun, crRun.submit(crSel));
+  const crState0 = crRun.store.state();
+  const crCoordKey = crRun.store.inputs().coordinatorKey;
+  const crReplayJobId = "6".repeat(64);
+  const crReplayReqId = "req-cr-cancelled-replay";
+  const crReplayInHash = hash("request", ["verify-eval", crReplayReqId]);
+  const crReplayPlan = {
+    version: 1, id: crReplayJobId, kind: "replay", requestId: crReplayReqId,
+    inputHash: crReplayInHash, contractHash: crCfg.contractHash,
+    ticketId: crSel.ticket.id, fencingToken: "7".repeat(64), seat: 1,
+  };
+  const { lease: crReplayLease } = createJobRecord(crRun.store, crReplayPlan, crReplayReqId, crReplayInHash, crCoordKey);
+  markJobCancelled(crRun.store, crReplayJobId, "HARD_VETO");
+  releaseJobLease(crRun.store, crReplayJobId, crReplayLease);
+  const crRemainingBefore = crCfg.limits.evalCalls - crState0.usage.evalCalls;
+  crState0.usage.evalCalls += crRemainingBefore;
+  crState0.pendingCancelSettlements = {
+    [crReplayJobId]: {
+      jobId: crReplayJobId,
+      kind: "replay",
+      requestId: crReplayReqId,
+      charged: { evalCalls: crRemainingBefore, activeMs: 0, dispatches: 0, money: 0 },
+    },
+  };
+  crState0.rev++;
+  fs.writeFileSync(crRun.store.file("state.json"), canonical(crState0));
+  const crOut = closeRound(crRun.store, { requestId: "req-close-round-reconcile" });
+  assert.equal(crOut.phase, "ACTIVE", "closeRound must reconcile pendingCancelSettlements before stopReason/hasFundedPath so it does not prematurely freeze");
+  assert.equal(crRun.store.state().pendingCancelSettlements, undefined);
+  assert.equal(fs.existsSync(jobDir(crRun.store, crReplayJobId)), false, "closeRound must clean up settled cancelled job dir after state.json commits");
+  assertBudgetInvariant(crRun.store);
 
   // Pass-8 M2: cross-request substitution against an authenticated unowned residual job MUST fail closed and preserve job dir!
   const resJobId = "7".repeat(64);

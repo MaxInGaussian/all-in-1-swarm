@@ -182,7 +182,7 @@ function pgidAlive(pgid) {
   }
 }
 
-export function evaluatePgidMembers(info, psOutput = null, leaderStart = undefined) {
+export function evaluatePgidMembers(info, psOutput = null, leaderStart = undefined, memberStartFn = processStart) {
   // Detached groups spawned by run-child-pgid.mjs strictly have pid === pgid; reject inconsistent records (M1).
   if (
     !Number.isSafeInteger(info?.pgid) || info.pgid <= 0 ||
@@ -190,24 +190,37 @@ export function evaluatePgidMembers(info, psOutput = null, leaderStart = undefin
   ) {
     return "mismatch";
   }
-  // Positive process start identity is MANDATORY for every child PID record (Pass-16 C1):
-  // never fall back to wide timeout-window matching for a live leader with start: null!
+  // Positive process start identity is MANDATORY for every child PID record (Pass-16 C1).
   if (typeof info.start !== "string" || !info.start) {
     return "unknown";
   }
   // Both run-child-pgid.mjs and store.mjs use the identical processStart() identity helper.
-  const cur = leaderStart !== undefined ? leaderStart : processStart(info.pid);
+  const cur = leaderStart !== undefined ? leaderStart : memberStartFn(info.pid);
   if (cur !== null) {
     // If leaderExitedAtMs was already recorded, a live pid === pgid is a replacement leader, not our original leader!
     if (Number.isSafeInteger(info.leaderExitedAtMs)) return "mismatch";
     return cur === info.start ? "match" : "mismatch";
   }
-  // Leader exited; must positively validate remaining pgid members are strictly bounded inside the leader's lifetime!
-  if (!Number.isSafeInteger(info.createdAtMs)) return "unknown";
+  // Pass-17 C1: Leader exited — NEVER fall back to heuristic timeout-window matching!
+  // Positive group ownership requires exact recorded descendant (pid, start) identities in info.members!
+  if (!Array.isArray(info.members) || info.members.length === 0) {
+    return "unknown";
+  }
+  const recorded = new Map();
+  for (const entry of info.members) {
+    if (
+      !isRecord(entry) ||
+      !Number.isSafeInteger(entry.pid) || entry.pid <= 0 || entry.pid === info.pgid ||
+      typeof entry.start !== "string" || !entry.start
+    ) {
+      return "unknown";
+    }
+    recorded.set(entry.pid, entry.start);
+  }
   let out = psOutput;
   if (out === null) {
     try {
-      out = execFileSync("ps", ["-o", "pid=,lstart=", "-g", String(info.pgid)], {
+      out = execFileSync("ps", ["-o", "pid=", "-g", String(info.pgid)], {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
       });
@@ -215,28 +228,22 @@ export function evaluatePgidMembers(info, psOutput = null, leaderStart = undefin
       return "unknown";
     }
   }
-  const lines = String(out).trim().split("\n").map(line => line.trim()).filter(Boolean);
-  if (!lines.length) return "unknown";
-  const minTs = info.createdAtMs - 5000;
-  const upperTs = Number.isSafeInteger(info.leaderExitedAtMs)
-    ? info.leaderExitedAtMs + 5000
-    : Number.isSafeInteger(info.maxEndAtMs)
-      ? info.maxEndAtMs
-      : info.createdAtMs + 60000;
-  let parsedCount = 0;
-  for (const line of lines) {
-    const m = /^(\d+)\s+(.+)$/.exec(line);
-    if (!m) return "unknown";
-    const memberPid = Number(m[1]);
-    const ts = Date.parse(m[2].trim());
-    if (!Number.isFinite(ts)) return "unknown";
-    parsedCount++;
-    if (ts < minTs) return "mismatch";
-    // A process started after the leader's lifetime (or a replacement leader with pid === pgid after original leader exited)
-    // cannot be positively established as our child — return "unknown" so we never signal a reused PGID!
-    if (ts > upperTs || memberPid === info.pgid) return "unknown";
+  const livePids = String(out).trim().split("\n").map(line => line.trim()).filter(Boolean);
+  if (!livePids.length) return "unknown";
+  let matchedCount = 0;
+  for (const rawPid of livePids) {
+    if (!/^\d+$/.test(rawPid)) return "unknown";
+    const memberPid = Number(rawPid);
+    // Replacement leader with pid === pgid after original leader exited can NEVER match!
+    if (memberPid === info.pgid) return "unknown";
+    const expectedStart = recorded.get(memberPid);
+    if (!expectedStart) return "unknown";
+    const actualStart = memberStartFn(memberPid);
+    if (actualStart === null) return "unknown";
+    if (actualStart !== expectedStart) return "mismatch";
+    matchedCount++;
   }
-  return parsedCount > 0 ? "match" : "unknown";
+  return matchedCount > 0 ? "match" : "unknown";
 }
 
 function listJobPidFiles(store, jobId) {

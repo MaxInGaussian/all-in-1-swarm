@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHmac } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { canonical } from "./canonical.mjs";
 import { processStart, withLock } from "./store.mjs";
 
@@ -334,13 +334,37 @@ child.on("error", err => {
   });
 });
 
+function snapshotPgidMembers(pgid) {
+  try {
+    const out = execFileSync("ps", ["-o", "pid=", "-g", String(pgid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const pids = String(out)
+      .trim()
+      .split("\n")
+      .map(s => Number(s.trim()))
+      .filter(n => Number.isSafeInteger(n) && n > 0 && n !== pgid);
+    const members = [];
+    for (const memberPid of pids) {
+      const start = processStart(memberPid);
+      if (typeof start === "string" && start) {
+        members.push({ pid: memberPid, start });
+      }
+    }
+    return members;
+  } catch {
+    return [];
+  }
+}
+
 child.on("close", (status, signal) => {
   cleanupTimers();
   if (killing && child.pid) {
     // Reap any surviving descendants still in the detached process group.
     try { process.kill(-child.pid, "SIGKILL"); } catch { /* ignore */ }
   }
-  // Retain pidFile (recording leaderExitedAtMs) if any descendant process is still alive in -child.pid.
+  // Retain pidFile (recording leaderExitedAtMs + exact surviving descendant identities) if any descendant survives.
   let pgidStillAlive = false;
   if (child.pid) {
     try {
@@ -352,7 +376,8 @@ child.on("close", (status, signal) => {
   }
   if (pidFile) {
     if (pgidStillAlive) {
-      try { writePidRecord({ leaderExitedAtMs: Date.now() }); } catch { /* retain prior child record */ }
+      const members = snapshotPgidMembers(child.pid);
+      try { writePidRecord({ leaderExitedAtMs: Date.now(), members }); } catch { /* retain prior child record */ }
     } else {
       try { fs.unlinkSync(pidFile); } catch { /* ignore */ }
     }
