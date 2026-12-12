@@ -452,7 +452,8 @@ test("crash recovery after prepare, mid-Phase B, and after completed.json never 
       try {
         const ptr = readRequestPointer(run.store, sub.requestId);
         if (ptr) {
-          const resultsDir = path.join(jobDir(run.store, ptr.jobId), "results");
+          const jDir = jobDir(run.store, ptr.jobId);
+          const resultsDir = path.join(jDir, "results");
           const pidsDir = jobPidsDir(run.store, ptr.jobId);
           const pidFiles = fs.existsSync(pidsDir) ? fs.readdirSync(pidsDir).filter(f => f.endsWith(".pid")) : [];
           let hasLiveChildPid = false;
@@ -467,7 +468,7 @@ test("crash recovery after prepare, mid-Phase B, and after completed.json never 
               }
             } catch { /* retry next tick */ }
           }
-          if (fs.existsSync(resultsDir) && fs.readdirSync(resultsDir).length >= 3 && hasLiveChildPid) {
+          if (fs.existsSync(resultsDir) && fs.readdirSync(resultsDir).length >= 3 && hasLiveChildPid && !fs.existsSync(path.join(jDir, "lease.lock"))) {
             clearInterval(timer);
             try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
             child.on("close", () => {
@@ -1101,9 +1102,10 @@ test("Pass-3 C1+M1+M4+M5+m1: missing results fails closed, actual detached child
   for (let i = 0; i < 160; i++) {
     const jid = run.store.state().tickets[s1.ticket.id]?.activeJob;
     if (jid) {
+      const jDir1 = jobDir(run.store, jid);
       const pidsDir = jobPidsDir(run.store, jid);
-      const rDir = path.join(jobDir(run.store, jid), "results");
-      if (fs.existsSync(pidsDir) && fs.existsSync(rDir) && fs.readdirSync(rDir).length >= 3) {
+      const rDir = path.join(jDir1, "results");
+      if (fs.existsSync(pidsDir) && fs.existsSync(rDir) && fs.readdirSync(rDir).length >= 3 && !fs.existsSync(path.join(jDir1, "lease.lock"))) {
         const pidFiles = fs.readdirSync(pidsDir).filter(f => f.endsWith(".pid"));
         if (pidFiles.length) {
           const fullPf = path.join(pidsDir, pidFiles[0]);
@@ -2476,6 +2478,47 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
     { code: "CORRUPT_JOB_RECORD" }
   );
   assert.equal(fs.existsSync(mrMidResultsDir), false, "writeExistingDirAtomic must NEVER recreate missing results/ dir");
+
+  // Pass-24 M1: listJobOperations() and reconcilePendingCancelSettlements() reject BOTH missing results/ AND
+  // results/ replaced with a symlink to an empty directory (preserving conservative charge, no false refund)!
+  assert.throws(() => listJobOperations(mrSubRun.store, mrMidJobId, mrCoordKey, mrMidPlan), { code: "CORRUPT_JOB_RECORD" });
+  const emptyTargetDir = path.join(tmpDir, "symlink-empty-results");
+  fs.mkdirSync(emptyTargetDir, { recursive: true });
+  fs.symlinkSync(emptyTargetDir, mrMidResultsDir);
+  assert.throws(() => listJobOperations(mrSubRun.store, mrMidJobId, mrCoordKey, mrMidPlan), { code: "CORRUPT_JOB_RECORD" });
+  // Cancellation settlement against symlinked results/ MUST fail closed (0 refund, conservative charge retained)!
+  const symSettleRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1 } });
+  const symCfg = symSettleRun.store.config();
+  const symCoordKey = symSettleRun.store.inputs().coordinatorKey;
+  const symSel = symSettleRun.select();
+  const symJobId = "f2".repeat(32);
+  const symReqId = "req-sym-results-settle";
+  const symInHash = hash("request", ["submit", symReqId]);
+  const symPlan = {
+    version: 1, id: symJobId, kind: "submit", requestId: symReqId,
+    inputHash: symInHash, contractHash: symCfg.contractHash,
+    ticketId: symSel.ticket.id, fencingToken: "f3".repeat(32),
+  };
+  const { lease: symLease } = createJobRecord(symSettleRun.store, symPlan, symReqId, symInHash, symCoordKey);
+  markJobCancelled(symSettleRun.store, symJobId, "USER_STOP");
+  releaseJobLease(symSettleRun.store, symJobId, symLease);
+  const symResDir = path.join(jobDir(symSettleRun.store, symJobId), "results");
+  fs.rmSync(symResDir, { recursive: true, force: true });
+  fs.symlinkSync(emptyTargetDir, symResDir);
+  const symState = symSettleRun.store.state();
+  const usageWithConservative = symState.usage.evalCalls + 5;
+  symState.usage.evalCalls = usageWithConservative;
+  symState.pendingCancelSettlements = {
+    [symJobId]: {
+      jobId: symJobId, kind: "submit", requestId: symReqId,
+      charged: { evalCalls: 5, activeMs: 0, dispatches: 0, money: 0 },
+    },
+  };
+  const symOutcome = reconcilePendingCancelSettlements(symSettleRun.store, symCfg, symState);
+  assert.equal(symOutcome.changed, true);
+  assert.equal(symOutcome.settledCleanups.length, 0, "symlinked results/ must NOT schedule cleanup (preserve evidence)");
+  assert.equal(symState.usage.evalCalls, usageWithConservative, "symlinked results/ must NOT refund conservative charge");
+  assert.equal(fs.lstatSync(symResDir).isSymbolicLink(), true, "symlink evidence must be preserved");
 
   // Pass-8 M2: cross-request substitution against an authenticated unowned residual job MUST fail closed and preserve job dir!
   const resJobId = "7".repeat(64);

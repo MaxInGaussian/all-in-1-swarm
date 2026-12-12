@@ -563,14 +563,8 @@ export function recoverOwnedJobLease(store, jobId) {
     if (lease && !lease.released && !ownerHasExited(lease)) {
       throw new EngineError("BUSY", "Evaluation job is already running", 3);
     }
-    // Pass-22 M1: createJobRecord() always creates results/; missing results/ on a recovered job indicates
-    // deleted/tampered op evidence — fail closed and NEVER recreate results/!
-    requireThat(
-      exists(path.join(jobDir(store, jobId), "results")),
-      "CORRUPT_JOB_RECORD",
-      "Missing results directory for recovered evaluation job",
-      3
-    );
+    // Pass-22/24 M1: createJobRecord() always creates real results/ dir; missing or symlinked results/ fails closed!
+    assertResultsDirExists(path.join(jobDir(store, jobId), "results"));
     const childStopped = terminateJobChild(store, jobId, null, lease);
     requireThat(childStopped, "BUSY", "Prior evaluation child process is still exiting", 3);
     const nextGen = (lease && Number.isSafeInteger(lease.generation)) ? lease.generation + 1 : 1;
@@ -646,12 +640,7 @@ export function claimExistingJob(store, state, requestId, inputHash, coordinator
     );
     return null;
   }
-  requireThat(
-    exists(path.join(dir, "results")),
-    "CORRUPT_JOB_RECORD",
-    "Missing results directory for recovered evaluation job",
-    3
-  );
+  assertResultsDirExists(path.join(dir, "results"));
   const nextLease = recoverOwnedJobLease(store, ptr.jobId);
   return { plan, lease: nextLease, recovered: true };
 }
@@ -722,8 +711,18 @@ export function checkInFlightRequestReservation(store, state, requestId, inputHa
 
 export function listJobOperations(store, jobId, coordinatorKey = null, expectedPlan = null) {
   const resultsDir = path.join(jobDir(store, jobId), "results");
-  if (!exists(resultsDir)) return [];
-  const files = sorted(fs.readdirSync(resultsDir).filter(name => /^[a-f0-9]{64}\.json$/.test(name)));
+  // Pass-24 M1: require real non-symlink results/ directory (never return [] when missing or symlinked).
+  assertResultsDirExists(resultsDir);
+  let entries;
+  try {
+    entries = fs.readdirSync(resultsDir);
+  } catch (err) {
+    if (err && ["ENOENT", "ENOTDIR", "EISDIR"].includes(err.code)) {
+      throw new EngineError("CORRUPT_JOB_RECORD", "Job results directory missing or invalid", 3);
+    }
+    throw err;
+  }
+  const files = sorted(entries.filter(name => /^[a-f0-9]{64}\.json$/.test(name)));
   const expectedPlanHash = expectedPlan ? planRefHash(expectedPlan) : null;
   const seenInvocations = new Set();
   return files.map(name => {
@@ -906,14 +905,10 @@ export class JobExecutor {
     this.pidsDir = jobPidsDir(store, plan.id);
     // Pass-22 M1: never silently recreate a missing results/ directory on a recovered job (lease.generation > 1)!
     if (lease && Number.isSafeInteger(lease.generation) && lease.generation > 1) {
-      requireThat(
-        exists(this.resultsDir),
-        "CORRUPT_JOB_RECORD",
-        "Missing results directory for recovered evaluation job",
-        3
-      );
+      assertResultsDirExists(this.resultsDir);
     } else {
       mkdir(this.resultsDir);
+      assertResultsDirExists(this.resultsDir);
     }
     mkdir(this.pidsDir);
     this.cache = new Map();
@@ -987,7 +982,14 @@ export class JobExecutor {
     let operation;
     let recovered = false;
     if (exists(file)) {
-      operation = verifyJobRecord(this.coordinatorKey, "job-op-v1", read(file));
+      let rawOp;
+      try {
+        rawOp = read(file);
+      } catch (err) {
+        if (err instanceof EngineError) throw err;
+        throw new EngineError("CORRUPT_JOB_RECORD", "Job operation record missing or malformed during read", 3);
+      }
+      operation = verifyJobRecord(this.coordinatorKey, "job-op-v1", rawOp);
       requireThat(
         operation.opKey === opKey &&
         operation.invocationId === id &&
