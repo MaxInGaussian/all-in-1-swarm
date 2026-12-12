@@ -17,8 +17,9 @@ import { candidateLabel, shortCandidateTag } from "../lib/logger.mjs";
 import { chooseOperators } from "../lib/bandit.mjs";
 import {
   JobExecutor, assertActiveLease, checkInFlightRequestReservation, claimExistingJob, cleanupJob, createJobRecord,
-  evaluatePgidMembers, jobCancelPath, jobDir, jobIdFor, jobPidsDir, listJobOperations, markJobCancelled, readJobPlan,
-  readRequestPointer, releaseJobLease, requestPointerPath, signJobRecord, terminateJobChild, writeJobLease,
+  evaluatePgidMembers, jobCancelPath, jobDir, jobIdFor, jobPidsDir, listJobOperations, markJobCancelled,
+  planRefHash, readJobPlan, readRequestPointer, releaseJobLease, requestPointerPath, signJobRecord,
+  terminateJobChild, writeJobCompleted, writeJobLease,
 } from "../lib/evaluation-jobs.mjs";
 import { evaluateCandidate, evaluationContext, wrapperMaxBuffer } from "../lib/evaluate.mjs";
 import { fixture, proposer, reviewer, temp, veto } from "./fixtures.mjs";
@@ -2250,6 +2251,84 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.ok(mbSlot1.ticket, "slot 1 must be selected after pendingCancelSettlements refunds");
   assert.equal(mbRun.store.state().clock.activeMs, mbRun.store.state().usage.activeMs);
   assertBudgetInvariant(mbRun.store);
+
+  // Pass-21 M1: full 2-slot round with 2 REPAIRABLE tickets where readiness removes ticket 0's proposer role while keeping
+  // ticket 1's MUST exhaust ticket 0 as REPAIR_UNAVAILABLE and select ticket 1 for repair (never deadlock with closeRound)!
+  const twoRepRun = fixture(t, {
+    evaluationPolicy: POLICY,
+    arms: [
+      proposer("reflective_diff", "openai", { principal: "p1" }),
+      proposer("structural_rewrite", "anthropic", { principal: "p2" }),
+    ],
+    profile: { slots: 2, batch: 0, islands: 1, minRounds: 3, patience: 3 },
+  });
+  const trBatch = selectBatch(twoRepRun.store, { ...twoRepRun.request(), count: 2 });
+  assert.equal(trBatch.selected.length, 2);
+  twoRepRun.edit(trBatch.selected[0], "score 76\nnote two-rep-0\n");
+  twoRepRun.edit(trBatch.selected[1], "score 78\nnote two-rep-1\n");
+  const trSub0 = twoRepRun.submit(trBatch.selected[0]);
+  const trSub1 = twoRepRun.submit(trBatch.selected[1]);
+  const trVer0 = twoRepRun.verify(trSub0, 0);
+  const trVer1 = twoRepRun.verify(trSub1, 0);
+  assert.equal(twoRepRun.vote(trVer0, "VETO", veto(trVer0.replay)).status, "REPAIRABLE");
+  assert.equal(twoRepRun.vote(trVer1, "VETO", veto(trVer1.replay)).status, "REPAIRABLE");
+  // Drop ticket 0's proposer role from readiness while keeping ticket 1's proposer ready!
+  const trState = twoRepRun.store.state();
+  const trPrevReady = trState.readiness.at(-1);
+  const trArm0Id = trState.tickets[trSub0.ticket].arm;
+  const trArm0Role = trPrevReady.arms.find(a => a.id === trArm0Id).role;
+  const trRemainingArms = trPrevReady.arms.filter(a => a.id !== trArm0Id && a.role !== trArm0Role);
+  assert.ok(trRemainingArms.length > 0);
+  trState.readyEpoch += 1;
+  trState.readiness.push({ ...trPrevReady, epoch: trState.readyEpoch, arms: trRemainingArms });
+  trState.rev++;
+  fs.writeFileSync(twoRepRun.store.file("state.json"), canonical(trState));
+  const trNext = selectTicket(twoRepRun.store, { requestId: "req-two-rep-select-second" });
+  assert.ok(trNext.ticket, "selectTicket must advance past unavailable 1st repair and select 2nd REPAIRABLE ticket");
+  assert.equal(trNext.ticket.repairOf, trSub1.artifact, "selected repair must target the 2nd REPAIRABLE ticket");
+  assert.equal(twoRepRun.store.state().tickets[trSub0.ticket].status, "REJECTED");
+  assert.equal(twoRepRun.store.state().tickets[trSub0.ticket].reason, "REPAIR_UNAVAILABLE");
+
+  // Pass-21 m1: cancellation when completed.json already exists charges exact actuals AND schedules post-commit cleanup
+  // so the job directory and request pointer are removed once the worker releases its lease!
+  const exactStopRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1 } });
+  const esSel = exactStopRun.select();
+  exactStopRun.edit(esSel, "score 73\nnote exact-stop-cleanup\n");
+  const esSub = exactStopRun.submission(esSel, "Exact completed cancel cleanup");
+  const esCfg = exactStopRun.store.config();
+  const esCoordKey = exactStopRun.store.inputs().coordinatorKey;
+  const esState0 = exactStopRun.store.state();
+  const esTicket0 = esState0.tickets[esSel.ticket.id];
+  const esInHash = hash("request", ["submit", esSub]);
+  const esJobId = "f".repeat(64);
+  const esPlan = {
+    version: 1, id: esJobId, kind: "submit", requestId: esSub.requestId,
+    inputHash: esInHash, contractHash: esCfg.contractHash,
+    ticketId: esSel.ticket.id, fencingToken: "e".repeat(64),
+  };
+  const { lease: esLease } = createJobRecord(exactStopRun.store, esPlan, esSub.requestId, esInHash, esCoordKey);
+  writeJobCompleted(exactStopRun.store, esJobId, {
+    version: 1, jobId: esJobId, kind: "submit", fencingToken: esPlan.fencingToken,
+    requestId: esSub.requestId, inputHash: esInHash, planHash: planRefHash(esPlan),
+    operations: [], actualTotal: { evalCalls: 0, activeMs: 0, dispatches: 0, money: 0 },
+  }, esCoordKey, esLease);
+  esTicket0.status = "EVALUATING";
+  esTicket0.activeJob = esJobId;
+  esTicket0.fencingToken = esPlan.fencingToken;
+  esState0.rev++;
+  fs.writeFileSync(exactStopRun.store.file("state.json"), canonical(esState0));
+  const esUsageBefore = structuredClone(exactStopRun.store.state().usage);
+  stop(exactStopRun.store, { requestId: "req-exact-stop" });
+  assert.equal(exactStopRun.store.state().usage.evalCalls, esUsageBefore.evalCalls, "exact actuals (0) must be charged immediately");
+  assert.equal(exactStopRun.store.state().pendingCancelSettlements?.[esJobId]?.exactSettled, true);
+  assert.equal(fs.existsSync(jobDir(exactStopRun.store, esJobId)), true, "job dir preserved while worker lease still live");
+  releaseJobLease(exactStopRun.store, esJobId, esLease);
+  resume(exactStopRun.store, { requestId: "req-exact-resume", preflight: exactStopRun.preflight });
+  assert.equal(exactStopRun.store.state().pendingCancelSettlements, undefined);
+  assert.equal(exactStopRun.store.state().usage.evalCalls, esUsageBefore.evalCalls, "exact-settled cleanup must not alter usage");
+  assert.equal(fs.existsSync(jobDir(exactStopRun.store, esJobId)), false, "exact-settled job dir must be cleaned up after worker releases lease");
+  assert.equal(fs.existsSync(requestPointerPath(exactStopRun.store, esSub.requestId)), false);
+  assertBudgetInvariant(exactStopRun.store);
 
   // Pass-8 M2: cross-request substitution against an authenticated unowned residual job MUST fail closed and preserve job dir!
   const resJobId = "7".repeat(64);

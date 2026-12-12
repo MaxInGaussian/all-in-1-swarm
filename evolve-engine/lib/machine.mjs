@@ -586,40 +586,50 @@ function selectTransition(store, config, state, tx, { parallel = false } = {}) {
   }
   requireThat(state.phase === "ACTIVE", "RUN_NOT_ACTIVE", state.phase, 3);
   const current = roundTickets(state);
-  const pending = current.find(ticket => ticket.status === "REPAIRABLE");
+  const repairables = current.filter(ticket => ticket.status === "REPAIRABLE");
+  let pending = repairables[0] ?? null;
   const remaining = available(config, state);
   const arms = latest(state).arms;
   const natural = stopReason(config, state);
   const provisionalState = stateWithPendingRefundCeiling(state);
   const provisionalNatural = stopReason(config, provisionalState);
-  if (natural && (!pending || !["DISPATCH_LIMIT", "EVALUATOR_LIMIT"].includes(natural))) {
+  if (natural && (!repairables.length || !["DISPATCH_LIMIT", "EVALUATOR_LIMIT"].includes(natural))) {
     if (!provisionalNatural) {
       throw new EngineError("BUSY", "Cancelled evaluation job is awaiting budget settlement", 3);
     }
     return { phase: state.phase, reason: natural, closeRound: true };
   }
-  if (!pending && current.filter(ticket => !ticket.repairOf).length >= config.profile.slots) {
+  if (!repairables.length && current.filter(ticket => !ticket.repairOf).length >= config.profile.slots) {
     return { phase: state.phase, reason: "ROUND_FULL", closeRound: true };
   }
   const affordable = batch => fundedPlan(config, state, batch[0], remaining,
     addNeeds([publicNeed(config), ...batch.map(armNeed)])) !== null;
   let choice = null;
-  if (pending) {
-    const prior = ticketArm(state, pending);
+  // Pass-21 M1: iterate across all REPAIRABLE tickets in the round before returning ROUND_FULL!
+  let deferredRepairBusy = false;
+  for (const candidateRepair of repairables) {
+    const prior = ticketArm(state, candidateRepair);
     const arm = arms.find(arm => arm.id === prior.id && affordable([arm])) ??
       arms.find(arm => arm.role === prior.role && affordable([arm]));
-    if (arm) choice = { arm, research: null, pair: null };
-    else {
-      // Pass-19 M1: preserve REPAIRABLE and return retryable BUSY when pendingCancelSettlements could fund repair!
-      if (!provisionalNatural && repairFunded(config, provisionalState, pending)) {
-        throw new EngineError("BUSY", "Cancelled evaluation job is awaiting budget settlement before repair", 3);
-      }
-      pending.status = "REJECTED";
-      pending.reason = "REPAIR_UNAVAILABLE";
-      // Pass-20 M1: after abandoning an unavailable repair, recheck ordinary slot capacity before calling chooseOperators()!
-      if (current.filter(ticket => !ticket.repairOf).length >= config.profile.slots) {
-        return { phase: state.phase, reason: "ROUND_FULL", closeRound: true };
-      }
+    if (arm) {
+      pending = candidateRepair;
+      choice = { arm, research: null, pair: null };
+      break;
+    }
+    // Pass-19 M1: preserve REPAIRABLE and return retryable BUSY when pendingCancelSettlements could fund repair!
+    if (!provisionalNatural && repairFunded(config, provisionalState, candidateRepair)) {
+      deferredRepairBusy = true;
+      continue;
+    }
+    candidateRepair.status = "REJECTED";
+    candidateRepair.reason = "REPAIR_UNAVAILABLE";
+  }
+  if (!choice) {
+    if (deferredRepairBusy) {
+      throw new EngineError("BUSY", "Cancelled evaluation job is awaiting budget settlement before repair", 3);
+    }
+    if (repairables.length && current.filter(ticket => !ticket.repairOf).length >= config.profile.slots) {
+      return { phase: state.phase, reason: "ROUND_FULL", closeRound: true };
     }
   }
   const repairing = Boolean(choice);
@@ -1177,11 +1187,20 @@ export function reconcilePendingCancelSettlements(store, config, state) {
     if (!terminateJobChild(store, jobId, coordinatorKey, lease)) {
       continue;
     }
+    // Pass-21 m1: exact-settled cancellations need no budget refund, only post-commit cleanup once worker stops!
+    if (entry.exactSettled) {
+      delete pending[jobId];
+      changed = true;
+      settledCleanups.push({ jobId, requestId: entry.requestId ?? null });
+      continue;
+    }
     let settledCleanly = false;
     let plan = null;
     try {
       plan = readJobPlan(store, jobId, coordinatorKey);
-      if (plan && plan.id === jobId && plan.contractHash === config.contractHash) {
+      const resultsDir = path.join(dir, "results");
+      // createJobRecord() always creates results/; missing results/ indicates tampered/deleted evidence -> fail closed!
+      if (plan && plan.id === jobId && plan.contractHash === config.contractHash && exists(resultsDir)) {
         const completed = readJobCompleted(store, jobId, coordinatorKey, plan);
         const actuals = totalJobActuals(store, jobId, coordinatorKey, plan, completed);
         for (const key of BUDGET_KEYS) {
@@ -2229,15 +2248,21 @@ function cancelInFlightReplayJobs(store, config, state, tx, ticket, reason) {
     const boundedRelease = record(BUDGET_KEYS.map(key => [key, Math.min(replayNeed[key] ?? 0, ticket.reservation[key] ?? 0)]));
     tx.charge(boundedCharge);
     release(tx, ticket, boundedRelease);
-    if (!hasExactActuals) {
-      state.pendingCancelSettlements = state.pendingCancelSettlements ?? {};
-      state.pendingCancelSettlements[entry.jobId] = {
-        jobId: entry.jobId,
-        kind: "replay",
-        requestId: plan?.requestId ?? null,
-        charged: boundedCharge,
-      };
-    }
+    state.pendingCancelSettlements = state.pendingCancelSettlements ?? {};
+    state.pendingCancelSettlements[entry.jobId] = hasExactActuals
+      ? {
+          jobId: entry.jobId,
+          kind: "replay",
+          requestId: plan?.requestId ?? null,
+          exactSettled: true,
+          charged: zeroBudget(),
+        }
+      : {
+          jobId: entry.jobId,
+          kind: "replay",
+          requestId: plan?.requestId ?? null,
+          charged: boundedCharge,
+        };
   }
   delete ticket.replayJobs;
 }
@@ -2789,7 +2814,8 @@ function cancelOutstanding(config, state, tx, ticket) {
 }
 
 export function stop(store, input) {
-  return store.mutate(requestId(input), ["stop", input], (config, state, tx) => {
+  let settledCleanups = [];
+  const out = store.mutate(requestId(input), ["stop", input], (config, state, tx) => {
     if (finished.has(state.phase)) return statusOf(config, state);
     requireThat(state.phase !== "FINALIZING", "RELEASE_FINALIZING", undefined, 3);
     for (const id of [...activeTicketIds(state)]) {
@@ -2818,15 +2844,21 @@ export function stop(store, input) {
           }
           const bounded = record(BUDGET_KEYS.map(key => [key, Math.min(charge[key] ?? 0, ticket.reservation[key] ?? 0)]));
           tx.charge(bounded);
-          if (!hasExactActuals) {
-            state.pendingCancelSettlements = state.pendingCancelSettlements ?? {};
-            state.pendingCancelSettlements[ticket.activeJob] = {
-              jobId: ticket.activeJob,
-              kind: "submit",
-              requestId: plan?.requestId ?? null,
-              charged: bounded,
-            };
-          }
+          state.pendingCancelSettlements = state.pendingCancelSettlements ?? {};
+          state.pendingCancelSettlements[ticket.activeJob] = hasExactActuals
+            ? {
+                jobId: ticket.activeJob,
+                kind: "submit",
+                requestId: plan?.requestId ?? null,
+                exactSettled: true,
+                charged: zeroBudget(),
+              }
+            : {
+                jobId: ticket.activeJob,
+                kind: "submit",
+                requestId: plan?.requestId ?? null,
+                charged: bounded,
+              };
           ticket.activeJob = null;
           ticket.fencingToken = null;
         }
@@ -2838,6 +2870,7 @@ export function stop(store, input) {
         cancelInFlightReplayJobs(store, config, state, tx, ticket, "USER_STOP");
       }
     }
+    settledCleanups = reconcilePendingCancelSettlements(store, config, state).settledCleanups;
     state.reason = state.phase === "PAUSED_DEADLOCK" ? "SPLIT_GENERATIONS" : "USER_STOP";
     state.phase = "STOPPED";
     logEvent(store, config, state, {
@@ -2848,6 +2881,8 @@ export function stop(store, input) {
     });
     return statusOf(config, state);
   });
+  finalizeSettledCleanups(store, settledCleanups);
+  return out;
 }
 
 function refreshPanel(store, config, state, tx, ticket) {
