@@ -1,15 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { canonical, hash, parseJSON, sha256 } from "../lib/canonical.mjs";
 import { BUDGET_KEYS, armId, crystallize, fullCalls, publicGenerationFamily } from "../lib/contract.mjs";
 import {
-  closeRound, init, openRun, requestResearch, resume, retryEval, selectBatch,
-  selectTicket, status, stop, submit, verifyEval, vote,
+  closeRound, init, openRun, reconcilePendingCancelSettlements, requestResearch, resume, retryEval,
+  selectBatch, selectTicket, status, stop, submit, verifyEval, vote,
 } from "../lib/machine.mjs";
+import { processStart } from "../lib/store.mjs";
 import { candidateLabel, shortCandidateTag } from "../lib/logger.mjs";
 import { chooseOperators } from "../lib/bandit.mjs";
 import {
@@ -215,6 +217,7 @@ test("C6 rescue regression: candidate with negative reflection delta vs reused p
     const launcher = path.join(root, "runner");
     fs.writeFileSync(script, `
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 const req = JSON.parse(fs.readFileSync(0, "utf8"));
 const text = fs.readFileSync(path.join(req.workspaces[0], "alpha.txt"), "utf8");
@@ -411,9 +414,13 @@ test("stop() cancels EVALUATING job cleanly, fences out dead/late worker commit,
   const res = await proc;
   assert.notEqual(res.code, 0);
   assert.equal(res.json?.error?.code, "STALE_JOB");
-  // State, archive, and usage MUST remain completely unchanged after the fenced-out worker exits!
+  // State and archive remain unchanged; usage never increases and Pass-14 M1 refunds unused conservative charge once worker settles!
   assert.equal(run.store.state().tickets[sel.ticket.id].status, "CANCELLED");
-  assert.equal(canonical(run.store.state().usage), canonical(usageAfterStop));
+  const usageAfterExit = run.store.state().usage;
+  for (const key of BUDGET_KEYS) {
+    assert.ok(usageAfterExit[key] <= usageAfterStop[key], `usage.${key} must not increase after fenced-out worker exits`);
+  }
+  assert.equal(run.store.state().pendingCancelSettlements, undefined, "settled cancelled job must clear pendingCancelSettlements");
   assert.equal(run.store.state().archive.admitted.length, 1);
   assertBudgetInvariant(run.store);
 });
@@ -733,8 +740,9 @@ test("M1+M2+M4: orphan job pointer cleans up, in-flight requestId blocks concurr
   for (let i = 0; i < 60; i++) {
     const tState = run.store.state().tickets[s1.ticket.id];
     if (tState?.status === "EVALUATING" && tState.activeJob) {
-      const resDir = path.join(jobDir(run.store, tState.activeJob), "results");
-      if (fs.existsSync(resDir) && fs.readdirSync(resDir).some(f => f.endsWith(".json"))) break;
+      const jDir = jobDir(run.store, tState.activeJob);
+      const resDir = path.join(jDir, "results");
+      if (fs.existsSync(resDir) && fs.readdirSync(resDir).some(f => f.endsWith(".json")) && !fs.existsSync(path.join(jDir, "lease.lock"))) break;
     }
     await new Promise(r => setTimeout(r, 50));
   }
@@ -872,11 +880,13 @@ test("Pass-2 C1+C2+M1+M2+M4: single release job per finalist, traversal/MAC corr
   child2.stdin.write(JSON.stringify(sub2));
   child2.stdin.end();
   for (let i = 0; i < 80; i++) {
-    const opsDir = run2.store.state().tickets[s2.ticket.id]?.activeJob
-      ? path.join(jobDir(run2.store, run2.store.state().tickets[s2.ticket.id].activeJob), "results")
-      : null;
-    // Wait until guard + minibatch completed and validation (3rd op, sleeping 3000ms) has started!
-    if (opsDir && fs.existsSync(opsDir) && fs.readdirSync(opsDir).filter(f => f.endsWith(".json")).length >= 3) break;
+    const jid = run2.store.state().tickets[s2.ticket.id]?.activeJob;
+    if (jid) {
+      const jDir = jobDir(run2.store, jid);
+      const opsDir = path.join(jDir, "results");
+      // Wait until guard + minibatch completed, validation (3rd op, sleeping 3000ms) started, and lease.lock is released!
+      if (fs.existsSync(opsDir) && fs.readdirSync(opsDir).filter(f => f.endsWith(".json")).length >= 3 && !fs.existsSync(path.join(jDir, "lease.lock"))) break;
+    }
     await new Promise(r => setTimeout(r, 50));
   }
   try { process.kill(-child2.pid, "SIGKILL"); } catch { child2.kill("SIGKILL"); }
@@ -1536,6 +1546,155 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(claimExistingJob(fakeRun.store, fakeRun.store.state(), wsReqId, wsInHash, fakeCoordKey), null);
   assert.equal(fs.existsSync(jobDir(fakeRun.store, wsJobId)), false);
   assert.equal(fs.existsSync(requestPointerPath(fakeRun.store, wsReqId)), false);
+
+  // Pass-14 m1: run-child-pgid.mjs excess stderr (> maxBuffer) kills child and emits ENOBUFS like spawnSync({ maxBuffer })!
+  const stderrWrap = spawnSync(process.execPath, [CHILD_PGID_WRAPPER], {
+    input: JSON.stringify({
+      executable: process.execPath,
+      argv: ["-e", "process.stderr.write('E'.repeat(200000)); setTimeout(() => {}, 5000);"],
+      cwd: tmpDir,
+      env: process.env,
+      input: "",
+      maxBuffer: 65536,
+      timeoutMs: 5000,
+      cancelFile: null,
+      pidFile: null,
+      pidMeta: null,
+      coordinatorKey: fakeCoordKey,
+    }),
+    maxBuffer: wrapperMaxBuffer(65536),
+    timeout: 10000,
+  });
+  assert.equal(stderrWrap.status, 0);
+  const stderrMeta = JSON.parse(stderrWrap.stdout.toString("utf8"));
+  assert.equal(stderrMeta.errorCode, "ENOBUFS", "excess stderr > maxBuffer must fail with ENOBUFS");
+
+  // Pass-14 M2: crash-injection where coordinator lease owner died while orphaned wrapper is still alive before spawn()!
+  const orphanJobId = "4".repeat(64);
+  const orphanReqId = "req-orphan-wrapper";
+  const orphanInHash = hash("request", ["submit", orphanReqId]);
+  const orphanPlan = {
+    version: 1, id: orphanJobId, kind: "submit", requestId: orphanReqId,
+    inputHash: orphanInHash, contractHash: fakeRun.store.config().contractHash,
+    ticketId: "t-orphan-wrap", fencingToken: "3".repeat(64),
+  };
+  createJobRecord(fakeRun.store, orphanPlan, orphanReqId, orphanInHash, fakeCoordKey);
+  // Overwrite lease with a dead coordinator PID on this host (simulating coordinator crash after launching wrapper!).
+  const deadLease = { host: os.hostname(), pid: 99999999, start: "ps:dead-coord", nonce: "4".repeat(32), generation: 1, startedAtMs: Date.now() };
+  writeJobLease(fakeRun.store, orphanJobId, deadLease);
+  const orphanInvId = "2".repeat(64);
+  const orphanOpKey = hash("job-operation", [fakeRun.store.config().contractHash, orphanJobId, orphanInvId]);
+  // Spawn a reparented orphan wrapper process (via a short-lived parent that exits immediately, just like a crashed coordinator!).
+  const orphanPidOut = path.join(tmpDir, "orphan-wrapper.pid");
+  const orphanSpawner = spawnSync(process.execPath, ["-e", `
+    const fs = require("node:fs");
+    const { spawn } = require("node:child_process");
+    const w = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: "ignore", detached: true });
+    fs.writeFileSync(${JSON.stringify(orphanPidOut)}, String(w.pid));
+    w.unref();
+    process.exit(0);
+  `], { timeout: 5000 });
+  assert.equal(orphanSpawner.status, 0);
+  const orphanWrapperPid = Number(fs.readFileSync(orphanPidOut, "utf8").trim());
+  assert.ok(Number.isSafeInteger(orphanWrapperPid) && orphanWrapperPid > 0);
+  try {
+    const wStart = processStart(orphanWrapperPid);
+    assert.ok(wStart, "processStart must resolve for live orphaned wrapper process");
+    fs.mkdirSync(jobPidsDir(fakeRun.store, orphanJobId), { recursive: true });
+    const wrapperBody = {
+      phase: "wrapper",
+      pid: orphanWrapperPid,
+      pgid: orphanWrapperPid,
+      start: wStart,
+      wrapperPid: orphanWrapperPid,
+      wrapperStart: wStart,
+      createdAtMs: Date.now(),
+      maxEndAtMs: Date.now() + 15000,
+      jobId: orphanJobId,
+      opKey: orphanOpKey,
+      invocationId: orphanInvId,
+      leaseGeneration: deadLease.generation,
+      leaseNonce: deadLease.nonce,
+    };
+    const wrapperPidPath = path.join(jobPidsDir(fakeRun.store, orphanJobId), `${orphanOpKey}.pid`);
+    fs.writeFileSync(wrapperPidPath, canonical({ ...wrapperBody, mac: signJobRecord(fakeCoordKey, "job-pid-v1", wrapperBody) }));
+    fs.writeFileSync(jobCancelPath(fakeRun.store, orphanJobId), canonical({ jobId: orphanJobId, reason: "USER_STOP", cancelledAtMs: Date.now() }));
+    // cleanupJob MUST reap the orphaned wrapper process before deleting cancel.json + job dir!
+    assert.equal(cleanupJob(fakeRun.store, orphanJobId, orphanReqId, []), true, "cleanupJob must terminate authenticated orphaned wrapper");
+    let wrapperStillAlive = true;
+    try { process.kill(orphanWrapperPid, 0); } catch { wrapperStillAlive = false; }
+    assert.equal(wrapperStillAlive, false, "orphaned wrapper process must be dead before cancel.json is removed");
+    assert.equal(fs.existsSync(jobDir(fakeRun.store, orphanJobId)), false);
+  } finally {
+    try { process.kill(orphanWrapperPid, "SIGKILL"); } catch { /* already dead */ }
+  }
+  // Also verify run-child-pgid.mjs fails closed if cancelFile's parent job dir already disappeared before spawn!
+  const goneMarker = path.join(tmpDir, "gone-dir-should-not-run.txt");
+  const goneDirWrap = spawnSync(process.execPath, [CHILD_PGID_WRAPPER], {
+    input: JSON.stringify({
+      executable: process.execPath,
+      argv: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(goneMarker)}, "RAN");`],
+      cwd: tmpDir,
+      env: process.env,
+      input: "",
+      maxBuffer: 65536,
+      timeoutMs: 5000,
+      cancelFile: path.join(tmpDir, "deleted-job-dir", "cancel.json"),
+      pidFile: null,
+      pidMeta: null,
+      coordinatorKey: fakeCoordKey,
+    }),
+    maxBuffer: 262144,
+    timeout: 10000,
+  });
+  assert.equal(goneDirWrap.status, 0);
+  const goneDirMeta = JSON.parse(goneDirWrap.stdout.toString("utf8"));
+  assert.equal(goneDirMeta.cancelled, true);
+  assert.equal(goneDirMeta.preSpawnCancelled, true);
+  assert.equal(fs.existsSync(goneMarker), false, "wrapper must never spawn when job directory no longer exists");
+
+  // Pass-14 M1: stop() records pendingCancelSettlements for conservative charge and reconciles/refunds unused budget ONCE after worker exits!
+  const settleRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1 } });
+  const usageBeforeEval = structuredClone(settleRun.store.state().usage);
+  const sSettle = settleRun.select();
+  settleRun.edit(sSettle, "score 70\nnote cancel-refund\n");
+  const subSettle = settleRun.submission(sSettle, "Cancelled before spawning ops");
+  // Simulate Phase A prepared (EVALUATING with activeJob, 0 ops executed) while worker lease is still live!
+  const settleCoordKey = settleRun.store.inputs().coordinatorKey;
+  const settleCfg = settleRun.store.config();
+  const settleState0 = settleRun.store.state();
+  const settleTicket0 = settleState0.tickets[sSettle.ticket.id];
+  const settleInHash = hash("request", ["submit", subSettle]);
+  const settleJobId = hash("evaluation-job-v1", [settleCfg.contractHash, "submit", subSettle.requestId, settleInHash]);
+  const settlePlan = {
+    version: 1, id: settleJobId, kind: "submit", requestId: subSettle.requestId,
+    inputHash: settleInHash, contractHash: settleCfg.contractHash,
+    ticketId: sSettle.ticket.id, fencingToken: hash("fence-v1", [settleJobId, 1, settleState0.rev]),
+  };
+  const { lease: settleLease } = createJobRecord(settleRun.store, settlePlan, subSettle.requestId, settleInHash, settleCoordKey);
+  settleTicket0.status = "EVALUATING";
+  settleTicket0.activeJob = settleJobId;
+  settleTicket0.fencingToken = settlePlan.fencingToken;
+  settleState0.rev++;
+  fs.writeFileSync(settleRun.store.file("state.json"), canonical(settleState0));
+  // stop() charges conservative publicNeed AND records pendingCancelSettlements[settleJobId]!
+  stop(settleRun.store, { requestId: "req-stop-settle" });
+  const stoppedState = settleRun.store.state();
+  assert.ok(stoppedState.pendingCancelSettlements?.[settleJobId], "stop() must record pendingCancelSettlements when completed.json is absent");
+  assert.ok(stoppedState.usage.evalCalls > usageBeforeEval.evalCalls, "stop() must charge conservative evalCalls while worker is still live");
+  // While worker lease is still live, reconciliation MUST NOT refund yet!
+  assert.equal(reconcilePendingCancelSettlements(settleRun.store, settleCfg, structuredClone(stoppedState)), false);
+  // Worker cancels pre-spawn (0 ops executed) and releases its lease -> resume() reconciles and refunds unused charge ONCE!
+  releaseJobLease(settleRun.store, settleJobId, settleLease);
+  resume(settleRun.store, { requestId: "req-resume-settle", preflight: settleRun.preflight });
+  const resumedState = settleRun.store.state();
+  assert.equal(resumedState.pendingCancelSettlements, undefined, "pendingCancelSettlements must be cleared after reconciliation");
+  assert.equal(resumedState.usage.evalCalls, usageBeforeEval.evalCalls, "unused conservative evalCalls charge must be refunded to exact actual (0)");
+  assert.equal(fs.existsSync(jobDir(settleRun.store, settleJobId)), false, "settled cancelled job dir must be cleaned up");
+  // Second reconciliation call must be a strict no-op (no double refund!).
+  assert.equal(reconcilePendingCancelSettlements(settleRun.store, settleCfg, resumedState), false);
+  assert.equal(resumedState.usage.evalCalls, usageBeforeEval.evalCalls);
+  assertBudgetInvariant(settleRun.store);
 
   // Pass-9/10 m1: performance.jsonl persists ordinalWaitMs separately from per-acquisition lockWaitMs under deterministic ordinal contention!
   const ordRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 2, batch: 0, islands: 1, minRounds: 4, patience: 4 } });

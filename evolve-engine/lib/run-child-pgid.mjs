@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { createHmac } from "node:crypto";
 import { spawn } from "node:child_process";
 import { canonical } from "./canonical.mjs";
@@ -22,20 +23,13 @@ let settled = false;
 
 const createdAtMs = Date.now();
 const maxEndAtMs = createdAtMs + (Number.isSafeInteger(timeoutMs) ? timeoutMs : 60000) + 5000;
+const wrapperPid = process.pid;
+const wrapperStart = processStart(wrapperPid);
 let originalLeaderStart = null;
 
-function writePidRecord(extra = {}) {
-  if (!pidFile || !child.pid) return;
+function writeSignedPidRecord(body) {
+  if (!pidFile) return;
   try {
-    const body = {
-      pid: child.pid,
-      pgid: child.pid,
-      start: originalLeaderStart,
-      createdAtMs,
-      maxEndAtMs,
-      ...(pidMeta ?? {}),
-      ...extra,
-    };
     const record = coordinatorKey
       ? {
           ...body,
@@ -52,14 +46,49 @@ function writePidRecord(extra = {}) {
   }
 }
 
+function writeWrapperPidRecord() {
+  if (!pidFile) return;
+  writeSignedPidRecord({
+    phase: "wrapper",
+    pid: wrapperPid,
+    pgid: wrapperPid,
+    start: wrapperStart,
+    wrapperPid,
+    wrapperStart,
+    createdAtMs,
+    maxEndAtMs,
+    ...(pidMeta ?? {}),
+  });
+}
+
+function writePidRecord(extra = {}) {
+  if (!pidFile || !child.pid) return;
+  writeSignedPidRecord({
+    phase: "child",
+    pid: child.pid,
+    pgid: child.pid,
+    start: originalLeaderStart,
+    wrapperPid,
+    wrapperStart,
+    createdAtMs,
+    maxEndAtMs,
+    ...(pidMeta ?? {}),
+    ...extra,
+  });
+}
+
 function emitOnce(payload) {
   if (settled) return;
   settled = true;
   process.stdout.write(JSON.stringify(payload));
 }
 
-// Check cancelFile synchronously BEFORE spawning so fast commands can never execute after cancellation (Pass-12 M1).
-if (cancelFile && fs.existsSync(cancelFile)) {
+// Pass-14 M2: publish durable authenticated wrapper ownership BEFORE checking cancelFile & spawn()!
+writeWrapperPidRecord();
+
+// Check cancelFile (and fail closed if job dir disappeared) synchronously BEFORE spawning (Pass-12 M1 / Pass-14 M2).
+if (cancelFile && (fs.existsSync(cancelFile) || !fs.existsSync(path.dirname(cancelFile)))) {
+  if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
   emitOnce({
     errorCode: "ECANCELLED",
     status: null,
@@ -113,9 +142,12 @@ child.stdout.on("data", chunk => {
 
 child.stderr.on("data", chunk => {
   stderrBytes += chunk.length;
-  if (stderrBytes <= Math.max(maxBuffer, 65536)) {
-    stderrBufs.push(chunk);
+  if (stderrBytes > maxBuffer) {
+    overBuffer = true;
+    killTree();
+    return;
   }
+  stderrBufs.push(chunk);
 });
 
 child.stdin.on("error", () => {});

@@ -163,6 +163,16 @@ export function isJobCancelled(store, jobId) {
   return exists(jobCancelPath(store, jobId));
 }
 
+function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
 function pgidAlive(pgid) {
   try {
     process.kill(-pgid, 0);
@@ -286,6 +296,53 @@ function terminateOnePidFile(store, pidFile, jobId, coordinatorKey, contractHash
     info.leaseNonce !== lease.nonce
   ) {
     return false;
+  }
+  // Pass-14 M2: handle durable authenticated wrapper ownership records written before spawn().
+  if (info.phase === "wrapper") {
+    const wpid = info.wrapperPid ?? info.pid;
+    const wstart = info.wrapperStart ?? info.start;
+    if (!Number.isSafeInteger(wpid) || wpid <= 0 || typeof wstart !== "string" || !wstart) {
+      return false;
+    }
+    const finalizeOrFollowChild = () => {
+      try {
+        if (exists(pidFile)) {
+          const latest = verifyJobRecord(coordinatorKey, "job-pid-v1", read(pidFile));
+          if (latest.phase === "child") {
+            return terminateOnePidFile(store, pidFile, jobId, coordinatorKey, contractHash, lease);
+          }
+        }
+      } catch {
+        return false;
+      }
+      fs.rmSync(pidFile, { force: true });
+      return true;
+    };
+    if (!pidAlive(wpid)) return finalizeOrFollowChild();
+    const curStart = processStart(wpid);
+    if (curStart === null) {
+      if (!pidAlive(wpid)) return finalizeOrFollowChild();
+      // Evidence unavailable while wrapper PID is alive: retain evidence and fail closed without signaling!
+      return false;
+    }
+    if (curStart !== wstart) {
+      // Confirmed unrelated PID reuse: safe to drop stale marker without signaling.
+      return finalizeOrFollowChild();
+    }
+    try { process.kill(wpid, "SIGTERM"); } catch { /* ignore */ }
+    const deadline = Date.now() + 200;
+    while (Date.now() < deadline && pidAlive(wpid)) {
+      sleepMs(20);
+    }
+    if (pidAlive(wpid)) {
+      try { process.kill(wpid, "SIGKILL"); } catch { /* ignore */ }
+      const killDeadline = Date.now() + 1500;
+      while (Date.now() < killDeadline && pidAlive(wpid)) {
+        sleepMs(20);
+      }
+    }
+    if (pidAlive(wpid)) return false;
+    return finalizeOrFollowChild();
   }
   const pgid = info?.pgid;
   if (!Number.isSafeInteger(pgid) || pgid <= 0) return false;

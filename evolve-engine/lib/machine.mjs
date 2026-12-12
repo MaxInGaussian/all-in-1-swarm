@@ -31,9 +31,9 @@ import {
 import { Store, Transaction, atomicWrite, ownerHasExited, recoverApply, withLock, writeJSON } from "./store.mjs";
 import {
   JobExecutor, assertActiveLease, claimExistingJob, cleanupJob, createJobRecord, fencingTokenFor,
-  jobIdFor, markJobCancelled, planRefHash, readJobCompleted, readJobLease, readJobPlan,
-  readRequestPointer, recoverOwnedJobLease, releaseJobLease, stateOwnsJob, stateReferencesJobId,
-  totalJobActuals, validateCacheEntries, writeJobCompleted,
+  isJobCancelled, jobDir, jobIdFor, markJobCancelled, planRefHash, readJobCompleted, readJobLease,
+  readJobPlan, readRequestPointer, recoverOwnedJobLease, releaseJobLease, stateOwnsJob,
+  stateReferencesJobId, terminateJobChild, totalJobActuals, validateCacheEntries, writeJobCompleted,
 } from "./evaluation-jobs.mjs";
 import {
   buildScoreSummary, candidateIndices, createInitProgressTracker, formatCoordDelta, formatCoordValue,
@@ -711,12 +711,15 @@ function selectTransition(store, config, state, tx, { parallel = false } = {}) {
 }
 
 export function selectTicket(store, input) {
-  return store.mutate(requestId(input), ["select", input],
-    (config, state, tx) => selectTransition(store, config, state, tx, { parallel: input.parallel === true }));
+  return store.mutate(requestId(input), ["select", input], (config, state, tx) => {
+    reconcilePendingCancelSettlements(store, config, state);
+    return selectTransition(store, config, state, tx, { parallel: input.parallel === true });
+  });
 }
 
 export function selectBatch(store, input) {
   return store.mutate(requestId(input), ["select-batch", input], (config, state, tx) => {
+    reconcilePendingCancelSettlements(store, config, state);
     const requested = input.count === undefined ? config.profile.slots : input.count;
     requireThat(Number.isSafeInteger(requested) && requested >= 1 && requested <= config.profile.slots,
       "INVALID_BATCH_COUNT");
@@ -1093,6 +1096,94 @@ function finalizeEvaluatedCandidate(store, config, state, tx, ticket, candidate,
   });
 }
 
+export function reconcilePendingCancelSettlements(store, config, state) {
+  const pending = state.pendingCancelSettlements;
+  if (!pending || typeof pending !== "object") return false;
+  const entries = Object.entries(pending);
+  if (!entries.length) {
+    delete state.pendingCancelSettlements;
+    return false;
+  }
+  const coordinatorKey = store.inputs().coordinatorKey;
+  let changed = false;
+  for (const [jobId, entry] of entries) {
+    if (!isHash(jobId) || !isRecord(entry?.charged)) {
+      delete pending[jobId];
+      changed = true;
+      continue;
+    }
+    const dir = jobDir(store, jobId);
+    if (!exists(dir)) {
+      delete pending[jobId];
+      changed = true;
+      continue;
+    }
+    let lease = null;
+    try {
+      lease = readJobLease(store, jobId);
+    } catch {
+      lease = null;
+    }
+    if (lease && !lease.released && !ownerHasExited(lease)) {
+      continue;
+    }
+    if (!terminateJobChild(store, jobId, coordinatorKey, lease)) {
+      continue;
+    }
+    let settledCleanly = false;
+    let plan = null;
+    try {
+      plan = readJobPlan(store, jobId, coordinatorKey);
+      if (plan && plan.id === jobId && plan.contractHash === config.contractHash) {
+        const completed = readJobCompleted(store, jobId, coordinatorKey, plan);
+        const actuals = totalJobActuals(store, jobId, coordinatorKey, plan, completed);
+        for (const key of BUDGET_KEYS) {
+          const charged = Number.isSafeInteger(entry.charged[key]) ? entry.charged[key] : 0;
+          const actual = Math.min(charged, Number.isSafeInteger(actuals.total[key]) ? actuals.total[key] : 0);
+          const refund = Math.max(0, charged - actual);
+          if (refund > 0) {
+            state.usage[key] = Math.max(0, (state.usage[key] ?? 0) - refund);
+          }
+        }
+        if (actuals.observedUtcMs > 0) {
+          state.clock.observedUtcMs = Math.max(state.clock.observedUtcMs, actuals.observedUtcMs);
+        }
+        settledCleanly = true;
+      }
+    } catch {
+      // Corrupted plan/completed/results: fail closed — retain conservative charge and preserve evidence.
+      settledCleanly = false;
+    }
+    delete pending[jobId];
+    changed = true;
+    if (settledCleanly) {
+      cleanupJob(store, jobId, plan.requestId ?? entry.requestId ?? null, []);
+    }
+  }
+  if (!Object.keys(pending).length) {
+    delete state.pendingCancelSettlements;
+  }
+  return changed;
+}
+
+function settleCancelledJobAfterExit(store, jobId) {
+  if (!isJobCancelled(store, jobId)) return;
+  try {
+    withLock(store.file("transactions", "writer.lock"), () => {
+      const freshConfig = store.config();
+      const state = store.state();
+      store.verifyState(freshConfig, state);
+      if (!state.pendingCancelSettlements?.[jobId]) return;
+      if (reconcilePendingCancelSettlements(store, freshConfig, state)) {
+        state.rev++;
+        writeJSON(store.file("state.json"), state);
+      }
+    }, { waitMs: 3000 });
+  } catch {
+    // Best-effort opportunistic settlement in finally; pendingCancelSettlements remains durable for resume/next mutation.
+  }
+}
+
 function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
   const { plan, lease, config, inputs } = prepared;
   const coordinatorKey = inputs.coordinatorKey;
@@ -1250,6 +1341,7 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
   }
   } finally {
     releaseJobLease(store, plan.id, lease);
+    settleCancelledJobAfterExit(store, plan.id);
   }
 }
 
@@ -1271,6 +1363,11 @@ function submitFenced(store, input) {
       const inputs = store.inputs();
       const state = store.state();
       store.verifyState(config, state);
+      const settledPending = reconcilePendingCancelSettlements(store, config, state);
+      if (settledPending) {
+        state.rev++;
+        writeJSON(store.file("state.json"), state);
+      }
       const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
       if (cached) {
         requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
@@ -1604,6 +1701,10 @@ function retryEvalFenced(store, input) {
     const inputs = store.inputs();
     const state = store.state();
     store.verifyState(config, state);
+    if (reconcilePendingCancelSettlements(store, config, state)) {
+      state.rev++;
+      writeJSON(store.file("state.json"), state);
+    }
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
@@ -1779,6 +1880,10 @@ function verifyEvalFenced(store, input) {
     const inputs = store.inputs();
     const state = store.state();
     store.verifyState(config, state);
+    if (reconcilePendingCancelSettlements(store, config, state)) {
+      state.rev++;
+      writeJSON(store.file("state.json"), state);
+    }
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
@@ -1961,6 +2066,7 @@ function verifyEvalFenced(store, input) {
   }, { waitMs: 3000 });
   } finally {
     releaseJobLease(store, plan.id, lease);
+    settleCancelledJobAfterExit(store, plan.id);
   }
 }
 
@@ -2038,7 +2144,7 @@ function repairFunded(config, state, original) {
     fundedPlan(config, state, arm, room, addNeeds([publicNeed(config), armNeed(arm)])));
 }
 
-function cancelInFlightReplayJobs(store, config, tx, ticket, reason) {
+function cancelInFlightReplayJobs(store, config, state, tx, ticket, reason) {
   if (!ticket?.replayJobs) return;
   const verifierRunner = config.evaluation.verifierRunner;
   const replayNeed = calls(1, verifierRunner);
@@ -2046,12 +2152,15 @@ function cancelInFlightReplayJobs(store, config, tx, ticket, reason) {
   for (const [, entry] of Object.entries(ticket.replayJobs)) {
     markJobCancelled(store, entry.jobId, reason);
     let charge = replayNeed;
+    let hasExactActuals = false;
+    let plan = null;
     try {
-      const plan = readJobPlan(store, entry.jobId, coordinatorKey);
+      plan = readJobPlan(store, entry.jobId, coordinatorKey);
       if (plan) {
         const completed = readJobCompleted(store, entry.jobId, coordinatorKey, plan);
         if (completed) {
           charge = totalJobActuals(store, entry.jobId, coordinatorKey, plan, completed).total;
+          hasExactActuals = true;
         }
       }
     } catch {
@@ -2062,6 +2171,15 @@ function cancelInFlightReplayJobs(store, config, tx, ticket, reason) {
     const boundedRelease = record(BUDGET_KEYS.map(key => [key, Math.min(replayNeed[key] ?? 0, ticket.reservation[key] ?? 0)]));
     tx.charge(boundedCharge);
     release(tx, ticket, boundedRelease);
+    if (!hasExactActuals) {
+      state.pendingCancelSettlements = state.pendingCancelSettlements ?? {};
+      state.pendingCancelSettlements[entry.jobId] = {
+        jobId: entry.jobId,
+        kind: "replay",
+        requestId: plan?.requestId ?? null,
+        charged: boundedCharge,
+      };
+    }
   }
   delete ticket.replayJobs;
 }
@@ -2103,7 +2221,7 @@ export function vote(store, input) {
       return ticketResult(ticket, { seat: input.seat, phase: state.phase });
     }
     if (decision.verdict === "VETO") {
-      cancelInFlightReplayJobs(store, config, tx, ticket, "HARD_VETO");
+      cancelInFlightReplayJobs(store, config, state, tx, ticket, "HARD_VETO");
       const result = finish(config, state, tx, ticket, "REJECTED", "HARD_VETO", candidate);
       if (!ticket.repairOf && !state.repairUsed.includes(ticket.root) && !stopReason(config, state) &&
           repairFunded(config, state, ticket)) {
@@ -2244,6 +2362,10 @@ function completeReleaseFenced(store, originalId) {
     const inputs = store.inputs();
     const state = store.state();
     store.verifyState(config, state);
+    if (reconcilePendingCancelSettlements(store, config, state)) {
+      state.rev++;
+      writeJSON(store.file("state.json"), state);
+    }
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
@@ -2408,6 +2530,7 @@ function completeReleaseFenced(store, originalId) {
   }, { waitMs: 3000 });
   } finally {
     releaseJobLease(store, plan.id, lease);
+    settleCancelledJobAfterExit(store, plan.id);
   }
 }
 
@@ -2575,12 +2698,15 @@ export function stop(store, input) {
           markJobCancelled(store, ticket.activeJob, "USER_STOP");
           const coordKey = store.inputs().coordinatorKey;
           let charge = publicNeed(config);
+          let hasExactActuals = false;
+          let plan = null;
           try {
-            const plan = readJobPlan(store, ticket.activeJob, coordKey);
+            plan = readJobPlan(store, ticket.activeJob, coordKey);
             if (plan) {
               const completed = readJobCompleted(store, ticket.activeJob, coordKey, plan);
               if (completed) {
                 charge = totalJobActuals(store, ticket.activeJob, coordKey, plan, completed).total;
+                hasExactActuals = true;
               }
             }
           } catch {
@@ -2589,6 +2715,15 @@ export function stop(store, input) {
           }
           const bounded = record(BUDGET_KEYS.map(key => [key, Math.min(charge[key] ?? 0, ticket.reservation[key] ?? 0)]));
           tx.charge(bounded);
+          if (!hasExactActuals) {
+            state.pendingCancelSettlements = state.pendingCancelSettlements ?? {};
+            state.pendingCancelSettlements[ticket.activeJob] = {
+              jobId: ticket.activeJob,
+              kind: "submit",
+              requestId: plan?.requestId ?? null,
+              charged: bounded,
+            };
+          }
           ticket.activeJob = null;
           ticket.fencingToken = null;
         }
@@ -2597,7 +2732,7 @@ export function stop(store, input) {
           : null;
         finish(config, state, tx, ticket, "CANCELLED", "USER_STOP", cand);
       } else if (ticket?.status === "VERIFYING" && ticket.replayJobs) {
-        cancelInFlightReplayJobs(store, config, tx, ticket, "USER_STOP");
+        cancelInFlightReplayJobs(store, config, state, tx, ticket, "USER_STOP");
       }
     }
     state.reason = state.phase === "PAUSED_DEADLOCK" ? "SPLIT_GENERATIONS" : "USER_STOP";
@@ -2629,7 +2764,7 @@ function refreshPanel(store, config, state, tx, ticket) {
     state.phase = retries >= 2 || replay && !replay.passed ? "WAITING_VERIFIER" : "ACTIVE";
     return;
   }
-  cancelInFlightReplayJobs(store, config, tx, ticket, "PANEL_REFRESHED");
+  cancelInFlightReplayJobs(store, config, state, tx, ticket, "PANEL_REFRESHED");
   release(tx, ticket);
   const plan = fundedPlan(config, state, ticketArm(state, ticket), availableBudget(config, state));
   ticket.planEpoch = nextReady.epoch;
@@ -2667,6 +2802,7 @@ export function resume(store, input) {
       return applyTransition(store, config, state);
     }
     if (finished.has(state.phase) || state.phase === "FINALIZING") return statusOf(config, state);
+    reconcilePendingCancelSettlements(store, config, state);
     const wasDeadlocked = state.phase === "PAUSED_DEADLOCK" || state.reason === "SPLIT_GENERATIONS";
     if (wasDeadlocked) adjudicate(store, config, state, input.adjudication);
     requireThat(input.adjudication == null || input.adjudication.contract === config.contractHash, "NEW_RUN", undefined, 3);
