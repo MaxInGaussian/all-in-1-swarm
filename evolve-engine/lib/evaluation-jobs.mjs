@@ -861,6 +861,40 @@ export function cleanupJob(store, jobId, requestId = null, cacheEntries = []) {
  * Writes authenticated per-invocation operation markers under transactions/jobs/<jobId>/results/
  * atomically fenced by lease.lock + invocationId + opKey + planHash + active lease.
  */
+function assertResultsDirExists(resultsDir) {
+  let st;
+  try {
+    st = fs.lstatSync(resultsDir);
+  } catch {
+    throw new EngineError("CORRUPT_JOB_RECORD", "Missing results directory for evaluation job", 3);
+  }
+  requireThat(st.isDirectory(), "CORRUPT_JOB_RECORD", "Invalid results directory for evaluation job", 3);
+}
+
+function writeExistingDirAtomic(file, payload) {
+  const dir = path.dirname(file);
+  assertResultsDirExists(dir);
+  const tmp = path.join(dir, `.tmp-${process.pid}-${nonce()}`);
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, "wx", 0o600);
+    fs.writeFileSync(fd, canonical(payload));
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, file);
+    syncDir(dir);
+  } catch (err) {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    if (err instanceof EngineError) throw err;
+    if (err && ["ENOENT", "ENOTDIR", "EISDIR"].includes(err.code)) {
+      throw new EngineError("CORRUPT_JOB_RECORD", "Job results directory missing or invalid during write", 3);
+    }
+    throw err;
+  }
+}
+
 export class JobExecutor {
   constructor(store, plan, coordinatorKey, lease = null) {
     this.store = store;
@@ -907,6 +941,7 @@ export class JobExecutor {
   }
 
   operationManifest() {
+    assertResultsDirExists(this.resultsDir);
     // Reconcile against all authentic ops on disk so even ops from a prior crashed attempt are included in the manifest.
     const onDisk = listJobOperations(this.store, this.plan.id, this.coordinatorKey, this.plan);
     const keys = sorted(new Set([...this.operations, ...onDisk.map(x => x.operation.opKey)]));
@@ -924,12 +959,14 @@ export class JobExecutor {
       const receipt = this.store.receipt(result, isPrivate);
       return { result, receipt, recovered: false, interrupted: true };
     }
+    // Pass-23 M1: validate results/ exists at op access before reading/executing, and write without mkdirSync!
+    assertResultsDirExists(this.resultsDir);
     const opKey = hash("job-operation", [this.plan.contractHash, this.plan.id, id]);
     const file = path.join(this.resultsDir, `${opKey}.json`);
     const writeSignedAtomic = body => withJobLeaseLock(this.store, this.plan.id, () => {
       assertActiveLease(this.store, this.plan.id, this.lease);
       const mac = signJobRecord(this.coordinatorKey, "job-op-v1", body);
-      writeJSON(file, { ...body, mac });
+      writeExistingDirAtomic(file, { ...body, mac });
     });
     const initial = {
       opKey,

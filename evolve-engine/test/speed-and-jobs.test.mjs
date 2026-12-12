@@ -2429,6 +2429,54 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(fs.existsSync(mrRelResultsDir), false, "hidden-release recovery must NEVER recreate missing results/ dir");
   assert.equal(mrRelRun.calls().length, mrRelCallsBefore);
 
+  // Pass-23 M1: deleting results/ AFTER new JobExecutor(...) and BEFORE executor.run(...) (or mid-execute)
+  // MUST fail closed with CORRUPT_JOB_RECORD without calling execute() or recreating results/!
+  const mrMidJobId = "d2".repeat(32);
+  const mrMidReqId = "req-mr-mid-exec";
+  const mrMidInHash = hash("request", ["submit", mrMidReqId]);
+  const mrMidPlan = {
+    version: 1, id: mrMidJobId, kind: "submit", requestId: mrMidReqId,
+    inputHash: mrMidInHash, contractHash: mrCfg.contractHash,
+    ticketId: "t-mr-mid", fencingToken: "e2".repeat(32),
+  };
+  const { lease: mrMidLease } = createJobRecord(mrSubRun.store, mrMidPlan, mrMidReqId, mrMidInHash, mrCoordKey);
+  const mrMidExec = new JobExecutor(mrSubRun.store, mrMidPlan, mrCoordKey, mrMidLease);
+  const mrMidResultsDir = path.join(jobDir(mrSubRun.store, mrMidJobId), "results");
+  fs.rmSync(mrMidResultsDir, { recursive: true, force: true });
+  let ranWithMissingResults = false;
+  assert.throws(
+    () => mrMidExec.run(
+      hash("inv", "post-construct-missing-results"),
+      { evalCalls: 1, activeMs: 1000 },
+      "t-mr-mid",
+      false,
+      () => {
+        ranWithMissingResults = true;
+        return { result: { ok: true }, actual: { evalCalls: 1, activeMs: 10 } };
+      }
+    ),
+    { code: "CORRUPT_JOB_RECORD" }
+  );
+  assert.equal(ranWithMissingResults, false, "executor.run must not invoke execute() when results/ vanished after construction");
+  assert.equal(fs.existsSync(mrMidResultsDir), false, "executor.run must NEVER recreate missing results/ dir");
+  assert.throws(() => mrMidExec.operationManifest(), { code: "CORRUPT_JOB_RECORD" });
+  // Also if results/ vanishes during execute(), the post-execute write must fail with CORRUPT_JOB_RECORD without recreating results/!
+  fs.mkdirSync(mrMidResultsDir, { mode: 0o700 });
+  assert.throws(
+    () => mrMidExec.run(
+      hash("inv", "mid-execute-missing-results"),
+      { evalCalls: 1, activeMs: 1000 },
+      "t-mr-mid",
+      false,
+      () => {
+        fs.rmSync(mrMidResultsDir, { recursive: true, force: true });
+        return { result: { ok: true }, actual: { evalCalls: 1, activeMs: 10 } };
+      }
+    ),
+    { code: "CORRUPT_JOB_RECORD" }
+  );
+  assert.equal(fs.existsSync(mrMidResultsDir), false, "writeExistingDirAtomic must NEVER recreate missing results/ dir");
+
   // Pass-8 M2: cross-request substitution against an authenticated unowned residual job MUST fail closed and preserve job dir!
   const resJobId = "7".repeat(64);
   const reqA = "req-residual-A";
