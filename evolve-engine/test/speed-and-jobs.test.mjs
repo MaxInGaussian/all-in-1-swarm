@@ -15,7 +15,7 @@ import { chooseOperators } from "../lib/bandit.mjs";
 import {
   JobExecutor, assertActiveLease, checkInFlightRequestReservation, claimExistingJob, cleanupJob, createJobRecord,
   evaluatePgidMembers, jobCancelPath, jobDir, jobPidsDir, listJobOperations, markJobCancelled, readJobPlan,
-  readRequestPointer, requestPointerPath, signJobRecord, terminateJobChild, writeJobLease,
+  readRequestPointer, releaseJobLease, requestPointerPath, signJobRecord, terminateJobChild, writeJobLease,
 } from "../lib/evaluation-jobs.mjs";
 import { evaluationContext, wrapperMaxBuffer } from "../lib/evaluate.mjs";
 import { fixture, proposer, reviewer, temp, veto } from "./fixtures.mjs";
@@ -871,11 +871,12 @@ test("Pass-2 C1+C2+M1+M2+M4: single release job per finalist, traversal/MAC corr
     { stdio: ["pipe", "pipe", "pipe"], detached: true });
   child2.stdin.write(JSON.stringify(sub2));
   child2.stdin.end();
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 80; i++) {
     const opsDir = run2.store.state().tickets[s2.ticket.id]?.activeJob
       ? path.join(jobDir(run2.store, run2.store.state().tickets[s2.ticket.id].activeJob), "results")
       : null;
-    if (opsDir && fs.existsSync(opsDir) && fs.readdirSync(opsDir).some(f => f.endsWith(".json"))) break;
+    // Wait until guard + minibatch completed and validation (3rd op, sleeping 3000ms) has started!
+    if (opsDir && fs.existsSync(opsDir) && fs.readdirSync(opsDir).filter(f => f.endsWith(".json")).length >= 3) break;
     await new Promise(r => setTimeout(r, 50));
   }
   try { process.kill(-child2.pid, "SIGKILL"); } catch { child2.kill("SIGKILL"); }
@@ -913,11 +914,13 @@ test("Pass-2 C1+C2+M1+M2+M4: single release job per finalist, traversal/MAC corr
   assert.equal(fs.existsSync(planFile), true, "corrupted plan.json evidence must be preserved, not deleted");
   fs.writeFileSync(planFile, origPlanRaw);
 
-  // Recovery completes cleanly (interrupted op -> INCOMPLETE), logs cacheSource="recovered" (m2), and writes live_progress.json (m3)!
+  // Recovery completes cleanly: completed prior ops log cacheSource="recovered" (cacheHit=true, chargedEvalCalls=0),
+  // interrupted op logs cacheSource="interrupted" (cacheHit=false, chargedEvalCalls=0), and live_progress.json is written!
   const recoveredRes = submit(openRun(run2.options), sub2);
   assert.ok(["INCOMPLETE", "VERIFYING"].includes(recoveredRes.status), `unexpected status ${recoveredRes.status}`);
   const perfLines = fs.readFileSync(run2.store.file("performance.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
-  assert.ok(perfLines.some(e => e.cacheSource === "recovered" && e.chargedEvalCalls === 0), "recovered op must log cacheSource=recovered");
+  assert.ok(perfLines.some(e => e.cacheSource === "recovered" && e.cacheHit === true && e.chargedEvalCalls === 0), "recovered completed op must log cacheSource=recovered");
+  assert.ok(perfLines.some(e => e.cacheSource === "interrupted" && e.cacheHit === false && e.chargedEvalCalls === 0), "recovered interrupted op must log cacheSource=interrupted");
   assert.equal(fs.existsSync(run2.store.file("live_progress.json")), true, "fenced job must write live_progress.json");
 });
 
@@ -1410,11 +1413,13 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
     assert.equal(preCancelWrap.status, 0);
     const preCancelMeta = JSON.parse(preCancelWrap.stdout.toString("utf8"));
     assert.equal(preCancelMeta.cancelled, true, "pre-existing cancelFile must immediately return cancelled: true");
+    assert.equal(preCancelMeta.preSpawnCancelled, true, "pre-existing cancelFile must report preSpawnCancelled: true");
     assert.equal(preCancelMeta.errorCode, "ECANCELLED");
     assert.equal(preCancelMeta.stdoutB64, "");
     assert.equal(fs.existsSync(fastMarker), false, "fast executable must NEVER spawn when cancelFile already exists");
 
-    // Pass-12 M1+m1: evaluate.mjs checks cancelFile before wrapper AND logs cacheSource="interrupted", chargedEvalCalls=0!
+    // Pass-12/13 M1+M2+m1: evaluate.mjs checks cancelFile before wrapper, records evalCalls=0 for confirmed pre-spawn
+    // cancellation (both op journal and telemetry), and classifies recovered interrupted ops as cacheSource="interrupted"!
     const cfgRec = fakeRun.store.config();
     const inRec = fakeRun.store.inputs();
     const baseCand = Object.values(fakeRun.store.state().history)[0];
@@ -1433,12 +1438,16 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
     );
     assert.equal(cancelObs.error, "INTERRUPTED_OPERATION");
     assert.equal(fakeRun.calls().length, callsBeforeCancelCtx, "cancelled JobExecutor must not invoke evaluator");
-    // Also test evaluate.mjs pre-wrapper cancelFile check directly (bypassing JobExecutor pre-check)!
+    assert.equal(recExec.operationManifest().total.evalCalls, 0, "cancelled JobExecutor manifest must charge 0 evalCalls");
+
+    // Pass-13 M2: confirmed pre-spawn cancellation inside execute() records actual.evalCalls=0 in op journal AND telemetry!
+    let directActual = null;
     const directCancelTx = {
       cancelFile: jobCancelPath(fakeRun.store, recJobId),
       cache: new Map(),
       run: (_id, _need, _ticket, isPriv, execFn) => {
         const out = execFn();
+        directActual = out.actual;
         return { result: out.result, receipt: fakeRun.store.receipt(out.result, isPriv), recovered: false };
       },
     };
@@ -1456,10 +1465,35 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
     );
     assert.equal(directCancelObs.error, "INTERRUPTED_OPERATION");
     assert.equal(fakeRun.calls().length, callsBeforeCancelCtx, "evaluate.mjs cancelFile pre-check must prevent spawning evaluator");
+    assert.deepEqual(directActual, { evalCalls: 0, activeMs: 0 }, "confirmed pre-spawn cancellation must record 0 evalCalls and 0 activeMs in op journal");
+
+    // Pass-13 m1: recovering an interrupted op (recovered: true + error: INTERRUPTED_OPERATION) MUST log cacheHit=false, cacheSource="interrupted", chargedEvalCalls=0!
+    const recoveredIntrTx = {
+      cache: new Map(),
+      run: (_id, _need, _ticket, isPriv) => {
+        const res = { error: "INTERRUPTED_OPERATION" };
+        return { result: res, receipt: fakeRun.store.receipt(res, isPriv), recovered: true };
+      },
+    };
+    const recoveredIntrCtx = evaluationContext(fakeRun.store, cfgRec, inRec, recoveredIntrTx, "t-rec-recovered", { jobId: recJobId });
+    const recoveredIntrObs = recoveredIntrCtx.invoke(
+      [{ artifact: baseCand.artifact, snapshot: baseCand.snapshot }],
+      {
+        purpose: "validation",
+        split: cfgRec.evaluation.validation.id,
+        cases: cfgRec.evaluation.validation.cases,
+        seed: 0,
+        block: 2,
+        panel: false,
+      }
+    );
+    assert.equal(recoveredIntrObs.error, "INTERRUPTED_OPERATION");
+
     const recPerf = fs.readFileSync(fakeRun.store.file("performance.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
     const intrEntries = recPerf.filter(e => e.event === "evaluation_stage_finished" && e.job === recJobId);
-    assert.equal(intrEntries.length, 2);
+    assert.equal(intrEntries.length, 3);
     for (const entry of intrEntries) {
+      assert.equal(entry.cacheHit, false);
       assert.equal(entry.cacheSource, "interrupted");
       assert.equal(entry.chargedEvalCalls, 0);
     }
@@ -1467,15 +1501,41 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
     // Unowned claimExistingJob also refuses to overwrite lease.json while child is unresolved (throws BUSY)!
     assert.throws(() => claimExistingJob(fakeRun.store, fakeRun.store.state(), recReqId, recInHash, fakeCoordKey), { code: "BUSY" });
 
-    // Once process group exits, subsequent recovery/cleanup authenticates against preserved lease.json and cleans up completely!
+    // Once process group exits, cleanupJob STILL refuses while worker holds an unreleased active lease on cancelled job (Pass-13 M1)!
     try { process.kill(-sleeper.pid, "SIGKILL"); } catch { sleeper.kill("SIGKILL"); }
     await new Promise(r => sleeper.on("close", r));
-    assert.equal(cleanupJob(fakeRun.store, recJobId, recReqId, []), true, "subsequent cleanupJob must succeed after PGID exits");
+    assert.equal(cleanupJob(fakeRun.store, recJobId, recReqId, []), false, "cleanupJob must preserve cancel.json while worker lease is still live");
+    assert.equal(fs.existsSync(jobCancelPath(fakeRun.store, recJobId)), true, "cancel.json must remain intact until worker releases lease or exits");
+    // Once worker releases its lease, subsequent recovery/cleanup authenticates against preserved lease.json and cleans up completely!
+    releaseJobLease(fakeRun.store, recJobId, recLease);
+    assert.equal(cleanupJob(fakeRun.store, recJobId, recReqId, []), true, "subsequent cleanupJob must succeed after PGID exits and lease is released");
     assert.equal(fs.existsSync(jobDir(fakeRun.store, recJobId)), false, "job directory must be removed after recovery cleanup");
     assert.equal(fs.existsSync(requestPointerPath(fakeRun.store, recReqId)), false, "request pointer must be removed after recovery cleanup");
   } finally {
     try { process.kill(-sleeper.pid, "SIGKILL"); } catch { /* already dead */ }
   }
+
+  // Pass-13 M1: stop() during workspace prep (no PID file yet) + duplicate claimExistingJob MUST fail closed with BUSY and preserve cancel.json!
+  const wsJobId = "5".repeat(64);
+  const wsReqId = "req-ws-prep-cancel";
+  const wsInHash = hash("request", ["submit", wsReqId]);
+  const wsPlan = {
+    version: 1, id: wsJobId, kind: "submit", requestId: wsReqId,
+    inputHash: wsInHash, contractHash: fakeRun.store.config().contractHash,
+    ticketId: "t-ws-prep", fencingToken: "6".repeat(64),
+  };
+  const { lease: wsLease } = createJobRecord(fakeRun.store, wsPlan, wsReqId, wsInHash, fakeCoordKey);
+  // stop() marks cancelled while worker is still prepping workspace (zero PID files yet, lease active & unreleased).
+  assert.equal(markJobCancelled(fakeRun.store, wsJobId, "USER_STOP"), true);
+  assert.equal(fs.existsSync(jobCancelPath(fakeRun.store, wsJobId)), true);
+  // Duplicate submission calling claimExistingJob() sees unowned job -> MUST NOT delete cancel.json while worker lease is live!
+  assert.throws(() => claimExistingJob(fakeRun.store, fakeRun.store.state(), wsReqId, wsInHash, fakeCoordKey), { code: "BUSY" });
+  assert.equal(fs.existsSync(jobCancelPath(fakeRun.store, wsJobId)), true, "duplicate claimExistingJob must preserve cancel.json during workspace prep");
+  // Once original worker releases its lease after observing cancel.json, cleanup succeeds cleanly!
+  releaseJobLease(fakeRun.store, wsJobId, wsLease);
+  assert.equal(claimExistingJob(fakeRun.store, fakeRun.store.state(), wsReqId, wsInHash, fakeCoordKey), null);
+  assert.equal(fs.existsSync(jobDir(fakeRun.store, wsJobId)), false);
+  assert.equal(fs.existsSync(requestPointerPath(fakeRun.store, wsReqId)), false);
 
   // Pass-9/10 m1: performance.jsonl persists ordinalWaitMs separately from per-acquisition lockWaitMs under deterministic ordinal contention!
   const ordRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 2, batch: 0, islands: 1, minRounds: 4, patience: 4 } });

@@ -290,6 +290,7 @@ function runProcess(store, config, inputs, runner, invocation) {
           error: { code: "ECANCELLED" },
           status: null,
           signal: null,
+          preSpawnCancelled: true,
           stdout: Buffer.alloc(0),
           stderr: Buffer.alloc(0),
         };
@@ -328,6 +329,7 @@ function runProcess(store, config, inputs, runner, invocation) {
               error: meta.errorCode ? { code: meta.errorCode } : null,
               status: meta.status,
               signal: meta.signal,
+              preSpawnCancelled: Boolean(meta.preSpawnCancelled),
               stdout: Buffer.from(meta.stdoutB64 || "", "base64"),
               stderr: Buffer.from(meta.stderrB64 || "", "base64"),
             };
@@ -360,9 +362,9 @@ function runProcess(store, config, inputs, runner, invocation) {
           stderrSnippet,
         };
         const log = child.stderr?.length ? store.put(Buffer.from(redactStderr(child.stderr, 8192))) : null;
-        return { error: code, failure, log };
+        return { error: code, failure, log, ...(child.preSpawnCancelled ? { preSpawnCancelled: true } : {}) };
       }
-      return { error: code };
+      return { error: code, ...(child.preSpawnCancelled ? { preSpawnCancelled: true } : {}) };
     }
     let output = parseJSON(child.stdout, { decimals: true });
     if (runner.boundary !== "local-trusted") {
@@ -456,6 +458,7 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
       if (privateCache.has(id)) return privateCache.get(id);
       const need = { evalCalls: 1, activeMs: runner.timeoutMs };
       let processMs = 0;
+      let actualEvalCalls = 0;
       const { result, receipt, recovered = false, interrupted = false } = tx.run(id, need, ticket, isPrivate, () => {
         const start = performance.now();
         const output = runProcess(store, config, inputs, runner, {
@@ -468,8 +471,15 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
           } : {}),
         });
         processMs = Math.max(0, Math.ceil(performance.now() - start));
-        return { result: { ...output, plan: key }, actual: { evalCalls: 1,
-          activeMs: Math.min(runner.timeoutMs, processMs) } };
+        const { preSpawnCancelled = false, ...cleanOutput } = output;
+        actualEvalCalls = preSpawnCancelled ? 0 : 1;
+        return {
+          result: { ...cleanOutput, plan: key },
+          actual: {
+            evalCalls: actualEvalCalls,
+            activeMs: preSpawnCancelled ? 0 : Math.min(runner.timeoutMs, processMs),
+          },
+        };
       });
       // Publish reusable cache entries only when reflection succeeded and passed all invariants.
       const cacheable = reusable && isCacheableReflection(config, result);
@@ -477,10 +487,10 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
       const observation = { ...result, receipt };
       if (cacheable) privateCache.set(key, observation);
       privateCache.set(id, observation);
-      if (recovered) {
+      if (interrupted || result?.error === "INTERRUPTED_OPERATION") {
+        emitPerf(receipt, false, "interrupted", recovered ? 0 : processMs, recovered ? 0 : actualEvalCalls);
+      } else if (recovered) {
         emitPerf(receipt, true, "recovered", 0, 0);
-      } else if (interrupted || result?.error === "INTERRUPTED_OPERATION") {
-        emitPerf(receipt, false, "interrupted", processMs, 0);
       } else {
         emitPerf(receipt, false, "fresh", processMs, 1);
       }

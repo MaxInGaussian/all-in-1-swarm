@@ -65,6 +65,7 @@ if (cancelFile && fs.existsSync(cancelFile)) {
     status: null,
     signal: null,
     cancelled: true,
+    preSpawnCancelled: true,
     stdoutB64: "",
     stderrB64: "",
   });
@@ -188,6 +189,7 @@ child.on("close", (status, signal) => {
     status,
     signal,
     cancelled,
+    preSpawnCancelled: false,
     stdoutB64: Buffer.concat(stdoutBufs).toString("base64"),
     stderrB64: Buffer.concat(stderrBufs).toString("base64"),
   });

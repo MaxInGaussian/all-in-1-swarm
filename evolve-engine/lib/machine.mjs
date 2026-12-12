@@ -1096,6 +1096,7 @@ function finalizeEvaluatedCandidate(store, config, state, tx, ticket, candidate,
 function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
   const { plan, lease, config, inputs } = prepared;
   const coordinatorKey = inputs.coordinatorKey;
+  try {
   let completed = readJobCompleted(store, plan.id, coordinatorKey, plan);
   if (!completed) {
     const executor = new JobExecutor(store, plan, coordinatorKey, lease);
@@ -1159,6 +1160,7 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
       const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
       if (cached) {
         requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+        releaseJobLease(store, plan.id, lease);
         reconcileCommittedRequestJob(store, freshConfig, state, reqId, inputHash, coordinatorKey);
         return { retry: false, response: store.json(cached.resultHash) };
       }
@@ -1212,6 +1214,7 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
         state.rev++;
         writeJSON(store.file("state.json"), state);
         tx.clean();
+        releaseJobLease(store, plan.id, lease);
         cleanupJob(store, plan.id, reqId, []);
         return { retry: false, response: dupOut };
       }
@@ -1227,6 +1230,7 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
       state.rev++;
       writeJSON(store.file("state.json"), state);
       tx.clean();
+      releaseJobLease(store, plan.id, lease);
       cleanupJob(store, plan.id, reqId, verifiedCacheEntries);
       logPerformance(store, {
         event: "evaluation_job_committed",
@@ -1243,6 +1247,9 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
     if (!outcome.retry) return outcome.response;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     ordinalWaitMs = Math.max(0, Math.ceil(performance.now() - ordinalWaitStart));
+  }
+  } finally {
+    releaseJobLease(store, plan.id, lease);
   }
 }
 
@@ -1845,6 +1852,7 @@ function verifyEvalFenced(store, input) {
   if (prepared.done) return prepared.response;
   const { plan, lease, config, inputs } = prepared;
   const coordinatorKey = inputs.coordinatorKey;
+  try {
   let completed = readJobCompleted(store, plan.id, coordinatorKey, plan);
   if (!completed) {
     const executor = new JobExecutor(store, plan, coordinatorKey, lease);
@@ -1937,6 +1945,7 @@ function verifyEvalFenced(store, input) {
     state.rev++;
     writeJSON(store.file("state.json"), state);
     tx.clean();
+    releaseJobLease(store, plan.id, lease);
     cleanupJob(store, plan.id, reqId, []);
     logPerformance(store, {
       event: "replay_job_committed",
@@ -1950,6 +1959,9 @@ function verifyEvalFenced(store, input) {
     });
     return out;
   }, { waitMs: 3000 });
+  } finally {
+    releaseJobLease(store, plan.id, lease);
+  }
 }
 
 export function verifyEval(store, input) {
@@ -2306,6 +2318,7 @@ function completeReleaseFenced(store, originalId) {
   if (prepared.done) return prepared.response;
   const { plan, lease, config, inputs } = prepared;
   const coordinatorKey = inputs.coordinatorKey;
+  try {
   let completed = readJobCompleted(store, plan.id, coordinatorKey, plan);
   if (!completed) {
     const executor = new JobExecutor(store, plan, coordinatorKey, lease);
@@ -2388,10 +2401,14 @@ function completeReleaseFenced(store, originalId) {
     state.rev++;
     writeJSON(store.file("state.json"), state);
     tx.clean();
+    releaseJobLease(store, plan.id, lease);
     cleanupJob(store, plan.id, plan.requestId, []);
     if (plan.requestId !== reqId) cleanupJob(store, plan.id, reqId, []);
     return out;
   }, { waitMs: 3000 });
+  } finally {
+    releaseJobLease(store, plan.id, lease);
+  }
 }
 
 function completeRelease(store, originalId) {

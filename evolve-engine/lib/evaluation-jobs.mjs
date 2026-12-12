@@ -310,7 +310,7 @@ function terminateOnePidFile(store, pidFile, jobId, coordinatorKey, contractHash
   }
   if (pgidAlive(pgid)) {
     try { process.kill(-pgid, "SIGKILL"); } catch { /* ignore */ }
-    const killDeadline = Date.now() + 300;
+    const killDeadline = Date.now() + 1500;
     while (Date.now() < killDeadline && pgidAlive(pgid)) {
       sleepMs(20);
     }
@@ -710,6 +710,15 @@ export function cleanupJob(store, jobId, requestId = null, cacheEntries = []) {
   }
   let fullyCleaned = true;
   if (exists(dir)) {
+    // Pass-13 M1: if this job was cancelled while a worker still holds an active unreleased lease (e.g., reconstructing
+    // its workspace before any child PID exists), preserve cancel.json, lease.json, plan.json, pids/, and request pointer!
+    if (isJobCancelled(store, jobId)) {
+      let lease = null;
+      try { lease = readJobLease(store, jobId); } catch { lease = null; }
+      if (lease && !lease.released && !ownerHasExited(lease)) {
+        return false;
+      }
+    }
     const childrenGone = terminateJobChild(store, jobId);
     if (childrenGone) {
       fs.rmSync(dir, { recursive: true, force: true });
