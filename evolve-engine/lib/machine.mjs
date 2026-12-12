@@ -30,12 +30,18 @@ import {
 } from "./verify.mjs";
 import { Store, Transaction, atomicWrite, recoverApply, withLock, writeJSON } from "./store.mjs";
 import {
+  JobExecutor, claimExistingJob, cleanupJob, createJobRecord, fencingTokenFor,
+  jobIdFor, markJobCancelled, readJobCompleted, totalJobActuals, writeJobCompleted,
+} from "./evaluation-jobs.mjs";
+import {
   buildScoreSummary, createInitProgressTracker, formatCoordDelta, formatCoordValue, logEvent,
-  objectiveBreakdown, paretoSnapshot, readRunLog, researchCardsForTicket, shortCandidateTag,
-  writeRoundProgress,
+  logPerformance, objectiveBreakdown, paretoSnapshot, readRunLog, researchCardsForTicket,
+  shortCandidateTag, writeRoundProgress,
 } from "./logger.mjs";
+import { performance } from "node:perf_hooks";
 
 const MAX_RESEARCH_PER_TICKET = 3;
+const usesFencedJobs = config => Boolean(config?.evaluationPolicy);
 
 const finished = new Set(["RELEASE_READY", "NO_RELEASE", "NO_FINALIST", "APPLIED"]);
 const terminalTicket = new Set(["ADMITTED", "REJECTED", "INCOMPLETE", "CANCELLED"]);
@@ -629,7 +635,8 @@ function selectTransition(store, config, state, tx, { parallel = false } = {}) {
     choice = chooseOperators({ arms, historicalArms, dispatches: state.dispatches, tickets: state.tickets,
       rounds: state.rounds, ordinal: state.nextAttempt, round: state.round, profile: config.profile,
       pair: bestPair(store, config, state), affordable, version: config.version, forceExploit,
-      inFlightArms, inFlightFamilies });
+      inFlightArms, inFlightFamilies,
+      roleCadence: config.version === 2 && config.mode === "evolve" && config.profile.slots === 1 && usesFencedJobs(config) });
   }
   if (!choice) return { phase: state.phase, reason: arms.some(arm => !["research", "combine"].includes(arm.role))
     ? "UNFUNDED_PATH" : "NO_READY_PROPOSER", closeRound: arms.some(arm => !["research", "combine"].includes(arm.role)) };
@@ -843,12 +850,21 @@ function published(store, config, state, ticket, candidate, evaluation, inspecti
     entries.set("asi/diagnostics.json", Buffer.from(canonical(asi)));
   }
   for (const delta of inspection.files) if (delta.after) entries.set(`files/${delta.path}`, store.blob(delta.after));
+  const settledCards = ticketResearchDispatches(state, ticket).map(item => item.card).filter(Boolean);
   return store.publicBundle({ version: 1, artifact: candidate.artifact, baseline: config.baseline,
     snapshot: candidate.snapshot, contract: config.contractHash, environment: config.environment,
     ticket: ticket.id, parents: ticket.parents, ancestor: ticket.ancestor, repairOf: ticket.repairOf,
     arm: ticket.arm, hypothesis: ticket.hypothesis,
     researchCard: state.dispatches.find(item => item.id === ticket.researchDispatch)?.card ?? null,
+    ...(usesFencedJobs(config) && settledCards.length > 1 ? { researchCards: settledCards } : {}),
     files: inspection.files, eval: candidate.eval, publicASI }, entries);
+}
+
+function assignDisplaySeq(config, state, candidate) {
+  if (config.version === 2 && !Number.isSafeInteger(candidate.displaySeq)) {
+    state.nextCandidateSeq = (state.nextCandidateSeq ?? 0) + 1;
+    candidate.displaySeq = state.nextCandidateSeq;
+  }
 }
 
 function candidateGuard(store, config, state, ticket, workspace) {
@@ -886,7 +902,341 @@ function candidateGuard(store, config, state, ticket, workspace) {
   }
 }
 
+function validateResearchReceipts(config, input, settledReceipts) {
+  const latestReceipt = settledReceipts.at(-1) ?? null;
+  if (input.researchReceipts !== undefined) {
+    requireThat(Array.isArray(input.researchReceipts) &&
+      canonical(input.researchReceipts) === canonical(settledReceipts), "RESEARCH_RECEIPT_MISMATCH", undefined, 3);
+  } else if (settledReceipts.length <= 1) {
+    requireThat((input.researchReceipt ?? null) === latestReceipt, "RESEARCH_RECEIPT_MISMATCH", undefined, 3);
+  } else if (usesFencedJobs(config)) {
+    throw new EngineError("RESEARCH_RECEIPT_MISMATCH", "Multiple settled research cards require explicit researchReceipts array", 3);
+  } else {
+    requireThat(input.researchReceipt === undefined || input.researchReceipt === latestReceipt,
+      "RESEARCH_RECEIPT_MISMATCH", undefined, 3);
+  }
+}
+
+function finalizeEvaluatedCandidate(store, config, state, tx, ticket, candidate, parent, inspection, evaluation, asi, stages, extraOut = {}) {
+  const prevBest = progress(state.archive, state.history, config).best;
+  const candTag = shortCandidateTag(state, candidate.artifact);
+  const route = evaluation.decision === "PASS"
+    ? classifyAdmissionRoute(state.archive, state.history, config, candidateWith(candidate, evaluation), parent)
+    : "none";
+  if (evaluation.decision === "PASS" && route === "none") {
+    evaluation.decision = "NO_ADMISSION_ROUTE";
+  }
+  if (config.version === 2) {
+    candidate.admissionRoute = evaluation.decision === "PASS" ? route : "none";
+    candidate.evalFailure = evaluation.failure ?? null;
+  }
+  saveEvaluation(store, candidate, evaluation);
+  const scoreSummary = buildScoreSummary(config, state, candidate, parent, stages);
+  if (evaluation.decision !== "PASS") {
+    const incomplete = /^(EVALUATOR_|RUNNER_|INTERRUPTED|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(evaluation.decision);
+    const extra = {
+      ...extraOut,
+      ...(config.version === 2 && evaluation.failure ? { failure: evaluation.failure } : {}),
+      ...(config.version === 2 ? { scoreSummary } : {}),
+    };
+    const out = finish(config, state, tx, ticket, incomplete ? "INCOMPLETE" : "REJECTED", evaluation.decision, candidate, extra);
+    logEvent(store, config, state, {
+      event: "candidate_evaluated",
+      ticketObj: ticket,
+      artifact: candidate.artifact,
+      status: out.status,
+      reason: out.reason,
+      admissionRoute: route,
+      scores: scoreSummary,
+    });
+    writeRoundProgress(store, config, state, {
+      currentStepId: activeTicketIds(state).length ? "propose" : "close_round",
+      headline: `Round ${state.round + 1}: ${candTag} ${out.status} (${out.reason})`,
+      evalSubstep: `${candTag} ${out.status}: ${out.reason}${scoreSummary.minibatchAfterDisplay ? ` (Subsample ${scoreSummary.minibatchBeforeDisplay} -> ${scoreSummary.minibatchAfterDisplay})` : ""}`,
+    });
+    return out;
+  }
+  ticket.bundle = published(store, config, state, ticket, candidate, evaluation, inspection, asi);
+  candidate.bundle = ticket.bundle;
+  ticket.status = "VERIFYING";
+  candidate.status = "VERIFYING";
+  if (!ticket.panel.length) {
+    state.phase = "WAITING_VERIFIER";
+    ticket.reason = "WAITING_VERIFIER";
+  }
+  logEvent(store, config, state, {
+    event: "candidate_evaluated",
+    ticketObj: ticket,
+    artifact: candidate.artifact,
+    status: ticket.status,
+    admissionRoute: route,
+    panelSize: ticket.panel.length,
+    isBetterThanBest: Number.isSafeInteger(candidate.scalar) && candidate.scalar > prevBest,
+    scores: scoreSummary,
+  });
+  writeRoundProgress(store, config, state, {
+    currentStepId: "verify",
+    headline: `Round ${state.round + 1}: ${candTag} passed validation (${scoreSummary.validationDisplay}) — awaiting verifier panel`,
+    evalSubstep: `${candTag} Valset ${scoreSummary.validationDisplay} (Δparent ${scoreSummary.deltaParentDisplay})`,
+    verifyDetail: `Panel: ${ticket.panel.length} seat(s) · awaiting Stage 0 replay`,
+  });
+  return ticketResult(ticket, {
+    seat: ticket.panel.length ? 0 : null,
+    ...extraOut,
+    ...(config.version === 2 ? { scoreSummary } : {}),
+  });
+}
+
+function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
+  const { plan, config, inputs } = prepared;
+  let completed = readJobCompleted(store, plan.id);
+  if (!completed) {
+    const executor = new JobExecutor(store, plan);
+    const context = evaluationContext(store, config, inputs, executor, plan.ticketId, { jobId: plan.id });
+    const novelty = store.json(plan.noveltyHash);
+    const ticketStub = {
+      id: plan.ticketId,
+      ordinal: plan.ticketOrdinal,
+      round: plan.round,
+      target: plan.target,
+      parents: plan.parents,
+      planEpoch: plan.ticketEpoch,
+      evalRetries: plan.evalRetries,
+    };
+    const { evaluation, asi, stages } = evaluateCandidate(
+      context,
+      plan.candidate,
+      plan.parent,
+      plan.control,
+      ticketStub,
+      novelty,
+      plan.small,
+      plan.retrySlot ?? "",
+      null
+    );
+    completed = {
+      version: 1,
+      jobId: plan.id,
+      kind: plan.kind,
+      evaluation,
+      asi,
+      stages,
+      cacheEntries: [...executor.cache.entries()],
+    };
+    writeJobCompleted(store, plan.id, completed);
+  }
+  const waitStart = performance.now();
+  return withLock(store.file("transactions", "writer.lock"), () => {
+    const lockAcquired = performance.now();
+    const lockWaitMs = Math.max(0, Math.ceil(lockAcquired - waitStart));
+    const freshConfig = store.config();
+    const state = store.state();
+    store.verifyState(freshConfig, state);
+    const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
+    if (cached) {
+      requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+      return store.json(cached.resultHash);
+    }
+    const ticket = state.tickets[plan.ticketId];
+    const candidate = state.history[plan.candidate.artifact];
+    requireThat(
+      ticket && candidate && ticket.status === "EVALUATING" &&
+      ticket.activeJob === plan.id && ticket.fencingToken === plan.fencingToken,
+      "STALE_JOB",
+      "Evaluation job fencing token is stale or cancelled",
+      3
+    );
+    const tx = new Transaction(store, state, reqId, inputHash);
+    tx.reconcile();
+    const actuals = totalJobActuals(store, plan.id);
+    tx.charge(actuals.total);
+    if (actuals.observedUtcMs > 0) {
+      state.clock.observedUtcMs = Math.max(state.clock.observedUtcMs, actuals.observedUtcMs);
+    }
+    release(tx, ticket, publicNeed(freshConfig));
+    ticket.activeJob = null;
+    ticket.fencingToken = null;
+    const parent = primaryOf(state, ticket);
+    const inspection = store.json(plan.inspectionHash);
+    const extraOut = plan.kind === "retry-eval" ? { evalRetries: ticket.evalRetries } : {};
+    const response = finalizeEvaluatedCandidate(
+      store, freshConfig, state, tx, ticket, candidate, parent, inspection,
+      completed.evaluation, completed.asi, completed.stages, extraOut
+    );
+    state.requests[reqId] = { inputHash, resultHash: store.putJSON(response) };
+    state.rev++;
+    writeJSON(store.file("state.json"), state);
+    tx.clean();
+    cleanupJob(store, plan.id, reqId, completed.cacheEntries ?? []);
+    logPerformance(store, {
+      event: "evaluation_job_committed",
+      ticket: ticket.id,
+      artifact: candidate.artifact,
+      job: plan.id,
+      stage: "commit",
+      lockWaitMs,
+      lockHeldMs: Math.max(0, Math.ceil(performance.now() - lockAcquired)),
+    });
+    return response;
+  }, { waitMs: 3000 });
+}
+
+function submitFenced(store, input) {
+  const reqId = requestId(input);
+  const inputHash = hash("request", ["submit", input]);
+  const waitStart = performance.now();
+  const prepared = withLock(store.file("transactions", "writer.lock"), () => {
+    const lockAcquired = performance.now();
+    const lockWaitMs = Math.max(0, Math.ceil(lockAcquired - waitStart));
+    const config = store.config();
+    const state = store.state();
+    store.verifyState(config, state);
+    const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
+    if (cached) {
+      requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+      return { done: true, response: store.json(cached.resultHash) };
+    }
+    const existing = claimExistingJob(store, reqId, inputHash);
+    if (existing) {
+      return { done: false, plan: existing.plan, config, inputs: store.inputs() };
+    }
+    const tx = new Transaction(store, state, reqId, inputHash);
+    tx.reconcile();
+    const commitEarly = response => {
+      state.requests[reqId] = { inputHash, resultHash: store.putJSON(response) };
+      state.rev++;
+      writeJSON(store.file("state.json"), state);
+      tx.clean();
+      return { done: true, response };
+    };
+    const ticket = state.tickets[input.ticket];
+    requireThat(ticket && activeTicketIds(state).includes(ticket.id) && ticket.status === "SELECTED" && state.phase === "ACTIVE",
+      "UNEXPECTED_TICKET", undefined, 3);
+    const arm = ticketArm(state, ticket);
+    const researchList = ticketResearchDispatches(state, ticket);
+    requireThat(!researchList.some(item => item.status === "pending"), "RESEARCH_NOT_FROZEN", undefined, 3);
+    const settledReceipts = researchList.map(item => item.card).filter(Boolean);
+    validateResearchReceipts(config, input, settledReceipts);
+    requireThat(typeof input.hypothesis === "string" && Buffer.byteLength(input.hypothesis) <= 4096 &&
+      (input.workspace === null || typeof input.workspace === "string"), "INVALID_SUBMISSION");
+    const proposer = state.dispatches.find(item => item.ticket === ticket.id && item.arm === ticket.arm);
+    const receiptField = input.researchReceipts !== undefined
+      ? { researchReceipts: input.researchReceipts }
+      : { researchReceipt: input.researchReceipt ?? null };
+    settle(tx, state, ticket, proposer, arm, input.dispatchReceipt, { workspace: input.workspace, hypothesis: input.hypothesis,
+      ...receiptField });
+    ticket.hypothesis = input.hypothesis;
+    if (proposer.status !== "ok") {
+      const out = finish(config, state, tx, ticket,
+        proposer.status === "infra" ? "INCOMPLETE" : "REJECTED", proposer.status === "infra" ? "PROVIDER_FAILURE" : "INVALID_PROPOSAL");
+      logEvent(store, config, state, {
+        event: "candidate_evaluated", ticketObj: ticket, status: out.status, reason: out.reason,
+      });
+      return commitEarly(out);
+    }
+    let guarded;
+    try {
+      const assigned = store.workspace(ticket.id, startingPoint(store, config, state, ticket).snapshot);
+      requireThat(input.workspace === assigned && fs.realpathSync(input.workspace) === assigned, "WORKSPACE_MISMATCH", undefined, 3);
+      guarded = candidateGuard(store, config, state, ticket, assigned);
+    } catch (error) {
+      if (!(error instanceof EngineError) && !error.code) throw error;
+      store.receipt({ ticket: ticket.id, stage: "guard", decision: error.code });
+      const out = finish(config, state, tx, ticket, "REJECTED", error.code);
+      logEvent(store, config, state, {
+        event: "candidate_evaluated", ticketObj: ticket, status: out.status, reason: out.reason,
+      });
+      return commitEarly(out);
+    }
+    const { candidate, inspection, start, units, reason } = guarded;
+    const prior = state.history[candidate.artifact];
+    if (reason || prior) {
+      if (!prior) {
+        assignDisplaySeq(config, state, candidate);
+        state.history[candidate.artifact] = candidate;
+        candidate.eval = store.receipt({ ticket: ticket.id, stage: "guard", decision: reason });
+      }
+      const out = finish(config, state, tx, ticket, "REJECTED", reason ?? "EXACT_DUPLICATE", prior ? null : candidate);
+      logEvent(store, config, state, {
+        event: "candidate_evaluated", ticketObj: ticket, artifact: candidate.artifact, status: out.status, reason: out.reason,
+      });
+      return commitEarly(out);
+    }
+    const parent = primaryOf(state, ticket);
+    const baselineUnits = unitMap(store, config, config.baseline);
+    const previous = historySorted(state).filter(item => item.scalar !== null || Object.keys(item.anchor).length)
+      .map(item => ({ artifact: item.artifact, anchor: item.anchor, fingerprint: fingerprints(unitMap(store, config, item.snapshot), baselineUnits) }));
+    const starting = unitMap(store, config, start.snapshot);
+    const changed = [...units].filter(([id, bytes]) => !starting.get(id).equals(bytes)).map(([id]) => id);
+    const small = smallEdit(units, starting, changed);
+    const novelty = preNovelty(fingerprints(units, baselineUnits), previous, config.profile, ticket.ordinal, small);
+    assignDisplaySeq(config, state, candidate);
+    state.history[candidate.artifact] = candidate;
+    if (!novelty.allowed) {
+      candidate.eval = store.receipt({ ticket: ticket.id, stage: "novelty", decision: "STRUCTURAL_DUPLICATE" });
+      const out = finish(config, state, tx, ticket, "REJECTED", "STRUCTURAL_DUPLICATE", candidate);
+      logEvent(store, config, state, {
+        event: "candidate_evaluated", ticketObj: ticket, artifact: candidate.artifact, status: out.status, reason: out.reason,
+      });
+      return commitEarly(out);
+    }
+    const control = [baselineOf(state), ...ticket.parents.map(id => state.history[id])]
+      .sort((a, b) => b.vector[ticket.target] - a.vector[ticket.target] || compare(a.artifact, b.artifact))[0];
+    ticket.evalGeneration = (ticket.evalGeneration ?? 0) + 1;
+    const jobId = jobIdFor(config, reqId, inputHash, ticket, candidate, "submit");
+    const fencingToken = fencingTokenFor(jobId, ticket.evalGeneration, state.rev);
+    ticket.status = "EVALUATING";
+    candidate.status = "EVALUATING";
+    ticket.activeJob = jobId;
+    ticket.fencingToken = fencingToken;
+    const plan = {
+      version: 1,
+      id: jobId,
+      kind: "submit",
+      requestId: reqId,
+      inputHash,
+      contractHash: config.contractHash,
+      ticketId: ticket.id,
+      ticketOrdinal: ticket.ordinal,
+      ticketEpoch: ticket.planEpoch,
+      round: ticket.round,
+      target: ticket.target,
+      parents: ticket.parents,
+      evalRetries: ticket.evalRetries ?? 0,
+      generation: ticket.evalGeneration,
+      fencingToken,
+      candidate: { artifact: candidate.artifact, snapshot: candidate.snapshot },
+      parent: { artifact: parent.artifact, snapshot: parent.snapshot, eval: parent.eval },
+      control: { artifact: control.artifact, snapshot: control.snapshot },
+      inspectionHash: store.putJSON(inspection),
+      noveltyHash: store.putJSON(novelty),
+      small,
+      retrySlot: "",
+      reservation: publicNeed(config),
+    };
+    createJobRecord(store, plan, reqId, inputHash);
+    state.rev++;
+    writeJSON(store.file("state.json"), state);
+    tx.clean();
+    logPerformance(store, {
+      event: "evaluation_job_prepared",
+      ticket: ticket.id,
+      artifact: candidate.artifact,
+      job: jobId,
+      stage: "prepare",
+      lockWaitMs,
+      lockHeldMs: Math.max(0, Math.ceil(performance.now() - lockAcquired)),
+    });
+    return { done: false, plan, config, inputs: store.inputs() };
+  }, { waitMs: 3000 });
+  if (prepared.done) return prepared.response;
+  return runFencedEvaluationJob(store, reqId, inputHash, prepared);
+}
+
 export function submit(store, input) {
+  if (!Object.hasOwn(input ?? {}, "card") && usesFencedJobs(store.config())) {
+    return submitFenced(store, input);
+  }
   return store.mutate(requestId(input), ["submit", input], (config, state, tx) => {
     const ticket = state.tickets[input.ticket];
     requireThat(ticket && activeTicketIds(state).includes(ticket.id) && ticket.status === "SELECTED" && state.phase === "ACTIVE",
@@ -927,16 +1277,7 @@ export function submit(store, input) {
     }
     requireThat(!researchList.some(item => item.status === "pending"), "RESEARCH_NOT_FROZEN", undefined, 3);
     const settledReceipts = researchList.map(item => item.card).filter(Boolean);
-    const latestReceipt = settledReceipts.at(-1) ?? null;
-    if (input.researchReceipts !== undefined) {
-      requireThat(Array.isArray(input.researchReceipts) &&
-        canonical(input.researchReceipts) === canonical(settledReceipts), "RESEARCH_RECEIPT_MISMATCH", undefined, 3);
-    } else if (settledReceipts.length <= 1) {
-      requireThat((input.researchReceipt ?? null) === latestReceipt, "RESEARCH_RECEIPT_MISMATCH", undefined, 3);
-    } else {
-      requireThat(input.researchReceipt === undefined || input.researchReceipt === latestReceipt,
-        "RESEARCH_RECEIPT_MISMATCH", undefined, 3);
-    }
+    validateResearchReceipts(config, input, settledReceipts);
     requireThat(typeof input.hypothesis === "string" && Buffer.byteLength(input.hypothesis) <= 4096 &&
       (input.workspace === null || typeof input.workspace === "string"), "INVALID_SUBMISSION");
     const proposer = state.dispatches.find(item => item.ticket === ticket.id && item.arm === ticket.arm);
@@ -972,6 +1313,7 @@ export function submit(store, input) {
     const prior = state.history[candidate.artifact];
     if (reason || prior) {
       if (!prior) {
+        assignDisplaySeq(config, state, candidate);
         state.history[candidate.artifact] = candidate;
         candidate.eval = store.receipt({ ticket: ticket.id, stage: "guard", decision: reason });
       }
@@ -989,6 +1331,7 @@ export function submit(store, input) {
     const changed = [...units].filter(([id, bytes]) => !starting.get(id).equals(bytes)).map(([id]) => id);
     const small = smallEdit(units, starting, changed);
     const novelty = preNovelty(fingerprints(units, baselineUnits), previous, config.profile, ticket.ordinal, small);
+    assignDisplaySeq(config, state, candidate);
     state.history[candidate.artifact] = candidate;
     if (!novelty.allowed) {
       candidate.eval = store.receipt({ ticket: ticket.id, stage: "novelty", decision: "STRUCTURAL_DUPLICATE" });
@@ -1001,7 +1344,6 @@ export function submit(store, input) {
     const control = [baselineOf(state), ...ticket.parents.map(id => state.history[id])]
       .sort((a, b) => b.vector[ticket.target] - a.vector[ticket.target] || compare(a.artifact, b.artifact))[0];
     ticket.status = "EVALUATING";
-    const prevBest = progress(state.archive, state.history, config).best;
     const context = evaluationContext(store, config, store.inputs(), tx, ticket.id);
     const evalStarted = Date.now();
     const cCoord = combinedCoordOf(config);
@@ -1009,73 +1351,108 @@ export function submit(store, input) {
     const onEvalProgress = makeEvalProgressWriter(store, config, state, ticket, arm, candTag, cCoord, evalStarted);
     const { evaluation, asi, stages } = evaluateCandidate(context, candidate, parent, control, ticket, novelty, small, "", onEvalProgress);
     release(tx, ticket, publicNeed(config));
-    const route = evaluation.decision === "PASS"
-      ? classifyAdmissionRoute(state.archive, state.history, config, candidateWith(candidate, evaluation), parent)
-      : "none";
-    if (evaluation.decision === "PASS" && route === "none") {
-      evaluation.decision = "NO_ADMISSION_ROUTE";
-    }
-    if (config.version === 2) {
-      candidate.admissionRoute = evaluation.decision === "PASS" ? route : "none";
-      candidate.evalFailure = evaluation.failure ?? null;
-    }
-    saveEvaluation(store, candidate, evaluation);
-    const scoreSummary = buildScoreSummary(config, state, candidate, parent, stages);
-    if (evaluation.decision !== "PASS") {
-      const incomplete = /^(EVALUATOR_|RUNNER_|INTERRUPTED|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(evaluation.decision);
-      const extra = {
-        ...(config.version === 2 && evaluation.failure ? { failure: evaluation.failure } : {}),
-        ...(config.version === 2 ? { scoreSummary } : {}),
-      };
-      const out = finish(config, state, tx, ticket, incomplete ? "INCOMPLETE" : "REJECTED", evaluation.decision, candidate, extra);
-      logEvent(store, config, state, {
-        event: "candidate_evaluated",
-        ticketObj: ticket,
-        artifact: candidate.artifact,
-        status: out.status,
-        reason: out.reason,
-        admissionRoute: route,
-        scores: scoreSummary,
-      });
-      writeRoundProgress(store, config, state, {
-        currentStepId: activeTicketIds(state).length ? "propose" : "close_round",
-        headline: `Round ${state.round + 1}: ${candTag} ${out.status} (${out.reason})`,
-        evalSubstep: `${candTag} ${out.status}: ${out.reason}${scoreSummary.minibatchAfterDisplay ? ` (Subsample ${scoreSummary.minibatchBeforeDisplay} -> ${scoreSummary.minibatchAfterDisplay})` : ""}`,
-      });
-      return out;
-    }
-    ticket.bundle = published(store, config, state, ticket, candidate, evaluation, inspection, asi);
-    candidate.bundle = ticket.bundle;
-    ticket.status = "VERIFYING";
-    candidate.status = "VERIFYING";
-    if (!ticket.panel.length) {
-      state.phase = "WAITING_VERIFIER";
-      ticket.reason = "WAITING_VERIFIER";
-    }
-    logEvent(store, config, state, {
-      event: "candidate_evaluated",
-      ticketObj: ticket,
-      artifact: candidate.artifact,
-      status: ticket.status,
-      admissionRoute: route,
-      panelSize: ticket.panel.length,
-      isBetterThanBest: Number.isSafeInteger(candidate.scalar) && candidate.scalar > prevBest,
-      scores: scoreSummary,
-    });
-    writeRoundProgress(store, config, state, {
-      currentStepId: "verify",
-      headline: `Round ${state.round + 1}: ${candTag} passed validation (${scoreSummary.validationDisplay}) — awaiting verifier panel`,
-      evalSubstep: `${candTag} Valset ${scoreSummary.validationDisplay} (Δparent ${scoreSummary.deltaParentDisplay})`,
-      verifyDetail: `Panel: ${ticket.panel.length} seat(s) · awaiting Stage 0 replay`,
-    });
-    return ticketResult(ticket, {
-      seat: ticket.panel.length ? 0 : null,
-      ...(config.version === 2 ? { scoreSummary } : {}),
-    });
+    return finalizeEvaluatedCandidate(store, config, state, tx, ticket, candidate, parent, inspection, evaluation, asi, stages);
   });
 }
 
+function retryEvalFenced(store, input) {
+  const reqId = requestId(input);
+  const inputHash = hash("request", ["retry-eval", input]);
+  const prepared = withLock(store.file("transactions", "writer.lock"), () => {
+    const config = store.config();
+    const state = store.state();
+    store.verifyState(config, state);
+    const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
+    if (cached) {
+      requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+      return { done: true, response: store.json(cached.resultHash) };
+    }
+    const existing = claimExistingJob(store, reqId, inputHash);
+    if (existing) {
+      return { done: false, plan: existing.plan, config, inputs: store.inputs() };
+    }
+    const tx = new Transaction(store, state, reqId, inputHash);
+    tx.reconcile();
+    requireThat(config.version === 2, "RETRY_UNSUPPORTED_VERSION", undefined, 3);
+    requireThat(state.phase === "ACTIVE", "RUN_NOT_ACTIVE", state.phase, 3);
+    const ticket = state.tickets[input.ticket];
+    requireThat(ticket && !activeTicketIds(state).includes(ticket.id) && ticket.round === state.round &&
+      ticket.status === "INCOMPLETE" && /^EVALUATOR_/.test(ticket.reason ?? ""), "UNEXPECTED_TICKET", undefined, 3);
+    const retries = ticket.evalRetries ?? 0;
+    requireThat(retries < config.profile.maxEvalRetries, "EVAL_RETRY_EXHAUSTED", undefined, 3);
+    const candidate = state.history[ticket.artifact];
+    requireThat(candidate && !candidate.bundle, "UNEXPECTED_TICKET", undefined, 3);
+    const arm = ticketArm(state, ticket);
+    const plan = fundedPlan(config, state, arm, available(config, state), publicNeed(config));
+    requireThat(plan !== null, "UNFUNDED_PATH", undefined, 5);
+    ticket.evalRetries = retries + 1;
+    ticket.planEpoch = state.readyEpoch;
+    ticket.tier = plan.tier;
+    ticket.panel = plan.panel.map(item => item.principal);
+    ticket.reason = null;
+    ticket.status = "EVALUATING";
+    candidate.status = "EVALUATING";
+    addActiveTicket(state, ticket.id);
+    track(state, ticket, plan.need);
+    const start = startingPoint(store, config, state, ticket);
+    const baselineUnits = unitMap(store, config, config.baseline);
+    const units = unitMap(store, config, candidate.snapshot);
+    const starting = unitMap(store, config, start.snapshot);
+    const changed = [...units].filter(([id, bytes]) => !starting.get(id).equals(bytes)).map(([id]) => id);
+    const small = smallEdit(units, starting, changed);
+    const previous = historySorted(state)
+      .filter(item => item.artifact !== candidate.artifact && (item.scalar !== null || Object.keys(item.anchor).length))
+      .map(item => ({ artifact: item.artifact, anchor: item.anchor, fingerprint: fingerprints(unitMap(store, config, item.snapshot), baselineUnits) }));
+    const novelty = preNovelty(fingerprints(units, baselineUnits), previous, config.profile, ticket.ordinal, small);
+    const parent = primaryOf(state, ticket);
+    const control = [baselineOf(state), ...ticket.parents.map(id => state.history[id])]
+      .sort((a, b) => b.vector[ticket.target] - a.vector[ticket.target] || compare(a.artifact, b.artifact))[0];
+    const inspection = inspectChanges(config.scope, store.snapshot(config.baseline), store.snapshot(candidate.snapshot),
+      id => store.blob(id), { newModes: store.inputs().newModes });
+    ticket.evalGeneration = (ticket.evalGeneration ?? 0) + 1;
+    const jobId = jobIdFor(config, reqId, inputHash, ticket, candidate, "retry-eval");
+    const fencingToken = fencingTokenFor(jobId, ticket.evalGeneration, state.rev);
+    ticket.activeJob = jobId;
+    ticket.fencingToken = fencingToken;
+    const jobPlan = {
+      version: 1,
+      id: jobId,
+      kind: "retry-eval",
+      requestId: reqId,
+      inputHash,
+      contractHash: config.contractHash,
+      ticketId: ticket.id,
+      ticketOrdinal: ticket.ordinal,
+      ticketEpoch: ticket.planEpoch,
+      round: ticket.round,
+      target: ticket.target,
+      parents: ticket.parents,
+      evalRetries: ticket.evalRetries,
+      generation: ticket.evalGeneration,
+      fencingToken,
+      candidate: { artifact: candidate.artifact, snapshot: candidate.snapshot },
+      parent: { artifact: parent.artifact, snapshot: parent.snapshot, eval: parent.eval },
+      control: { artifact: control.artifact, snapshot: control.snapshot },
+      inspectionHash: store.putJSON(inspection),
+      noveltyHash: store.putJSON(novelty),
+      small,
+      retrySlot: `retry-${ticket.evalRetries}`,
+      reservation: publicNeed(config),
+    };
+    createJobRecord(store, jobPlan, reqId, inputHash);
+    state.rev++;
+    writeJSON(store.file("state.json"), state);
+    tx.clean();
+    return { done: false, plan: jobPlan, config, inputs: store.inputs() };
+  }, { waitMs: 3000 });
+  if (prepared.done) return prepared.response;
+  return runFencedEvaluationJob(store, reqId, inputHash, prepared);
+}
+
 export function retryEval(store, input) {
+  if (usesFencedJobs(store.config())) {
+    return retryEvalFenced(store, input);
+  }
   return store.mutate(requestId(input), ["retry-eval", input], (config, state, tx) => {
     requireThat(config.version === 2, "RETRY_UNSUPPORTED_VERSION", undefined, 3);
     requireThat(state.phase === "ACTIVE", "RUN_NOT_ACTIVE", state.phase, 3);
@@ -1113,7 +1490,6 @@ export function retryEval(store, input) {
       .sort((a, b) => b.vector[ticket.target] - a.vector[ticket.target] || compare(a.artifact, b.artifact))[0];
     const inspection = inspectChanges(config.scope, store.snapshot(config.baseline), store.snapshot(candidate.snapshot),
       id => store.blob(id), { newModes: store.inputs().newModes });
-    const prevBest = progress(state.archive, state.history, config).best;
     const context = evaluationContext(store, config, store.inputs(), tx, ticket.id);
     const evalStarted = Date.now();
     const cCoord = combinedCoordOf(config);
@@ -1121,48 +1497,9 @@ export function retryEval(store, input) {
     const onEvalProgress = makeEvalProgressWriter(store, config, state, ticket, arm, candTag, cCoord, evalStarted);
     const { evaluation, asi, stages } = evaluateCandidate(context, candidate, parent, control, ticket, novelty, small, `retry-${ticket.evalRetries}`, onEvalProgress);
     release(tx, ticket, publicNeed(config));
-    const route = evaluation.decision === "PASS"
-      ? classifyAdmissionRoute(state.archive, state.history, config, candidateWith(candidate, evaluation), parent)
-      : "none";
-    if (evaluation.decision === "PASS" && route === "none") evaluation.decision = "NO_ADMISSION_ROUTE";
-    candidate.admissionRoute = evaluation.decision === "PASS" ? route : "none";
-    candidate.evalFailure = evaluation.failure ?? null;
-    saveEvaluation(store, candidate, evaluation);
-    const scoreSummary = buildScoreSummary(config, state, candidate, parent, stages);
-    if (evaluation.decision !== "PASS") {
-      const incomplete = /^(EVALUATOR_|RUNNER_|INTERRUPTED|INVALID_(?:JSON|EVALUATOR|RUBRIC)|MISSING_)/.test(evaluation.decision);
-      const extra = { evalRetries: ticket.evalRetries, scoreSummary, ...(evaluation.failure ? { failure: evaluation.failure } : {}) };
-      const out = finish(config, state, tx, ticket, incomplete ? "INCOMPLETE" : "REJECTED", evaluation.decision, candidate, extra);
-      logEvent(store, config, state, {
-        event: "candidate_evaluated",
-        ticketObj: ticket,
-        artifact: candidate.artifact,
-        status: out.status,
-        reason: out.reason,
-        admissionRoute: route,
-        scores: scoreSummary,
-      });
-      return out;
-    }
-    ticket.bundle = published(store, config, state, ticket, candidate, evaluation, inspection, asi);
-    candidate.bundle = ticket.bundle;
-    ticket.status = "VERIFYING";
-    candidate.status = "VERIFYING";
-    if (!ticket.panel.length) {
-      state.phase = "WAITING_VERIFIER";
-      ticket.reason = "WAITING_VERIFIER";
-    }
-    logEvent(store, config, state, {
-      event: "candidate_evaluated",
-      ticketObj: ticket,
-      artifact: candidate.artifact,
-      status: ticket.status,
-      admissionRoute: route,
-      panelSize: ticket.panel.length,
-      isBetterThanBest: Number.isSafeInteger(candidate.scalar) && candidate.scalar > prevBest,
-      scores: scoreSummary,
+    return finalizeEvaluatedCandidate(store, config, state, tx, ticket, candidate, parent, inspection, evaluation, asi, stages, {
+      evalRetries: ticket.evalRetries,
     });
-    return ticketResult(ticket, { seat: ticket.panel.length ? 0 : null, evalRetries: ticket.evalRetries, scoreSummary });
   });
 }
 
@@ -1182,9 +1519,189 @@ function readonlyEvidence(store, bundle, receipt) {
   return { evidenceDir: directory, receiptPath };
 }
 
+function verifyEvalFenced(store, input) {
+  const reqId = requestId(input);
+  const inputHash = hash("request", ["verify-eval", input]);
+  const waitStart = performance.now();
+  const prepared = withLock(store.file("transactions", "writer.lock"), () => {
+    const lockAcquired = performance.now();
+    const lockWaitMs = Math.max(0, Math.ceil(lockAcquired - waitStart));
+    const config = store.config();
+    const state = store.state();
+    store.verifyState(config, state);
+    const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
+    if (cached) {
+      requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+      return { done: true, response: store.json(cached.resultHash) };
+    }
+    const existing = claimExistingJob(store, reqId, inputHash);
+    if (existing) {
+      return { done: false, plan: existing.plan, config, inputs: store.inputs() };
+    }
+    const tx = new Transaction(store, state, reqId, inputHash);
+    tx.reconcile();
+    const ticket = verifyingTicket(state, input, false, config);
+    const candidate = state.history[ticket.artifact];
+    const found = state.replays.find(item => item.ticket === ticket.id && item.bundle === ticket.bundle &&
+      item.planEpoch === ticket.planEpoch && item.seat === input.seat);
+    if (found) {
+      const receipt = found.evaluation;
+      const retry = currentVotes(state, ticket).filter(vote => vote.seat === input.seat && vote.verdict === "INCOMPLETE").length;
+      const response = { receipt, passed: found.passed, ...readonlyEvidence(store, ticket.bundle, receipt),
+        brief: reviewBrief(ticket.bundle, input.seat, receipt), operation: verifierOperation(ticket, input.seat, retry),
+        reviewer: reviewers(state, ticket)[input.seat], reason: store.readReceipt(receipt).error };
+      state.requests[reqId] = { inputHash, resultHash: store.putJSON(response) };
+      state.rev++;
+      writeJSON(store.file("state.json"), state);
+      tx.clean();
+      return { done: true, response };
+    }
+    const seatKey = String(input.seat);
+    const activeReplayJobs = ticket.replayJobs ?? record();
+    requireThat(!activeReplayJobs[seatKey], "BUSY", "Replay preparation for this seat is already in progress", 3);
+    const verifierRunner = config.evaluation.verifierRunner;
+    const inFlightCount = Object.keys(activeReplayJobs).length;
+    requireThat(fits(calls(inFlightCount + 1, verifierRunner), ticket.reservation), "REPLAY_RESERVATION_EXHAUSTED", undefined, 5);
+    ticket.replayGeneration = (ticket.replayGeneration ?? 0) + 1;
+    const jobId = jobIdFor(config, reqId, inputHash, ticket, candidate, "replay", { seat: input.seat, bundle: ticket.bundle });
+    const fencingToken = fencingTokenFor(jobId, ticket.replayGeneration, state.rev);
+    ticket.replayJobs = { ...activeReplayJobs, [seatKey]: { jobId, fencingToken } };
+    const plan = {
+      version: 1,
+      id: jobId,
+      kind: "replay",
+      requestId: reqId,
+      inputHash,
+      contractHash: config.contractHash,
+      ticketId: ticket.id,
+      ticketOrdinal: ticket.ordinal,
+      ticketEpoch: ticket.planEpoch,
+      bundle: ticket.bundle,
+      seat: input.seat,
+      generation: ticket.replayGeneration,
+      fencingToken,
+      candidate: { artifact: candidate.artifact, snapshot: candidate.snapshot, ticket: candidate.ticket },
+    };
+    createJobRecord(store, plan, reqId, inputHash);
+    state.rev++;
+    writeJSON(store.file("state.json"), state);
+    tx.clean();
+    logPerformance(store, {
+      event: "replay_job_prepared",
+      ticket: ticket.id,
+      artifact: candidate.artifact,
+      job: jobId,
+      stage: "replay_prepare",
+      seat: input.seat,
+      lockWaitMs,
+      lockHeldMs: Math.max(0, Math.ceil(performance.now() - lockAcquired)),
+    });
+    return { done: false, plan, config, inputs: store.inputs() };
+  }, { waitMs: 3000 });
+  if (prepared.done) return prepared.response;
+  const { plan, config, inputs } = prepared;
+  let completed = readJobCompleted(store, plan.id);
+  if (!completed) {
+    const executor = new JobExecutor(store, plan);
+    const context = evaluationContext(store, config, inputs, executor, plan.ticketId, { jobId: plan.id, seat: plan.seat });
+    const response = verifyEvaluation(context, plan.candidate, plan.bundle, plan.ticketEpoch, plan.seat);
+    completed = {
+      version: 1,
+      jobId: plan.id,
+      kind: "replay",
+      response,
+    };
+    writeJobCompleted(store, plan.id, completed);
+  }
+  const commitWaitStart = performance.now();
+  return withLock(store.file("transactions", "writer.lock"), () => {
+    const lockAcquired = performance.now();
+    const lockWaitMs = Math.max(0, Math.ceil(lockAcquired - commitWaitStart));
+    const freshConfig = store.config();
+    const state = store.state();
+    store.verifyState(freshConfig, state);
+    const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
+    if (cached) {
+      requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+      return store.json(cached.resultHash);
+    }
+    const ticket = state.tickets[plan.ticketId];
+    const seatKey = String(plan.seat);
+    const entry = ticket?.replayJobs?.[seatKey];
+    requireThat(
+      ticket && ticket.status === "VERIFYING" && ticket.bundle === plan.bundle &&
+      ticket.planEpoch === plan.ticketEpoch && entry?.jobId === plan.id && entry?.fencingToken === plan.fencingToken,
+      "STALE_VERIFICATION",
+      "Replay job fencing token is stale, vetoed, or cancelled",
+      3
+    );
+    const tx = new Transaction(store, state, reqId, inputHash);
+    tx.reconcile();
+    const actuals = totalJobActuals(store, plan.id);
+    tx.charge(actuals.total);
+    if (actuals.observedUtcMs > 0) {
+      state.clock.observedUtcMs = Math.max(state.clock.observedUtcMs, actuals.observedUtcMs);
+    }
+    const verifierRunner = freshConfig.evaluation.verifierRunner;
+    release(tx, ticket, calls(1, verifierRunner));
+    delete ticket.replayJobs[seatKey];
+    if (!Object.keys(ticket.replayJobs).length) delete ticket.replayJobs;
+    const evalOutcome = completed.response;
+    const replay = { ticket: ticket.id, bundle: ticket.bundle, planEpoch: ticket.planEpoch, seat: plan.seat,
+      runner: hash("runner", verifierRunner), environment: freshConfig.environment,
+      evaluation: evalOutcome.execution, passed: evalOutcome.passed };
+    const receipt = store.receipt({ ...replay, error: evalOutcome.error });
+    const found = { ...replay, evaluation: receipt };
+    state.replays.push(found);
+    if (!evalOutcome.passed) {
+      state.phase = "WAITING_VERIFIER";
+      ticket.reason = evalOutcome.error;
+    }
+    const seatReviewer = reviewers(state, ticket)[plan.seat];
+    logEvent(store, freshConfig, state, {
+      event: "verifier_replay",
+      ticketObj: ticket,
+      verifier: {
+        seat: plan.seat,
+        reviewer: seatReviewer?.model ?? seatReviewer?.principal ?? `seat-${plan.seat}`,
+        replayPassed: evalOutcome.passed,
+        error: evalOutcome.error ?? null,
+      },
+    });
+    writeRoundProgress(store, freshConfig, state, {
+      currentStepId: "verify",
+      headline: `Round ${state.round + 1}: Replay seat ${plan.seat} ${evalOutcome.passed ? "PASS" : "FAIL"}`,
+      verifyDetail: `Seat ${plan.seat} (${seatReviewer?.model ?? seatReviewer?.principal ?? "reviewer"}): replay ${evalOutcome.passed ? "PASS — awaiting vote" : `FAIL (${evalOutcome.error})`}`,
+    });
+    const retry = currentVotes(state, ticket).filter(vote => vote.seat === plan.seat && vote.verdict === "INCOMPLETE").length;
+    const out = { receipt, passed: found.passed, ...readonlyEvidence(store, ticket.bundle, receipt),
+      brief: reviewBrief(ticket.bundle, plan.seat, receipt), operation: verifierOperation(ticket, plan.seat, retry),
+      reviewer: reviewers(state, ticket)[plan.seat], reason: store.readReceipt(receipt).error };
+    state.requests[reqId] = { inputHash, resultHash: store.putJSON(out) };
+    state.rev++;
+    writeJSON(store.file("state.json"), state);
+    tx.clean();
+    cleanupJob(store, plan.id, reqId, []);
+    logPerformance(store, {
+      event: "replay_job_committed",
+      ticket: ticket.id,
+      artifact: plan.candidate.artifact,
+      job: plan.id,
+      stage: "replay_commit",
+      seat: plan.seat,
+      lockWaitMs,
+      lockHeldMs: Math.max(0, Math.ceil(performance.now() - lockAcquired)),
+    });
+    return out;
+  }, { waitMs: 3000 });
+}
+
 export function verifyEval(store, input) {
+  if (usesFencedJobs(store.config())) {
+    return verifyEvalFenced(store, input);
+  }
   return store.mutate(requestId(input), ["verify-eval", input], (config, state, tx) => {
-    const ticket = verifyingTicket(state, input);
+    const ticket = verifyingTicket(state, input, false, config);
     const candidate = state.history[ticket.artifact];
     let found = state.replays.find(item => item.ticket === ticket.id && item.bundle === ticket.bundle &&
       item.planEpoch === ticket.planEpoch && item.seat === input.seat);
@@ -1230,14 +1747,18 @@ export function verifyEval(store, input) {
   });
 }
 
-function verifyingTicket(state, input, forVote = false) {
+function verifyingTicket(state, input, forVote = false, config = null) {
   const ticket = state.tickets[input.ticket];
   requireThat(ticket && ticket.bundle === input.bundle && ticket.planEpoch === input.planEpoch &&
     isNatural(input.seat) && input.seat < ticket.panel.length, "STALE_VERIFICATION", undefined, 3);
-  const existing = currentVotes(state, ticket).filter(vote => vote.seat === input.seat);
+  const votes = currentVotes(state, ticket);
+  const existing = votes.filter(vote => vote.seat === input.seat);
   requireThat(!forVote || !existing.some(vote => vote.verdict !== "INCOMPLETE"), "CONFLICT", "Seat already voted", 3);
+  const seatAuthorized = !forVote && usesFencedJobs(config)
+    ? !votes.some(vote => vote.verdict === "VETO") && !existing.some(vote => vote.verdict !== "INCOMPLETE")
+    : expectedSeat(state, ticket) === input.seat;
   requireThat(activeTicketIds(state).includes(ticket.id) && ticket.status === "VERIFYING" &&
-    ["ACTIVE", "WAITING_VERIFIER"].includes(state.phase) && expectedSeat(state, ticket) === input.seat &&
+    ["ACTIVE", "WAITING_VERIFIER"].includes(state.phase) && seatAuthorized &&
     existing.length < 2, "UNEXPECTED_VERIFIER_SEAT", undefined, 3);
   return ticket;
 }
@@ -1249,9 +1770,22 @@ function repairFunded(config, state, original) {
     fundedPlan(config, state, arm, room, addNeeds([publicNeed(config), armNeed(arm)])));
 }
 
+function cancelInFlightReplayJobs(store, config, tx, ticket, reason) {
+  if (!ticket?.replayJobs) return;
+  const verifierRunner = config.evaluation.verifierRunner;
+  for (const [, entry] of Object.entries(ticket.replayJobs)) {
+    markJobCancelled(store, entry.jobId, reason);
+    const completed = readJobCompleted(store, entry.jobId);
+    const charge = completed ? totalJobActuals(store, entry.jobId).total : calls(1, verifierRunner);
+    const bounded = record(BUDGET_KEYS.map(key => [key, Math.min(charge[key] ?? 0, ticket.reservation[key] ?? 0)]));
+    tx.charge(bounded);
+  }
+  delete ticket.replayJobs;
+}
+
 export function vote(store, input) {
   return store.mutate(requestId(input), ["vote", input], (config, state, tx) => {
-    const ticket = verifyingTicket(state, input, true);
+    const ticket = verifyingTicket(state, input, true, config);
     const replay = state.replays.find(item => item.ticket === ticket.id && item.bundle === ticket.bundle &&
       item.planEpoch === ticket.planEpoch && item.seat === input.seat && item.evaluation === input.receipt);
     requireThat(replay?.passed, "REPLAY_REQUIRED", undefined, 4);
@@ -1286,6 +1820,7 @@ export function vote(store, input) {
       return ticketResult(ticket, { seat: input.seat, phase: state.phase });
     }
     if (decision.verdict === "VETO") {
+      cancelInFlightReplayJobs(store, config, tx, ticket, "HARD_VETO");
       const result = finish(config, state, tx, ticket, "REJECTED", "HARD_VETO", candidate);
       if (!ticket.repairOf && !state.repairUsed.includes(ticket.root) && !stopReason(config, state) &&
           repairFunded(config, state, ticket)) {
@@ -1569,7 +2104,23 @@ export function stop(store, input) {
     requireThat(state.phase !== "FINALIZING", "RELEASE_FINALIZING", undefined, 3);
     for (const id of [...activeTicketIds(state)]) {
       const ticket = state.tickets[id];
-      if (ticket?.status === "SELECTED") cancelOutstanding(config, state, tx, ticket);
+      if (ticket?.status === "SELECTED") {
+        cancelOutstanding(config, state, tx, ticket);
+      } else if (ticket?.status === "EVALUATING") {
+        if (ticket.activeJob) {
+          markJobCancelled(store, ticket.activeJob, "USER_STOP");
+          const completed = readJobCompleted(store, ticket.activeJob);
+          const charge = completed ? totalJobActuals(store, ticket.activeJob).total : publicNeed(config);
+          const bounded = record(BUDGET_KEYS.map(key => [key, Math.min(charge[key] ?? 0, ticket.reservation[key] ?? 0)]));
+          tx.charge(bounded);
+          ticket.activeJob = null;
+          ticket.fencingToken = null;
+        }
+        const cand = ticket.artifact ? state.history[ticket.artifact] : null;
+        finish(config, state, tx, ticket, "CANCELLED", "USER_STOP", cand);
+      } else if (ticket?.status === "VERIFYING" && ticket.replayJobs) {
+        cancelInFlightReplayJobs(store, config, tx, ticket, "USER_STOP");
+      }
     }
     state.reason = state.phase === "PAUSED_DEADLOCK" ? "SPLIT_GENERATIONS" : "USER_STOP";
     state.phase = "STOPPED";
@@ -1583,7 +2134,7 @@ export function stop(store, input) {
   });
 }
 
-function refreshPanel(config, state, tx, ticket) {
+function refreshPanel(store, config, state, tx, ticket) {
   const nextReady = latest(state);
   const seat = expectedSeat(state, ticket);
   const old = reviewers(state, ticket);
@@ -1595,6 +2146,7 @@ function refreshPanel(config, state, tx, ticket) {
     state.phase = retries >= 2 || replay && !replay.passed ? "WAITING_VERIFIER" : "ACTIVE";
     return;
   }
+  cancelInFlightReplayJobs(store, config, tx, ticket, "PANEL_REFRESHED");
   release(tx, ticket);
   const plan = fundedPlan(config, state, ticketArm(state, ticket), availableBudget(config, state));
   ticket.planEpoch = nextReady.epoch;
@@ -1642,7 +2194,7 @@ export function resume(store, input) {
     state.reason = null;
     for (const tid of [...activeTicketIds(state)]) {
       const ticket = state.tickets[tid];
-      if (ticket?.status === "VERIFYING") refreshPanel(config, state, tx, ticket);
+      if (ticket?.status === "VERIFYING") refreshPanel(store, config, state, tx, ticket);
       else if (ticket?.status === "SELECTED" && !ready.arms.some(item => item.id === ticket.arm &&
           item.principal === ticketArm(state, ticket).principal)) cancelOutstanding(config, state, tx, ticket);
     }

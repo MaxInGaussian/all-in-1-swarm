@@ -30,12 +30,20 @@ export function reviewer(family, estimateMs, native = false, principal = `${fami
     transport: native ? "native" : "coding-bridge", native, estimateMs, estimateMoney: 0, maxMs: 100, maxMoney: 0 };
 }
 
-const runnerSource = (log, variant, failMarker) => `
+const runnerSource = (log, variant, failMarker, sleepMarker) => `
 import fs from "node:fs";
 import path from "node:path";
 const request = JSON.parse(fs.readFileSync(0, "utf8"));
 const { purpose, cases, block, panel, workspaces } = request;
 const read = (root, file) => fs.readFileSync(path.join(root, file), "utf8");
+const sleepMarkerPath = ${JSON.stringify(sleepMarker)};
+if (sleepMarkerPath && fs.existsSync(sleepMarkerPath)) {
+  const rule = JSON.parse(fs.readFileSync(sleepMarkerPath, "utf8"));
+  if (!rule.purpose || rule.purpose === purpose) {
+    const ms = Number(rule.ms || 0);
+    if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  }
+}
 const failMarkerPath = ${JSON.stringify(failMarker)};
 if (failMarkerPath && fs.existsSync(failMarkerPath)) {
   const rule = JSON.parse(fs.readFileSync(failMarkerPath, "utf8"));
@@ -60,11 +68,15 @@ const rows = workspaces.map(root => {
     purpose === "reflection" && alpha.includes("minibatch-fail"));
   const observation = { combined_score: score, correct, checks: { schema: true },
     metrics: { quality }, instance_scores: Object.fromEntries(cases.map(id => [id, score])),
+    ...(request.publicGeneration === "shared-prefix-v1" && (purpose === "validation" || purpose === "replay")
+      ? { evidence_digest: "a".repeat(64) } : {}),
     asi_trace: purpose === "reflection" ? [{ unit: "alpha", diagnosticCode: "trace", suggestedAction: "Recheck the public score" }] : [] };
   return { score, observation };
 });
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({
-  purpose, cases, block, panel, workspaces, scores: rows.map(row => row.score), requestKeys: Object.keys(request), seed: request.seed
+  purpose, cases, block, panel, workspaces, scores: rows.map(row => row.score), requestKeys: Object.keys(request),
+  seed: request.seed, publicGeneration: request.publicGeneration ?? null, generationFamily: request.generationFamily ?? null,
+  pid: process.pid, startedAt: Date.now()
 }) + "\\n");
 const result = panel ? {
   observations: rows.map(row => row.observation),
@@ -77,7 +89,7 @@ const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
 export function fixture(t, { mode = "evolve", version, tier = "deterministic", pairedSuccesses = null,
   arms = [proposer()], reviewers = [reviewer("anthropic", 1), reviewer("xai", 2)], profile = {},
-  limits = {}, publicTarget = null, extraFiles = {}, extraUnits = [], start = true } = {}) {
+  limits = {}, publicTarget = null, extraFiles = {}, extraUnits = [], evaluationPolicy, start = true } = {}) {
   const root = temp(t);
   const repo = path.join(root, "repo");
   fs.mkdirSync(repo);
@@ -89,9 +101,10 @@ export function fixture(t, { mode = "evolve", version, tier = "deterministic", p
 
   const log = path.join(root, "calls.jsonl");
   const failMarker = path.join(root, "eval-fail.json");
+  const sleepMarker = path.join(root, "eval-sleep.json");
   const script = path.join(root, "evaluate.mjs");
   const launcher = path.join(root, "runner");
-  fs.writeFileSync(script, runnerSource(log, pairedSuccesses, failMarker));
+  fs.writeFileSync(script, runnerSource(log, pairedSuccesses, failMarker, sleepMarker));
   fs.writeFileSync(launcher, `#!/bin/sh\nexec ${quote(process.execPath)} "$@"\n`, { mode: 0o700 });
   const asset = sha256(fs.readFileSync(script));
   const runner = { argv: [launcher, script], executableHash: sha256(fs.readFileSync(launcher)),
@@ -131,6 +144,7 @@ export function fixture(t, { mode = "evolve", version, tier = "deterministic", p
     limits: { evalCalls: 150, dispatches: 80, activeMs: 1500000, money: 10000, currency: "USD",
       hiddenReserve: { evalCalls: 16, dispatches: 0, money: 0, activeMs: 160000 }, ...limits },
     profile: { slots: 1, batch: 2, ...profile },
+    ...(evaluationPolicy !== undefined ? { evaluationPolicy } : {}),
   } };
   const result = start ? machine.init(options, input) : null;
   const store = start ? machine.openRun(options) : null;
@@ -142,10 +156,14 @@ export function fixture(t, { mode = "evolve", version, tier = "deterministic", p
     return { ...body, mac: signDispatch(inputs.coordinatorKey, body) };
   }
   return {
-    root, repo, options, input, preflight, store, result, request, signed, failMarker,
+    root, repo, options, input, preflight, store, result, request, signed, failMarker, sleepMarker,
     setEvalFailure(rule) {
       if (rule === null) fs.rmSync(failMarker, { force: true });
       else fs.writeFileSync(failMarker, JSON.stringify(rule));
+    },
+    setEvalSleep(rule) {
+      if (rule === null) fs.rmSync(sleepMarker, { force: true });
+      else fs.writeFileSync(sleepMarker, JSON.stringify(rule));
     },
     calls: () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [],
     select: () => machine.selectTicket(store, request()),

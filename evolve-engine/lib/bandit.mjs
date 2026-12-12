@@ -46,7 +46,7 @@ export function indices(pool, history, ordinal, profile) {
 export const ordinaryRole = role => !["research", "combine"].includes(role);
 
 export function chooseOperators({ arms, historicalArms, dispatches, tickets, rounds, ordinal, round, profile, pair, affordable,
-  version = 1, forceExploit = false, inFlightArms = [], inFlightFamilies = [] }) {
+  version = 1, forceExploit = false, inFlightArms = [], inFlightFamilies = [], roleCadence = false }) {
   const ordinary = arms.filter(arm => ordinaryRole(arm.role) && affordable([arm]));
   const armMap = new Map(historicalArms.map(arm => [arm.id, arm]));
   const previous = dispatches.filter(d => ordinaryRole(armMap.get(d.arm)?.role) && armMap.has(d.arm) &&
@@ -86,6 +86,19 @@ export function chooseOperators({ arms, historicalArms, dispatches, tickets, rou
     const chosen = scorer(exploitPool).best(exploitPool);
     return { arm: chosen, research: null, pair: null };
   }
+  let ordinaryPool = allowed;
+  if (version === 2 && roleCadence && previous.length >= 2) {
+    const recentTwo = previous.slice(-2).map(d => armMap.get(d.arm)?.role);
+    const isExplore = role => role === "structural_rewrite" || role === "pareto_explore";
+    const isExploit = role => role === "reflective_diff";
+    if (recentTwo.every(isExploit)) {
+      const exploratory = allowed.filter(arm => isExplore(arm.role));
+      if (exploratory.length) ordinaryPool = exploratory;
+    } else if (recentTwo.every(isExplore)) {
+      const reflective = allowed.filter(arm => isExploit(arm.role));
+      if (reflective.length) ordinaryPool = reflective;
+    }
+  }
   const lastMerge = dispatches.findLast(d => armMap.get(d.arm)?.role === "combine");
   const sinceMerge = previous.filter(d => !lastMerge || d.ordinal > lastMerge.ordinal).length;
   const mergeEligible = version === 2
@@ -94,17 +107,17 @@ export function chooseOperators({ arms, historicalArms, dispatches, tickets, rou
       !dispatches.some(d => tickets[d.ticket]?.round === round && armMap.get(d.arm)?.role === "combine"))
     : Boolean(pair && sinceMerge >= 2 && previous.some(d => tickets[d.ticket]?.round === round));
   const merge = mergeEligible ? arms.filter(arm => arm.role === "combine" && affordable([arm])) : [];
-  const comparison = scorer([...allowed, ...merge]);
-  const ordinaryArm = comparison.best(allowed);
+  const comparison = scorer([...ordinaryPool, ...merge]);
+  const ordinaryArm = comparison.best(ordinaryPool);
   const mergeArm = comparison.best(merge);
   if (mergeArm && comparison.scores[mergeArm.id] > comparison.scores[ordinaryArm.id]) {
     return { arm: mergeArm, research: null, pair };
   }
   const alreadyResearched = dispatches.some(d => tickets[d.ticket]?.round === round && armMap.get(d.arm)?.role === "research");
-  const research = profile.research && previous.length >= 2 && !alreadyResearched
+  const research = profile.research && profile.researchMode !== "on-demand" && previous.length >= 2 && !alreadyResearched
     ? arms.filter(arm => arm.role === "research" && affordable([ordinaryArm, arm])) : [];
   if (!research.length) return { arm: ordinaryArm, research: null, pair: null };
-  const researchComparison = scorer([...allowed, ...research]);
+  const researchComparison = scorer([...ordinaryPool, ...research]);
   const researcher = researchComparison.best(research);
   const stagnationResearchWindow = version === 2 ? (profile.stagnationExploitRounds ?? 2) + 1 : 2;
   const stagnated = rounds.length >= stagnationResearchWindow &&

@@ -10,7 +10,7 @@ Child Swarm workers must never call `call_mcp_tool`. For an external-backed prop
 
 ```sh
 ~/.local/bin/codex-bridge run <<'EOF'
-{"cwd":"{workspaceSeed}","model":"{model}","sandbox":"workspace-write","prompt":"{filled worker brief}"}
+{"cwd":"{workspaceSeed}","model":"{model}","reasoning_effort":"{reasoningEffort}","sandbox":"workspace-write","prompt":"{filled worker brief}"}
 EOF
 
 ~/.local/bin/coding-bridge run <<'EOF'
@@ -18,11 +18,14 @@ EOF
 EOF
 ```
 
-In every external prompt, forbid web search inside Codex or `coding-bridge`. If any proposer needs external references mid-task, have it post a targeted request to `@web_searcher` (alias `@web-researcher`) on the Swarm board with its ticket ID and query; the Coordinator runs `all-in-1-swarm-evolve request-research`, dispatches `@web_searcher`, settles the card with `record-research`, and hands the frozen card + receipt back to the proposer via `codex-bridge reply` / `coding-bridge reply`.
+For Codex proposers, pin `"reasoning_effort"` explicitly (for example `"high"` in single-proposer high-effort runs) and omit the field only when using the provider default. In every external prompt, forbid web search inside Codex or `coding-bridge`. If any proposer needs external references mid-task, have it post a targeted request to `@web_searcher` (alias `@web-researcher`) on the Swarm board with its ticket ID and query; the Coordinator runs `all-in-1-swarm-evolve request-research`, dispatches `@web_searcher`, settles the card with `record-research`, and hands the frozen card + receipt back to the proposer via `codex-bridge reply` / `coding-bridge reply`.
 
-## Heterogeneous proposers (single or parallel multi-proposer slots)
+## Proposers (single-model multi-role or heterogeneous multi-slot)
 
-When `config.profile.slots > 1`, the Coordinator can call `select-batch` (or `select` with `parallel: true`) to allocate multiple concurrent tickets in the same round—each with its own isolated `workspaceSeed`, cross-family proposer diversity, and independent `submit` / `verify-eval` / `vote` lifecycle. Use one role variant per engine ticket. Give the worker `brief.parentId`, `brief.intent`, `brief.editBudget`, `brief.protectedMetrics`, `brief.endpointIncumbent`, `brief.parentComparison`, `brief.scope`, deduplicated `brief.publicEvidence`, `brief.lessons`, any `brief.researchCards`, and any `brief.distillGuidance`. For a repair, include `brief.repair.findings` and `brief.repair.bundle`. The assigned workspace is seeded from the selected parent or approved union, so every hypothesis must state the exact `parentId` it builds on (never claim another artifact as parent), and a repair must reimplement the intended change while addressing the hard findings.
+- **Single-proposer multi-role mode (`config.profile.slots === 1`)**: Register one strong proposer principal/model across all four search roles (`reflective_diff`, `structural_rewrite`, `pareto_explore`, `combine`) so each role gets its own discounted-UCB arm ID via `armId({ provider, model, role })`. When `config.evaluationPolicy` is enabled in `evolve` mode, the engine enforces a deterministic role cadence (at least one exploration and at least one reflective exploitation in every three ordinary non-repair tickets, while preserving stagnation incumbent exploitation and eligible `combine` tickets). Dispatch via `select` immediately after each `close-round` with no multi-slot wait.
+- **Heterogeneous multi-slot mode (`config.profile.slots > 1`)**: The Coordinator can call `select-batch` (or `select` with `parallel: true`) to allocate multiple concurrent tickets in the same round—each with its own isolated `workspaceSeed`, cross-family proposer diversity, and independent `submit` / `verify-eval` / `vote` lifecycle.
+
+Use one role variant per engine ticket. Give the worker `brief.parentId`, `brief.intent`, `brief.editBudget`, `brief.protectedMetrics`, `brief.endpointIncumbent`, `brief.parentComparison`, `brief.scope`, deduplicated `brief.publicEvidence`, `brief.lessons`, any `brief.researchCards`, and any `brief.distillGuidance`. For a repair, include `brief.repair.findings` and `brief.repair.bundle`. The assigned workspace is seeded from the selected parent or approved union, so every hypothesis must state the exact `parentId` it builds on (never claim another artifact as parent), and a repair must reimplement the intended change while addressing the hard findings.
 
 ```text
 You are proposer {principal} using {provider}/{model} for ticket {ticket}.
@@ -97,7 +100,7 @@ Return passed, reason, receipt, receiptPath, evidenceDir, operation, reviewer, a
 Keep the original bundle immutable. Leave private state and hidden release data inside the engine boundary.
 ```
 
-Use a trusted shell or coordinator for this call. The engine removes its temporary replay workspaces. Reuse the same request ID when retrying the same operation. A failed replay blocks further votes for its seat.
+Use a trusted shell or coordinator for this call. The engine removes its temporary replay workspaces. Reuse the same request ID when retrying the same operation. A failed replay blocks further votes for its seat. When `config.evaluationPolicy` is enabled, `verify-eval` may prepare independent replays for multiple assigned seats in parallel outside `writer.lock` (each seat still receives its own isolated `evidenceDir` and `replay.json`), while `vote` commits strictly in seat order (`expectedSeat`) and a hard `VETO` or refreshed `planEpoch` immediately fences out uncommitted later-seat work.
 
 ## Read-only external or native verifier panel, Stage 1 onward
 

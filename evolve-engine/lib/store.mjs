@@ -42,7 +42,7 @@ export function atomicWrite(file, data, mode = 0o600) {
 }
 export const writeJSON = (file, value) => atomicWrite(file, canonical(value));
 
-function processStart(pid) {
+export function processStart(pid) {
   try {
     // Linux start ticks distinguish even immediate PID reuse.
     const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -56,7 +56,7 @@ function processStart(pid) {
   }
 }
 
-function ownerHasExited(owner) {
+export function ownerHasExited(owner) {
   if (owner?.host !== os.hostname() || !Number.isSafeInteger(owner.pid) ||
     owner.pid <= 0 || (owner.start !== null && typeof owner.start !== "string")) return false;
   try {
@@ -69,44 +69,63 @@ function ownerHasExited(owner) {
   return current && current !== owner.start;
 }
 
-export function withLock(directory, callback) {
+export function withLock(directory, callback, { waitMs = 0 } = {}) {
   mkdir(path.dirname(directory));
   const owner = { host: os.hostname(), pid: process.pid, start: processStart(process.pid), nonce: nonce() };
+  const deadline = waitMs > 0 ? Date.now() + waitMs : 0;
   const create = () => {
     fs.mkdirSync(directory, { mode: 0o700 });
     writeJSON(path.join(directory, "owner.json"), owner);
     syncDir(path.dirname(directory));
   };
-  try {
-    create();
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
-    const recovery = directory + ".recovery";
+  const acquire = () => {
     try {
-      fs.mkdirSync(recovery, { mode: 0o700 });
-    } catch (failure) {
-      if (failure.code !== "EEXIST") throw failure;
-      throw new EngineError("BUSY", "Lock recovery ownership is already held", 3);
-    }
-    try {
-      let previous;
+      create();
+      return;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      const recovery = directory + ".recovery";
       try {
-        previous = read(path.join(directory, "owner.json"));
-      } catch {
-        // A writer can finish between mkdir failing and acquiring recovery ownership.
-        if (!exists(directory)) return withLock(directory, callback);
-        throw new EngineError("LOCK_RECOVERY_REQUIRED", "Lock ownership is ambiguous", 3);
-      }
-      if (!ownerHasExited(previous)) throw new EngineError("BUSY", "A writer owns this run or its identity cannot be disproved", 3);
-      fs.rmSync(directory, { recursive: true });
-      try {
-        create();
+        fs.mkdirSync(recovery, { mode: 0o700 });
       } catch (failure) {
-        if (failure.code === "EEXIST") throw new EngineError("BUSY", undefined, 3);
-        throw failure;
+        if (failure.code !== "EEXIST") throw failure;
+        throw new EngineError("BUSY", "Lock recovery ownership is already held", 3);
       }
-    } finally {
-      fs.rmdirSync(recovery);
+      try {
+        let previous;
+        try {
+          previous = read(path.join(directory, "owner.json"));
+        } catch (readErr) {
+          // A writer can finish or still be creating owner.json between mkdir failing and recovery.
+          if (!exists(directory)) return acquire();
+          if (readErr?.code === "ENOENT" && deadline > Date.now()) {
+            throw new EngineError("BUSY", "Lock owner metadata is being initialized", 3);
+          }
+          throw new EngineError("LOCK_RECOVERY_REQUIRED", "Lock ownership is ambiguous", 3);
+        }
+        if (!ownerHasExited(previous)) throw new EngineError("BUSY", "A writer owns this run or its identity cannot be disproved", 3);
+        fs.rmSync(directory, { recursive: true });
+        try {
+          create();
+        } catch (failure) {
+          if (failure.code === "EEXIST") throw new EngineError("BUSY", undefined, 3);
+          throw failure;
+        }
+      } finally {
+        fs.rmdirSync(recovery);
+      }
+    }
+  };
+  for (;;) {
+    try {
+      acquire();
+      break;
+    } catch (error) {
+      if (error instanceof EngineError && error.code === "BUSY" && deadline > Date.now()) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+        continue;
+      }
+      throw error;
     }
   }
   try {
@@ -278,6 +297,12 @@ export class Store {
   }
 
   mutate(requestId, input, transition) {
+    let waitMs = 0;
+    try {
+      if (this.config()?.evaluationPolicy) waitMs = 3000;
+    } catch {
+      waitMs = 0;
+    }
     return withLock(this.file("transactions", "writer.lock"), () => {
       const config = this.config();
       const state = this.state();
@@ -296,7 +321,7 @@ export class Store {
       writeJSON(this.file("state.json"), state);
       transaction.clean();
       return response;
-    });
+    }, { waitMs });
   }
 }
 

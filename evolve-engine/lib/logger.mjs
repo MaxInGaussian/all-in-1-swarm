@@ -58,8 +58,15 @@ export function candidateIndices(state) {
   const map = new Map();
   const baseline = state?.archive?.baseline;
   if (baseline) map.set(baseline, 0);
+  let maxSeq = 0;
+  for (const [id, rec] of Object.entries(state?.history ?? {})) {
+    if (Number.isSafeInteger(rec?.displaySeq) && rec.displaySeq > 0) {
+      map.set(id, rec.displaySeq);
+      if (rec.displaySeq > maxSeq) maxSeq = rec.displaySeq;
+    }
+  }
   const ordered = Object.values(state?.tickets ?? {}).sort((a, b) => a.ordinal - b.ordinal);
-  let next = 1;
+  let next = maxSeq + 1;
   for (const ticket of ordered) {
     if (ticket.artifact && !map.has(ticket.artifact)) {
       map.set(ticket.artifact, next++);
@@ -467,6 +474,34 @@ export function logEvent(store, config, state, payload) {
   appendFileSafe(store.file("run_log.jsonl"), jsonLine);
   appendFileSafe(store.file("progress.log"), `${lines.join("\n")}\n`);
   return recordObj;
+}
+
+export function logPerformance(store, payload) {
+  const safeInt = value => (Number.isSafeInteger(value) ? value : null);
+  const safeStr = value => (typeof value === "string" && value.length <= 256 ? value : null);
+  const entry = {
+    ts: new Date().toISOString(),
+    event: safeStr(payload?.event) ?? "performance",
+    ticket: safeStr(payload?.ticket),
+    artifact: safeStr(payload?.artifact),
+    job: safeStr(payload?.job),
+    stage: safeStr(payload?.stage),
+    plan: safeStr(payload?.plan),
+    receipt: safeStr(payload?.receipt),
+    cacheHit: typeof payload?.cacheHit === "boolean" ? payload.cacheHit : null,
+    cacheSource: safeStr(payload?.cacheSource),
+    lockWaitMs: safeInt(payload?.lockWaitMs),
+    lockHeldMs: safeInt(payload?.lockHeldMs),
+    queueMs: safeInt(payload?.queueMs),
+    processMs: safeInt(payload?.processMs),
+    elapsedMs: safeInt(payload?.elapsedMs),
+    chargedEvalCalls: safeInt(payload?.chargedEvalCalls),
+    seat: safeInt(payload?.seat),
+    model: safeStr(payload?.model),
+    role: safeStr(payload?.role),
+  };
+  appendFileSafe(store.file("performance.jsonl"), `${JSON.stringify(entry)}\n`);
+  return entry;
 }
 
 export function readRunLog(store, { tail = 0 } = {}) {

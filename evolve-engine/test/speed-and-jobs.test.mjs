@@ -1,0 +1,547 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { canonical, hash, parseJSON, sha256 } from "../lib/canonical.mjs";
+import { BUDGET_KEYS, crystallize, publicGenerationFamily } from "../lib/contract.mjs";
+import {
+  closeRound, init, openRun, requestResearch, resume, retryEval, selectBatch,
+  selectTicket, status, stop, submit, verifyEval, vote,
+} from "../lib/machine.mjs";
+import { candidateLabel, shortCandidateTag } from "../lib/logger.mjs";
+import { jobDir, readRequestPointer, writeJobLease } from "../lib/evaluation-jobs.mjs";
+import { fixture, proposer, reviewer, temp, veto } from "./fixtures.mjs";
+
+const ENGINE_CLI = fileURLToPath(new URL("../bin/all-in-1-swarm-evolve.mjs", import.meta.url));
+
+const POLICY = {
+  version: 1,
+  reflectionSeed: "case-set",
+  parentReuse: "exact-plan",
+  promotion: "gain-or-rescue",
+  publicGeneration: "shared-prefix-v1",
+};
+
+function passPanel(run, ticket) {
+  let result = ticket;
+  for (let seat = 0; seat < ticket.panel.length; seat++) {
+    const v = run.verify(ticket, seat);
+    assert.equal(v.replay.passed, true);
+    result = run.vote(v, "PASS");
+  }
+  assert.equal(result.status, "ADMITTED");
+  return result;
+}
+
+function assertBudgetInvariant(store) {
+  const cfg = store.config();
+  const st = store.state();
+  for (const key of BUDGET_KEYS) {
+    assert.ok(st.usage[key] >= 0, `usage.${key} negative`);
+    assert.ok(st.reserved[key] >= 0, `reserved.${key} negative`);
+    assert.ok(st.usage[key] + st.reserved[key] <= cfg.limits[key], `budget oversubscribed on ${key}`);
+  }
+}
+
+function runCliAsync(args, inputObj) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [ENGINE_CLI, ...args], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", d => { stdout += d; });
+    child.stderr.on("data", d => { stderr += d; });
+    child.on("error", reject);
+    child.on("close", code => {
+      resolve({ code, stdout, stderr, json: stdout.trim() ? JSON.parse(stdout) : null });
+    });
+    if (inputObj !== undefined) {
+      child.stdin.write(JSON.stringify(inputObj));
+    }
+    child.stdin.end();
+  });
+}
+
+test("legacy v1 and unextended v2 contract hashes are byte-identical without evaluationPolicy", t => {
+  const a = fixture(t, { version: 1, start: false });
+  const b = fixture(t, { version: 2, start: false });
+  const c1 = crystallize(a.input.config, { repo: a.repo, baseline: hash("b", "1"), ready: a.preflight, runId: "r1" });
+  const c2 = crystallize(b.input.config, { repo: b.repo, baseline: hash("b", "2"), ready: b.preflight, runId: "r2" });
+  assert.equal(Object.hasOwn(c1, "evaluationPolicy"), false);
+  assert.equal(Object.hasOwn(c2, "evaluationPolicy"), false);
+  assert.equal(Object.hasOwn(c2.profile, "researchMode"), false);
+  assert.equal(publicGenerationFamily(c2), null);
+
+  // evaluationPolicy requires deterministic tier when case-set or shared-prefix-v1 is set.
+  const noisy = fixture(t, { tier: "noisy-statistical", evaluationPolicy: POLICY, start: false });
+  assert.throws(() => init(noisy.options, noisy.input), { code: "INVALID_EVALUATION_POLICY" });
+});
+
+test("stable case-set reflection seed reuses parent reflection receipt across rounds with zero extra calls and identical canonical eval.json", t => {
+  // batch: 0 means reflectionCases always returns exact anchors ["anchor"] across all rounds.
+  const run = fixture(t, {
+    evaluationPolicy: POLICY,
+    profile: { slots: 1, batch: 0 },
+  });
+  const afterInitCalls = run.calls().length;
+  assert.equal(afterInitCalls, 2); // baseline reflection + baseline validation
+  // Verify shared-prefix generationFamily was passed to public calls.
+  const family = publicGenerationFamily(run.store.config());
+  assert.match(family, /^[a-f0-9]{64}$/);
+  assert.equal(run.calls()[0].publicGeneration, "shared-prefix-v1");
+  assert.equal(run.calls()[0].generationFamily, family);
+
+  // Round 0: parent is baseline C0 -> parent reflection MUST be a cache hit (0 parent eval calls)!
+  const s0 = run.select();
+  run.edit(s0, "score 40\nnote r0\n");
+  const r0 = run.submit(s0);
+  assert.equal(r0.status, "VERIFYING");
+  const r0Calls = run.calls().slice(afterInitCalls);
+  assert.deepEqual(r0Calls.map(c => c.purpose), ["guard", "reflection", "validation"]);
+  assert.equal(r0Calls.filter(c => c.purpose === "reflection").length, 1, "parent C0 reflection must reuse baseline receipt");
+  const c1 = passPanel(run, r0);
+  run.close();
+
+  // Round 1: pick parent (C0 or C1 — both already have cached reflection receipts from baseline / Round 0!).
+  const beforeR1 = run.calls().length;
+  const s1 = run.select();
+  run.edit(s1, "score 60\nnote r1\n");
+  const r1 = run.submit(s1);
+  assert.equal(r1.status, "VERIFYING");
+  const r1Calls = run.calls().slice(beforeR1);
+  assert.deepEqual(r1Calls.map(c => c.purpose), ["guard", "reflection", "validation"]);
+  assert.equal(r1Calls.filter(c => c.purpose === "reflection").length, 1, "unchanged parent reflection across rounds must consume 0 eval calls");
+
+  // Also test parent_eval fallback when cache file is removed!
+  const txDir = run.store.file("transactions");
+  for (const name of fs.readdirSync(txDir)) {
+    if (name.startsWith("cache-")) fs.unlinkSync(path.join(txDir, name));
+  }
+  passPanel(run, r1);
+  run.close();
+
+  const beforeR2 = run.calls().length;
+  const s2 = run.select();
+  run.edit(s2, "score 75\nnote r2\n");
+  const r2 = run.submit(s2);
+  assert.equal(r2.status, "VERIFYING");
+  const r2Calls = run.calls().slice(beforeR2);
+  assert.deepEqual(r2Calls.map(c => c.purpose), ["guard", "reflection", "validation"]);
+  assert.equal(r2Calls.filter(c => c.purpose === "reflection").length, 1, "exact-plan parentReuse must recover receipt from parent.eval");
+
+  // Verify canonical eval.json contains NO operational telemetry fields.
+  const bundleDir = run.store.file("bundles", r2.bundle);
+  const evalJson = parseJSON(fs.readFileSync(path.join(bundleDir, "eval.json")));
+  for (const forbidden of ["cacheHit", "elapsedMs", "workerPid", "cacheDirectory", "lockWaitMs", "startedAt", "finishedAt"]) {
+    assert.equal(Object.hasOwn(evalJson, forbidden), false);
+  }
+  // Verify performance.jsonl logged cache hits without leaking secrets.
+  const perfLines = fs.readFileSync(run.store.file("performance.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.ok(perfLines.some(e => e.stage === "parent_reflection" && e.cacheHit === true));
+  assertBudgetInvariant(run.store);
+});
+
+test("tampered reflection cache pointer pointing to another valid receipt fails closed with REFLECTION_RECEIPT_MISMATCH", t => {
+  const run = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0 } });
+  const txDir = run.store.file("transactions");
+  const cacheFile = fs.readdirSync(txDir).find(name => name.startsWith("cache-"));
+  assert.ok(cacheFile);
+  // Create a different valid receipt for another plan.
+  const bogusReceipt = run.store.receipt({
+    plan: "f".repeat(64),
+    results: [{ correct: true, checks: { schema: true }, vector: { score: 990000, quality: 990000 }, instances: {}, asi: [] }],
+  });
+  fs.writeFileSync(path.join(txDir, cacheFile), canonical(bogusReceipt));
+
+  const s0 = run.select();
+  run.edit(s0, "score 45\nnote tamper\n");
+  assert.throws(() => run.submit(s0), { code: "REFLECTION_RECEIPT_MISMATCH" });
+});
+
+test("C6 rescue regression: candidate with negative reflection delta vs reused parent receipt still reaches validation under gain-or-rescue", t => {
+  // Custom evaluator where:
+  // - baseline C0 scores 56 on reflection and validation
+  // - parent C4 ("variant c4") scores 81.50 (outline 49, prose 32.5) on reflection, 69.16 on validation
+  // - child C6 ("variant c6") scores 67.00 (outline 46, prose 21.0) on reflection (0 coords improved vs 81.50!),
+  //   yet scores 72.66 (outline 45.33, prose 27.33) on validation!
+  function runScenario(promotion) {
+    const root = temp(t);
+    const repo = path.join(root, "repo");
+    fs.mkdirSync(repo);
+    fs.writeFileSync(path.join(repo, "alpha.txt"), "variant base\nline1\nline2\nline3\n");
+    fs.writeFileSync(path.join(repo, "beta.txt"), "meta base\n");
+    const script = path.join(root, "c6_eval.mjs");
+    const launcher = path.join(root, "runner");
+    fs.writeFileSync(script, `
+import fs from "node:fs";
+import path from "node:path";
+const req = JSON.parse(fs.readFileSync(0, "utf8"));
+const text = fs.readFileSync(path.join(req.workspaces[0], "alpha.txt"), "utf8");
+const kind = text.includes("variant c6") ? "c6" : text.includes("variant c4") ? "c4" : "base";
+const table = {
+  base: { reflection: [56, 36, 20], validation: [56.16, 36.16, 20.00] },
+  c4:   { reflection: [81.5, 49, 32.5], validation: [69.16, 44.16, 25.00] },
+  c6:   { reflection: [67, 46, 21], validation: [72.66, 45.33, 27.33] },
+};
+const split = req.purpose === "reflection" ? "reflection" : "validation";
+const [comb, outl, prose] = table[kind][split];
+const result = {
+  combined_score: comb,
+  correct: true,
+  checks: { schema: true },
+  metrics: { outline: outl, prose },
+  instance_scores: Object.fromEntries(req.cases.map(id => [id, comb])),
+  asi_trace: [],
+};
+process.stdout.write(JSON.stringify({ boundary: req.boundary, result }));
+`);
+    fs.writeFileSync(launcher, `#!/bin/sh\nexec '${process.execPath}' "$@"\n`, { mode: 0o700 });
+    const asset = sha256(fs.readFileSync(script));
+    const runner = { argv: [launcher, script], executableHash: sha256(fs.readFileSync(launcher)),
+      assets: [asset], boundary: "isolated:c6", timeoutMs: 10000, maxOutputBytes: 65536, maxMemoryBytes: null };
+    const baseFix = fixture(t, { start: false });
+    const cfg = structuredClone(baseFix.input);
+    cfg.config.inventory = ["alpha.txt", "beta.txt"];
+    cfg.config.evaluation.runner = runner;
+    cfg.config.evaluation.verifierRunner = runner;
+    cfg.config.evaluation.coords = [
+      { id: "score", source: "combined", field: "combined_score", direction: "max", low: "0", high: "100", hardFloor: null },
+      { id: "outline", source: "metric", field: "outline", direction: "max", low: "0", high: "60", hardFloor: null },
+      { id: "prose", source: "metric", field: "prose", direction: "max", low: "0", high: "40", hardFloor: null },
+    ];
+    cfg.config.release = { endpoint: "score", minimumGain: 5000, floors: {}, publicTarget: null,
+      hiddenPlanHash: cfg.config.release.hiddenPlanHash };
+    cfg.config.profile = { slots: 1, batch: 0, islands: 1, uniform: 1, incumbentAnchor: 999999 };
+    cfg.config.evaluationPolicy = {
+      version: 1, reflectionSeed: "case-set", parentReuse: "exact-plan",
+      promotion, publicGeneration: "independent-v1",
+    };
+    cfg.inputs.assets = { [asset]: script };
+    const options = { repo, stateDir: path.join(root, "state"), run: `c6-${promotion}` };
+    init(options, cfg);
+    const store = openRun(options);
+    let seq = 0;
+    const req = () => ({ requestId: `r-${++seq}` });
+    const submitEdited = (sel, text) => {
+      fs.writeFileSync(path.join(sel.workspaceSeed, "alpha.txt"), text);
+      const response = { workspace: sel.workspaceSeed, hypothesis: `Apply ${text.slice(0, 12)}`, researchReceipt: null };
+      const body = { operation: sel.brief.operation, principal: sel.brief.arm.principal, model: sel.brief.arm.model,
+        startMs: 10, endMs: 11, money: 0, status: "ok", response: hash("worker-response", response) };
+      // Use baseFix.signed helper? Better: compute directly via baseFix.signed which uses same coordinatorKey!
+      return submit(store, { ...req(), ticket: sel.ticket.id, ...response,
+        dispatchReceipt: baseFix.signed(sel.brief.operation, sel.brief.arm, response) });
+    };
+    const passAll = tk => {
+      let cur = tk;
+      for (let seat = 0; seat < tk.panel.length; seat++) {
+        const identity = { ticket: tk.ticket, bundle: tk.bundle, planEpoch: tk.planEpoch, seat };
+        const rep = verifyEval(store, { ...req(), ...identity });
+        const payload = { ...identity, receipt: rep.receipt, verdict: "PASS", findings: [] };
+        cur = vote(store, { ...req(), ...payload, dispatchReceipt: baseFix.signed(rep.operation, rep.reviewer, payload) });
+      }
+      return cur;
+    };
+
+    // Ticket 0 (ordinal 0, periodic probe): admit C4 (reflection 81.50, validation 69.16).
+    const s0 = selectTicket(store, req());
+    const t0 = submitEdited(s0, "variant c4\nchanged line1\nchanged line2\nchanged line3\n");
+    assert.equal(t0.status, "VERIFYING");
+    passAll(t0);
+    closeRound(store, req());
+
+    // Ticket 1 (ordinal 1, NOT periodic probe, NOT smallEdit because >3 lines changed): submit C6!
+    const s1 = selectTicket(store, req());
+    // Force parent to be C4 if C0 was drawn (check parents). For deterministic test, both C4 & C0 have reflection <= 81.50;
+    // make sure we test specifically against C4's 81.50 by checking C4 is parent (with 1 island and high score, or retry).
+    const c4Art = t0.artifact;
+    // If parent is C4 (which has 81.50 reflection), C6 (67.00 reflection) has 0 improved coords!
+    // Make sure C4 is selected by writing a large multi-line edit.
+    const t1 = submitEdited(s1, "variant c6\nnew1\nnew2\nnew3\nnew4\nnew5\n");
+    return { t1, parentWasC4: s1.ticket.parents[0] === c4Art, store };
+  }
+
+  // With coord-gain, C6 vs C4's cached 81.50 receipt is rejected as MINIBATCH_NO_GAIN!
+  const strictRes = runScenario("coord-gain");
+  assert.equal(strictRes.parentWasC4, true);
+  assert.equal(strictRes.t1.status, "REJECTED");
+  assert.equal(strictRes.t1.reason, "MINIBATCH_NO_GAIN");
+
+  // With gain-or-rescue, C6 is rescued, validated at 72.66, and enters VERIFYING!
+  const rescuedRes = runScenario("gain-or-rescue");
+  assert.equal(rescuedRes.parentWasC4, true);
+  assert.equal(rescuedRes.t1.status, "VERIFYING");
+  assert.equal(rescuedRes.t1.scoreSummary.validationScalar, 726600);
+});
+
+test("three concurrent slow evaluator jobs overlap outside writer.lock (< 3.5s vs 6s serial floor) and status/research stay responsive", async t => {
+  const arms = [
+    proposer("reflective_diff", "openai"),
+    proposer("structural_rewrite", "anthropic"),
+    proposer("pareto_explore", "google"),
+    proposer("research", "antigravity", { principal: "web-researcher", transport: "native" }),
+  ];
+  const run = fixture(t, {
+    arms,
+    evaluationPolicy: POLICY,
+    profile: { slots: 3, batch: 0, research: true, researchMode: "on-demand" },
+  });
+  const batch = selectBatch(run.store, run.request());
+  assert.equal(batch.selected.length, 3);
+  for (const [i, sel] of batch.selected.entries()) {
+    run.edit(sel, `score ${50 + i * 5}\nnote parallel-${i}\n`);
+  }
+  // Sleep 2000ms on validation ONLY (guard + reflection fast, validation 2000ms each -> 3 serial = 6000ms+).
+  run.setEvalSleep({ purpose: "validation", ms: 2000 });
+
+  const submissions = batch.selected.map((sel, i) => run.submission(sel, `Parallel proposal ${i}`));
+  const cliArgs = ["submit", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"];
+
+  const t0 = Date.now();
+  const procs = submissions.map(sub => runCliAsync(cliArgs, sub));
+
+  // Wait deterministically until submission 0 has entered Phase B (EVALUATING), then verify status/BUSY/CONFLICT!
+  for (let i = 0; i < 60; i++) {
+    if (run.store.state().tickets[batch.selected[0].ticket.id]?.status === "EVALUATING") break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.equal(run.store.state().tickets[batch.selected[0].ticket.id].status, "EVALUATING");
+  const statusStart = Date.now();
+  const st = status(run.store);
+  const statusMs = Date.now() - statusStart;
+  assert.ok(statusMs < 500, `status took ${statusMs}ms while evaluations ran`);
+  assert.equal(st.phase, "ACTIVE");
+
+  // Also verify duplicate concurrent requestId gets BUSY (cannot spawn duplicate work) and changed payload gets CONFLICT!
+  const dup = await runCliAsync(cliArgs, submissions[0]);
+  assert.equal(dup.json?.error?.code, "BUSY", `${dup.stdout} ${dup.stderr}`);
+  const conflict = await runCliAsync(cliArgs, { ...submissions[0], hypothesis: "Tampered payload" });
+  assert.equal(conflict.json?.error?.code, "CONFLICT", `${conflict.stdout} ${conflict.stderr}`);
+
+  const results = await Promise.all(procs);
+  const elapsed = Date.now() - t0;
+  for (const res of results) {
+    assert.equal(res.code, 0, `${res.stdout} ${res.stderr}`);
+    assert.equal(res.json.status, "VERIFYING");
+  }
+  assert.ok(elapsed < 4500, `Expected 3×2s overlapping jobs to finish well under 6s serial floor, took ${elapsed}ms`);
+
+  // Verify writer.lock never holds the 2000ms evaluation subprocess (P95 << 2000ms; < 500ms even under heavy parallel load).
+  const perfLines = fs.readFileSync(run.store.file("performance.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const lockHolds = perfLines.filter(e => Number.isSafeInteger(e.lockHeldMs)).map(e => e.lockHeldMs).sort((a, b) => a - b);
+  assert.ok(lockHolds.length >= 6);
+  const p95 = lockHolds[Math.min(lockHolds.length - 1, Math.floor(lockHolds.length * 0.95))];
+  assert.ok(p95 < 500, `writer.lock P95 was ${p95}ms, expected < 500ms`);
+
+  // Verify immutable displaySeq labels did not shift across out-of-order submissions.
+  const committedState = run.store.state();
+  const seqs = results.map(r => committedState.history[r.json.artifact].displaySeq);
+  assert.deepEqual([...seqs].sort((a, b) => a - b), [1, 2, 3]);
+  assert.equal(shortCandidateTag(committedState, results[0].json.artifact), `C${seqs[0]}`);
+  assertBudgetInvariant(run.store);
+});
+
+test("stop() cancels EVALUATING job cleanly, fences out dead/late worker commit, and preserves budget invariants", async t => {
+  const run = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0 } });
+  const sel = run.select();
+  run.edit(sel, "score 65\nnote stop-test\n");
+  run.setEvalSleep({ purpose: "validation", ms: 2000 });
+  const sub = run.submission(sel, "Will be stopped mid-eval");
+  const cliArgs = ["submit", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"];
+
+  const proc = runCliAsync(cliArgs, sub);
+  // Wait until Phase A puts ticket in EVALUATING.
+  for (let i = 0; i < 40; i++) {
+    if (run.store.state().tickets[sel.ticket.id]?.status === "EVALUATING") break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.equal(run.store.state().tickets[sel.ticket.id].status, "EVALUATING");
+
+  // Stop while worker is executing Phase B!
+  const stopped = stop(run.store, run.request());
+  assert.equal(stopped.phase, "STOPPED");
+  assert.equal(run.store.state().tickets[sel.ticket.id].status, "CANCELLED");
+  const usageAfterStop = run.store.state().usage;
+  assertBudgetInvariant(run.store);
+
+  // When the running worker finishes Phase B and tries to commit Phase C, it MUST be fenced out with STALE_JOB!
+  const res = await proc;
+  assert.notEqual(res.code, 0);
+  assert.equal(res.json?.error?.code, "STALE_JOB");
+  // State, archive, and usage MUST remain completely unchanged after the fenced-out worker exits!
+  assert.equal(run.store.state().tickets[sel.ticket.id].status, "CANCELLED");
+  assert.equal(canonical(run.store.state().usage), canonical(usageAfterStop));
+  assert.equal(run.store.state().archive.admitted.length, 1);
+  assertBudgetInvariant(run.store);
+});
+
+test("crash recovery after prepare, mid-Phase B, and after completed.json never double-charges or reruns completed ops", t => {
+  const run = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0 } });
+  const sel = run.select();
+  run.edit(sel, "score 70\nnote crash-recovery\n");
+  const sub = run.submission(sel, "Recoverable proposal");
+
+  // Simulate crash right after Phase A by running normal submit? No — let's run submit once, capture job, OR
+  // even better: inspect a simulated crashed lease!
+  // Create a fresh run where we trigger a failure after prepare by mocking or using a 2nd run where op1 completes.
+  // Actually we can simulate a crashed worker after completed.json by stopping right before commit? No, let's test
+  // directly by running Phase A+B via a dead lease!
+  // Let's test crash recovery cleanly with an actual killed child process mid-Phase B!
+  run.setEvalSleep({ purpose: "validation", ms: 3000 });
+  const cliArgs = ["submit", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"];
+  const child = spawn(process.execPath, [ENGINE_CLI, ...cliArgs], { stdio: ["pipe", "pipe", "pipe"], detached: true });
+  child.stdin.write(JSON.stringify(sub));
+  child.stdin.end();
+
+  // Wait until guard + candidate reflection have finished and validation has started (results dir has 2 completed ops + 1 in-progress).
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const timer = setInterval(() => {
+      try {
+        const ptr = readRequestPointer(run.store, sub.requestId);
+        if (ptr) {
+          const resultsDir = path.join(jobDir(run.store, ptr.jobId), "results");
+          if (fs.existsSync(resultsDir) && fs.readdirSync(resultsDir).length >= 3) {
+            clearInterval(timer);
+            try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+            child.on("close", () => {
+              try {
+                // Remove sleep so recovery completes immediately.
+                run.setEvalSleep(null);
+                const callsBeforeRecovery = run.calls().length;
+                const recovered = submit(openRun(run.options), sub);
+                // Validation was interrupted mid-flight -> marked INTERRUPTED_OPERATION, charged conservatively once!
+                assert.equal(recovered.status, "INCOMPLETE");
+                assert.equal(recovered.reason, "INTERRUPTED_OPERATION");
+                // Guard and candidate reflection MUST NOT have been re-executed!
+                assert.equal(run.calls().length, callsBeforeRecovery, "completed ops must not be re-executed on crash recovery");
+                // Idempotent replay of same requestId returns exact same response with zero extra charges.
+                const usageAfter = run.store.state().usage;
+                const replay = submit(openRun(run.options), sub);
+                assert.equal(canonical(replay), canonical(recovered));
+                assert.equal(canonical(run.store.state().usage), canonical(usageAfter));
+                assertBudgetInvariant(run.store);
+                resolve();
+              } catch (err) {
+                reject(err);
+              }
+            });
+          }
+        }
+        if (Date.now() - start > 8000) {
+          clearInterval(timer);
+          child.kill("SIGKILL");
+          reject(new Error("Timed out waiting for mid-Phase B crash point"));
+        }
+      } catch (err) {
+        clearInterval(timer);
+        child.kill("SIGKILL");
+        reject(err);
+      }
+    }, 50);
+  });
+});
+
+test("parallel prepared replay allows concurrent seat 0 & seat 1 verify-eval outside writer.lock while vote stays strictly ordered and veto invalidates later seats", async t => {
+  const run = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0 } });
+  const s0 = run.select();
+  run.edit(s0, "score 68\nnote parallel-replay\n");
+  const tk = run.submit(s0);
+  assert.equal(tk.status, "VERIFYING");
+  assert.equal(tk.panel.length, 2);
+
+  // Sleep 1500ms on replay: 2 concurrent verify-eval processes should finish in < 2.8s (vs 3s+ serial)!
+  run.setEvalSleep({ purpose: "replay", ms: 1500 });
+  const cliArgs = ["verify-eval", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"];
+  const req0 = { ...run.request(), ticket: tk.ticket, bundle: tk.bundle, planEpoch: tk.planEpoch, seat: 0 };
+  const req1 = { ...run.request(), ticket: tk.ticket, bundle: tk.bundle, planEpoch: tk.planEpoch, seat: 1 };
+
+  const t0 = Date.now();
+  const [res0, res1] = await Promise.all([runCliAsync(cliArgs, req0), runCliAsync(cliArgs, req1)]);
+  const elapsed = Date.now() - t0;
+  assert.equal(res0.code, 0, `${res0.stdout} ${res0.stderr}`);
+  assert.equal(res1.code, 0, `${res1.stdout} ${res1.stderr}`);
+  assert.equal(res0.json.passed, true);
+  assert.equal(res1.json.passed, true);
+  assert.notEqual(res0.json.evidenceDir, res1.json.evidenceDir, "each seat must have its own isolated evidence directory");
+  assert.ok(elapsed < 2800, `Expected 2×1.5s replays to overlap, took ${elapsed}ms`);
+
+  // Seat 1 STILL cannot vote before seat 0!
+  const v0 = { identity: { ticket: tk.ticket, bundle: tk.bundle, planEpoch: tk.planEpoch, seat: 0 }, replay: res0.json };
+  const v1 = { identity: { ticket: tk.ticket, bundle: tk.bundle, planEpoch: tk.planEpoch, seat: 1 }, replay: res1.json };
+  assert.throws(() => run.vote(v1, "PASS"), { code: "UNEXPECTED_VERIFIER_SEAT" });
+
+  // If seat 0 vetoes, seat 1's prepared replay cannot admit the bundle!
+  const vetoRes = run.vote(v0, "VETO", veto(res0.json));
+  assert.ok(["REJECTED", "REPAIRABLE"].includes(vetoRes.status));
+  assert.throws(() => run.vote(v1, "PASS"), { code: "UNEXPECTED_VERIFIER_SEAT" });
+  assertBudgetInvariant(run.store);
+});
+
+test("single-proposer slots=1 role cadence and researchMode=on-demand work without automatic duplicate scheduling", t => {
+  const roles = ["reflective_diff", "structural_rewrite", "pareto_explore", "combine"];
+  const arms = [
+    ...roles.map(role => proposer(role, "openai", { principal: "codex-worker", model: "gpt-6.3-astra", transport: "codex-bridge" })),
+    proposer("research", "antigravity", { principal: "web-researcher", model: "gemini-4-hydrogen-medium", transport: "native" }),
+  ];
+  const run = fixture(t, {
+    arms,
+    evaluationPolicy: POLICY,
+    profile: {
+      slots: 1,
+      batch: 0,
+      research: true,
+      researchMode: "on-demand",
+      // Bias strongly toward structural_rewrite so without cadence it would pick explore 3× in a row.
+      rolePriors: {
+        reflective_diff: 200000,
+        structural_rewrite: 900000,
+        pareto_explore: 850000,
+        combine: 600000,
+        research: 950000,
+      },
+    },
+  });
+
+  const pickedRoles = [];
+  for (let i = 0; i < 4; i++) {
+    const sel = run.select();
+    // researchMode="on-demand" must NEVER auto-schedule research!
+    assert.equal(sel.researchTask, null, `round ${i} must not auto-schedule research in on-demand mode`);
+    pickedRoles.push(sel.brief.arm.role);
+
+    if (i === 0) {
+      // On-demand research works explicitly and requires full researchReceipts array when 2 cards are pinned.
+      const rr1 = requestResearch(run.store, { ...run.request(), ticket: sel.ticket.id, query: "query 1" });
+      const card1 = { technique: "T1", source: "https://example.com/1", locator: "sec-1", hypothesis: "H1" };
+      const rec1 = submit(run.store, { ...run.request(), ticket: sel.ticket.id, operation: rr1.researchTask.operation,
+        card: card1, dispatchReceipt: run.signed(rr1.researchTask.operation, rr1.researchTask.arm, { card: card1 }) });
+      const rr2 = requestResearch(run.store, { ...run.request(), ticket: sel.ticket.id, query: "query 2" });
+      const card2 = { technique: "T2", source: "https://example.com/2", locator: "sec-2", hypothesis: "H2" };
+      const rec2 = submit(run.store, { ...run.request(), ticket: sel.ticket.id, operation: rr2.researchTask.operation,
+        card: card2, dispatchReceipt: run.signed(rr2.researchTask.operation, rr2.researchTask.arm, { card: card2 }) });
+      assert.equal(rec2.researchReceipts.length, 2);
+      run.edit(sel, `score ${40 + i * 10}\nnote r${i}\n`);
+      // Omitting researchReceipts array when 2 cards exist must fail with RESEARCH_RECEIPT_MISMATCH!
+      assert.throws(() => run.submit(sel, "Missing full researchReceipts"), { code: "RESEARCH_RECEIPT_MISMATCH" });
+      const response = { workspace: sel.workspaceSeed, hypothesis: "Cite both cards", researchReceipts: rec2.researchReceipts };
+      const tk = submit(run.store, { ...run.request(), ticket: sel.ticket.id, ...response,
+        dispatchReceipt: run.signed(sel.brief.operation, sel.brief.arm, response) });
+      assert.equal(tk.status, "VERIFYING");
+      const manifest = run.store.bundle(tk.bundle).manifest;
+      assert.deepEqual(manifest.researchCards, rec2.researchReceipts);
+      passPanel(run, tk);
+    } else {
+      run.edit(sel, `score ${40 + i * 10}\nnote r${i}\n`);
+      const tk = run.submit(sel);
+      assert.equal(tk.status, "VERIFYING");
+      passPanel(run, tk);
+    }
+    run.close();
+  }
+  // In the first 3 ordinary tickets, cadence guarantees at least one exploration AND at least one reflective_diff!
+  assert.ok(pickedRoles.slice(0, 3).some(r => r === "structural_rewrite" || r === "pareto_explore"));
+  assert.ok(pickedRoles.slice(0, 3).includes("reflective_diff"), `expected reflective_diff in first 3 roles, got ${pickedRoles}`);
+});

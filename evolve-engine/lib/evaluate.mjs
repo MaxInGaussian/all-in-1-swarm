@@ -4,13 +4,14 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import {
-  Decimal, EngineError, canonical, compare, divide, hash, isId, isRecord, normalize, owns,
+  Decimal, EngineError, canonical, compare, divide, hash, isHash, isId, isRecord, normalize, owns,
   parseJSON, record, requireThat, sha256, shape,
 } from "./canonical.mjs";
-import { assertRunnerBoundary, combinedId, statistical } from "./contract.mjs";
+import { assertRunnerBoundary, combinedId, publicGenerationFamily, statistical } from "./contract.mjs";
 import { anchorVector, postNovelty } from "./novelty.mjs";
 import { artifactHash, capture, entriesByPath, localPath, materialize, snapshotHash } from "./snapshot.mjs";
 import { optionalFiles } from "./scope.mjs";
+import { logPerformance } from "./logger.mjs";
 
 export function signTest(differences, minimum, alpha) {
   const count = differences.length;
@@ -33,6 +34,60 @@ export function reflectionCases(config, round) {
     .map(id => [id, hash("reflection-order", [config.seed, round, id])])
     .sort((a, b) => compare(a[1], b[1]) || compare(a[0], b[0]));
   return [...anchors, ...ranked.slice(0, config.profile.batch).map(([id]) => id)];
+}
+
+export function reflectionPlan(config, round, cases) {
+  const policy = config.evaluationPolicy;
+  const seed = policy?.reflectionSeed === "case-set"
+    ? hash("screen-case-set-v1", [
+        config.seed,
+        config.evaluation.reflection.id,
+        config.evaluation.reflection.inventoryHash,
+        config.evaluation.reflection.groupsHash,
+        cases,
+      ])
+    : hash("screen-seed", [config.seed, round]);
+  return { cases, seed };
+}
+
+export function readReflectionReceipt(store, config, key, receiptId) {
+  const receipt = store.readReceipt(receiptId);
+  requireThat(
+    receipt.plan === key &&
+    !receipt.error &&
+    Array.isArray(receipt.results) &&
+    receipt.results.length === 1,
+    "REFLECTION_RECEIPT_MISMATCH",
+    "Reflection receipt does not match requested evaluation plan",
+    4
+  );
+  const observation = receipt.results[0];
+  const cId = combinedId(config);
+  const checksOk = isRecord(observation?.checks) &&
+    config.evaluation.invariants.every(({ id }) => observation.checks[id] === true);
+  requireThat(
+    isRecord(observation) &&
+    observation.correct === true &&
+    checksOk &&
+    isRecord(observation.vector) &&
+    Number.isSafeInteger(observation.vector[cId]),
+    "REFLECTION_RECEIPT_MISMATCH",
+    "Reflection receipt observation failed schema or invariant validation",
+    4
+  );
+  return { ...receipt, receipt: receiptId };
+}
+
+function findParentReflectionReceipt(store, config, key, parentEval) {
+  if (!parentEval || config.evaluationPolicy?.parentReuse !== "exact-plan") return null;
+  const aggregate = store.readReceipt(parentEval);
+  for (const rid of aggregate.receipts ?? []) {
+    const candidateReceipt = store.readReceipt(rid);
+    if (candidateReceipt.plan === key && !candidateReceipt.error) {
+      return readReflectionReceipt(store, config, key, rid);
+    }
+  }
+  return null;
 }
 
 const median = values => {
@@ -123,9 +178,15 @@ function safeASI(value, version = 1) {
 }
 
 export function observations(config, output, purpose, cases) {
-  requireThat(isRecord(output) && Object.keys(output).every(key =>
-    ["combined_score", "correct", "metrics", "instance_scores", "asi_trace", "checks"].includes(key)) &&
+  const allowEvidenceDigest = config.evaluationPolicy?.publicGeneration === "shared-prefix-v1";
+  const allowedKeys = allowEvidenceDigest
+    ? ["combined_score", "correct", "metrics", "instance_scores", "asi_trace", "checks", "evidence_digest"]
+    : ["combined_score", "correct", "metrics", "instance_scores", "asi_trace", "checks"];
+  requireThat(isRecord(output) && Object.keys(output).every(key => allowedKeys.includes(key)) &&
     typeof output.correct === "boolean", "INVALID_EVALUATOR_OUTPUT");
+  if (owns(output, "evidence_digest") && output.evidence_digest !== null) {
+    requireThat(isHash(output.evidence_digest), "INVALID_EVALUATOR_OUTPUT", "Invalid evidence_digest");
+  }
   rawNumber(output.combined_score);
   const checks = output.checks ?? {};
   const rules = config.evaluation.invariants;
@@ -155,7 +216,9 @@ export function observations(config, output, purpose, cases) {
     }
   }
   return { correct: output.correct && Object.values(checks).every(Boolean), checks,
-    vector, instances, asi: purpose === "hidden" ? [] : safeASI(output.asi_trace, config.version) };
+    vector, instances, asi: purpose === "hidden" ? [] : safeASI(output.asi_trace, config.version),
+    ...(allowEvidenceDigest && isHash(output.evidence_digest) && purpose !== "hidden"
+      ? { evidenceDigest: output.evidence_digest } : {}) };
 }
 
 function checkedFile(file, digest) {
@@ -189,8 +252,10 @@ function runProcess(store, config, inputs, runner, invocation) {
         artifactHash(config.baseline, snapshot) === artifact, "RECONSTRUCTION_MISMATCH", undefined, 3);
       return cwd;
     });
+    const sharedGen = purpose !== "hidden" && config.evaluationPolicy?.publicGeneration === "shared-prefix-v1";
     const request = { version: 1, purpose, split, cases, seed, block, panel, boundary: runner.boundary,
       maxMemoryBytes: runner.maxMemoryBytes, workspaces, assets,
+      ...(sharedGen ? { publicGeneration: "shared-prefix-v1", generationFamily: publicGenerationFamily(config) } : {}),
       rubric: panel ? { ...inputs.rubric, judges: config.evaluation.rubric.judges,
         items: config.evaluation.rubric.items, textHash: config.evaluation.rubric.textHash } : null };
     const child = spawnSync(executable, argv, { cwd: workspaces[0], input: canonical(request),
@@ -242,37 +307,80 @@ function runProcess(store, config, inputs, runner, invocation) {
   }
 }
 
-export function evaluationContext(store, config, inputs, tx, ticket = null) {
+export function evaluationContext(store, config, inputs, tx, ticket = null, meta = {}) {
   const evaluation = config.evaluation;
   const privateCache = new Map();
+  const generationFamily = publicGenerationFamily(config);
   return {
     config, inputs, store,
     invoke(candidates, { purpose, split, cases, seed, block = null, panel = false, runner = evaluation.runner,
-      slot = "", fresh = false }) {
+      slot = "", fresh = false, reuseFromEval = null, stage = null }) {
+      const startTotal = performance.now();
       const isPrivate = purpose === "hidden";
+      const sharedGen = !isPrivate && Boolean(generationFamily);
       const descriptor = { candidates: candidates.map(({ artifact, snapshot }) => ({ artifact, snapshot })),
         purpose, split, cases, seed, block, panel, environment: config.environment, runner,
-        ...(config.version === 2 ? { caseGroups: cases.map(id => inputs.groups?.[split]?.[id] ?? null) } : {}) };
+        ...(config.version === 2 ? { caseGroups: cases.map(id => inputs.groups?.[split]?.[id] ?? null) } : {}),
+        ...(sharedGen ? { publicGeneration: "shared-prefix-v1", generationFamily } : {}) };
       const key = hash("evaluation-cache", [config.contractHash, descriptor]);
       const cache = store.file("transactions", `cache-${key}.json`);
       const reusable = !fresh && !panel && !isPrivate && purpose === "reflection";
+      const emitPerf = (receiptId, cacheHit, cacheSource, processMs, chargedEvalCalls) => {
+        if (isPrivate) return;
+        logPerformance(store, {
+          event: "evaluation_stage_finished",
+          ticket,
+          artifact: candidates[0]?.artifact ?? null,
+          job: meta.jobId ?? null,
+          stage: stage ?? purpose,
+          plan: key,
+          receipt: receiptId,
+          cacheHit,
+          cacheSource,
+          processMs,
+          elapsedMs: Math.max(0, Math.ceil(performance.now() - startTotal)),
+          chargedEvalCalls,
+          seat: meta.seat ?? null,
+        });
+      };
+      if (reusable && privateCache.has(key)) {
+        const hit = privateCache.get(key);
+        emitPerf(hit.receipt, true, "memory", 0, 0);
+        return hit;
+      }
       if (reusable && fs.existsSync(cache)) {
         const id = parseJSON(fs.readFileSync(cache));
-        return { ...store.readReceipt(id), receipt: id };
+        const verified = readReflectionReceipt(store, config, key, id);
+        privateCache.set(key, verified);
+        emitPerf(id, true, "cache_file", 0, 0);
+        return verified;
+      }
+      if (reusable && reuseFromEval) {
+        const prior = findParentReflectionReceipt(store, config, key, reuseFromEval);
+        if (prior) {
+          tx.cache?.set(cache, prior.receipt);
+          privateCache.set(key, prior);
+          emitPerf(prior.receipt, true, "parent_eval", 0, 0);
+          return prior;
+        }
       }
       const id = hash("invocation", [key, slot]);
       if (privateCache.has(id)) return privateCache.get(id);
       const need = { evalCalls: 1, activeMs: runner.timeoutMs };
+      let processMs = 0;
       const { result, receipt } = tx.run(id, need, ticket, isPrivate, () => {
         const start = performance.now();
         const output = runProcess(store, config, inputs, runner, { ...descriptor, invocationId: id });
+        processMs = Math.max(0, Math.ceil(performance.now() - start));
         return { result: { ...output, plan: key }, actual: { evalCalls: 1,
-          activeMs: Math.min(runner.timeoutMs, Math.ceil(performance.now() - start)) } };
+          activeMs: Math.min(runner.timeoutMs, processMs) } };
       });
       // Publish reusable cache entries only after the request state commits.
       if (reusable && !result.error) tx.cache?.set(cache, receipt);
       const observation = { ...result, receipt };
+      if (reusable && !result.error) privateCache.set(key, observation);
       privateCache.set(id, observation);
+      emitPerf(receipt, false, "fresh", processMs, 1);
       return observation;
     },
   };
@@ -414,9 +522,9 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
 export function evaluateBaseline(ctx, candidate, onProgress = null) {
   const { config } = ctx;
   const e = config.evaluation;
-  const seed = hash("screen-seed", [config.seed, 0]);
+  const { seed } = reflectionPlan(config, 0, e.anchors);
   onProgress?.("baseline_screen_start", { cases: e.anchors, split: e.reflection.id });
-  const early = screen(ctx, candidate, e.anchors, seed);
+  const early = screen(ctx, candidate, e.anchors, seed, { stage: "baseline_reflection" });
   const receipt = early.receipt;
   if (early.error || !early.results[0].correct) {
     onProgress?.("baseline_screen_fail", { error: early.error ?? "BASELINE_INCORRECT" });
@@ -436,13 +544,13 @@ export function evaluateBaseline(ctx, candidate, onProgress = null) {
 export function evaluateCandidate(ctx, candidate, parent, control, ticket, novelty, small, retrySlot = "", onProgress = null) {
   const { config } = ctx;
   const e = config.evaluation;
-  const seed = hash("screen-seed", [config.seed, ticket.round]);
   const cases = reflectionCases(config, ticket.round);
+  const { seed } = reflectionPlan(config, ticket.round, cases);
   const receipts = [];
   const slotOpt = retrySlot ? { slot: retrySlot } : {};
   const stages = { guard: null, minibatch: null, validation: null };
   onProgress?.("guard_start", { cases: e.anchors });
-  const guard = ctx.invoke([candidate], options(ctx, "guard", e.reflection, e.anchors, seed, slotOpt));
+  const guard = ctx.invoke([candidate], options(ctx, "guard", e.reflection, e.anchors, seed, { ...slotOpt, stage: "guard" }));
   receipts.push(guard.receipt);
   let asi = guard.results?.[0].asi ?? [];
   stages.guard = { passed: !guard.error && Boolean(guard.results?.[0]?.correct), checks: guard.results?.[0]?.checks ?? {}, error: guard.error ?? null };
@@ -454,7 +562,11 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
     return fail(guard.error ?? "GUARD_INVARIANT_FAILED", guard.failure ? { failure: guard.failure } : {});
   }
   onProgress?.("parent_screen_start", { cases });
-  const reference = screen(ctx, parent, cases, seed, slotOpt);
+  const reference = screen(ctx, parent, cases, seed, {
+    ...slotOpt,
+    stage: "parent_reflection",
+    ...(parent?.eval ? { reuseFromEval: parent.eval } : {}),
+  });
   receipts.push(reference.receipt);
   if (reference.error || !reference.results[0].correct) {
     return fail(reference.error ?? "PARENT_SCREEN_FAILED", reference.failure ? { failure: reference.failure } : {});
@@ -465,7 +577,7 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
     cases,
     parentScalar: Number.isSafeInteger(previous.vector?.[cId]) ? previous.vector[cId] : null,
   });
-  const tested = screen(ctx, candidate, cases, seed, slotOpt);
+  const tested = screen(ctx, candidate, cases, seed, { ...slotOpt, stage: "candidate_reflection" });
   receipts.push(tested.receipt);
   if (tested.error) return fail(tested.error, tested.failure ? { failure: tested.failure } : {});
   const observation = tested.results[0];
@@ -478,6 +590,7 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
     candidateScalar: Number.isSafeInteger(observation.vector?.[cId]) ? observation.vector[cId] : null,
     candidateInstances: observation.instances ?? null,
     improved: false,
+    rescued: false,
   };
   asi = [...asi, ...observation.asi];
   if (!observation.correct) return fail("MINIBATCH_INCORRECT");
@@ -486,8 +599,11 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
   if (!postNovelty(anchorScores, novelty.close, config.profile.behaviorMin, small)) return fail("BEHAVIORAL_DUPLICATE", fields);
   const improved = Object.entries(observation.vector).some(([id, score]) =>
     owns(previous.vector, id) && score - previous.vector[id] >= config.profile.coordGain);
+  const probe = small || ticket.ordinal % 4 === 0;
+  const rescue = config.evaluationPolicy?.promotion === "gain-or-rescue" && observation.correct && !improved;
   stages.minibatch.improved = improved;
-  if (!improved && !small && ticket.ordinal % 4 !== 0) return fail("MINIBATCH_NO_GAIN", fields);
+  stages.minibatch.rescued = rescue;
+  if (!improved && !probe && !rescue) return fail("MINIBATCH_NO_GAIN", fields);
   onProgress?.("validation_start", { cases: e.validation.cases, minibatch: stages.minibatch });
   const paired = statistical(e);
   const { asi: fullASI, instances: fullInstances, ...full } = confirm(ctx, candidate, paired ? control : e.rubric ? parent : null, {
@@ -574,10 +690,20 @@ export function verifyEvaluation(ctx, candidate, bundle, planEpoch, seat) {
   const seed = deterministic ? hash("public-seed", [config.seed, "validation"]) :
     hash("replay-seed", [config.seed, candidate.ticket, planEpoch, seat]);
   const execution = ctx.invoke([candidate], options(ctx, "replay", e.validation, e.validation.cases, seed, {
-    runner: e.verifierRunner, block: deterministic ? "block-0" : `replay-${seat}`, fresh: true,
+    runner: e.verifierRunner, block: deterministic ? "block-0" : `replay-${seat}`, fresh: true, stage: "replay",
   }));
   const observed = execution.results?.[0];
-  const passed = Boolean(observed && floorsPass(observed, config) && (deterministic
+  let evidenceOk = true;
+  if (deterministic && config.evaluationPolicy?.publicGeneration === "shared-prefix-v1") {
+    const valReceiptId = expected.trials?.[0]?.candidate ?? expected.receipts?.at(-1);
+    const valReceipt = valReceiptId ? ctx.store.readReceipt(valReceiptId) : null;
+    const expectedDigest = valReceipt?.results?.[0]?.evidenceDigest ?? null;
+    const observedDigest = observed?.evidenceDigest ?? null;
+    if (expectedDigest !== null || observedDigest !== null) {
+      evidenceOk = expectedDigest !== null && observedDigest === expectedDigest;
+    }
+  }
+  const passed = Boolean(observed && floorsPass(observed, config) && evidenceOk && (deterministic
     ? canonical(observed.vector) === canonical(expected.vector) && canonical(observed.checks) === canonical(expected.checks)
     : auditPanels(ctx, candidate, expected)));
   return { passed, execution: execution.receipt, error: execution.error ?? (passed ? null : "REPLAY_MISMATCH") };

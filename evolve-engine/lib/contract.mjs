@@ -120,6 +120,7 @@ function profile(value, version = 1) {
   const v2Schema = version === 2 ? {
     exploitMaxUnits: positive, exploitMaxPatchBytes: positive, stagnationExploitRounds: positive,
     exploreFraction: q, incumbentAnchor: q, combineCooldown: positive, maxEvalRetries: isNatural,
+    ...(Object.hasOwn(value, "researchMode") ? { researchMode: member(["auto", "on-demand"]) } : {}),
   } : {};
   fields(value, { ...baseSchema, ...v2Schema });
   shape(value.rolePriors, ROLES.join(" "));
@@ -223,12 +224,39 @@ function validateUnit(value) {
   requireThat(value.operations.length && unique(value.operations), "INVALID_OPERATIONS");
 }
 
+function evaluationPolicy(value, evaluationConfig) {
+  fields(value, {
+    version: member([1]),
+    reflectionSeed: member(["round", "case-set"]),
+    parentReuse: member(["cache-only", "exact-plan"]),
+    promotion: member(["coord-gain", "gain-or-rescue"]),
+    publicGeneration: member(["independent-v1", "shared-prefix-v1"]),
+  }, "INVALID_EVALUATION_POLICY");
+  if (value.reflectionSeed === "case-set" || value.publicGeneration === "shared-prefix-v1") {
+    requireThat(evaluationConfig.tier === "deterministic", "INVALID_EVALUATION_POLICY",
+      "Stable case-set seeds and shared-prefix generation require deterministic tier");
+  }
+}
+
+export function publicGenerationFamily(config) {
+  if (config?.evaluationPolicy?.publicGeneration !== "shared-prefix-v1") return null;
+  return hash("public-generation-family-v1", [
+    config.contractHash,
+    config.seed,
+    config.environment,
+    config.evaluation.runner,
+    "shared-prefix-v1",
+  ]);
+}
+
 export function validateConfig(config) {
+  const hasPolicy = isRecord(config) && Object.hasOwn(config, "evaluationPolicy");
   fields(config, { version: member([1, 2]), runId: isId, repo: str, repoHash: isHash,
     mode: member(["evolve", "optimize"]), seed: isHash, goal: str, baseline: isHash,
     inventory: array(str), environment: isHash, interview: array(isRecord), scope: array(isRecord),
     evaluation: isRecord, release: isRecord, limits: isRecord, profile: isRecord,
-    initialArms: array(isRecord), contractHash: isHash });
+    initialArms: array(isRecord), contractHash: isHash,
+    ...(hasPolicy ? { evaluationPolicy: isRecord } : {}) });
   const { contractHash, ...body } = config;
   requireThat(hash("contract", body) === contractHash && config.repoHash === hash("repo", config.repo), "CONTRACT_DRIFT", undefined, 3);
   const gate = ambiguity(config.interview);
@@ -240,6 +268,10 @@ export function validateConfig(config) {
   requireThat(unique(config.scope.map(x => x.id)) && config.scope.every(unit => inventory.includes(unit.path)), "INVALID_SCOPE");
   validateScope(config.scope);
   evaluation(config.evaluation);
+  if (hasPolicy) {
+    requireThat(config.version === 2, "INVALID_EVALUATION_POLICY", "evaluationPolicy requires version 2");
+    evaluationPolicy(config.evaluationPolicy, config.evaluation);
+  }
   fields(config.release, { endpoint: isId, minimumGain: q, floors: map(q), publicTarget: nullable(q), hiddenPlanHash: isHash });
   const ids = new Set(config.evaluation.coords.map(x => x.id));
   requireThat(ids.has(config.release.endpoint) && Object.keys(config.release.floors).every(id => ids.has(id)), "INVALID_RELEASE");
@@ -280,6 +312,7 @@ export function crystallize(input, { repo, baseline, ready, runId }) {
     release: input.release,
     limits: { attempts: defaults.attempts, rounds: defaults.rounds, diffBytes: 96000, ...input.limits },
     profile: { ...defaults.profile, ...input.profile }, initialArms: ready.arms,
+    ...(input.evaluationPolicy !== undefined ? { evaluationPolicy: input.evaluationPolicy } : {}),
   };
   body.evaluation.coords = [...body.evaluation.coords].sort((a, b) => compare(a.id, b.id));
   body.evaluation.invariants = [...body.evaluation.invariants].sort((a, b) => compare(a.id, b.id));
