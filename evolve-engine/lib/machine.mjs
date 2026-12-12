@@ -590,7 +590,12 @@ function selectTransition(store, config, state, tx, { parallel = false } = {}) {
   const remaining = available(config, state);
   const arms = latest(state).arms;
   const natural = stopReason(config, state);
+  const provisionalState = stateWithPendingRefundCeiling(state);
+  const provisionalNatural = stopReason(config, provisionalState);
   if (natural && (!pending || !["DISPATCH_LIMIT", "EVALUATOR_LIMIT"].includes(natural))) {
+    if (!provisionalNatural) {
+      throw new EngineError("BUSY", "Cancelled evaluation job is awaiting budget settlement", 3);
+    }
     return { phase: state.phase, reason: natural, closeRound: true };
   }
   if (!pending && current.filter(ticket => !ticket.repairOf).length >= config.profile.slots) {
@@ -605,6 +610,10 @@ function selectTransition(store, config, state, tx, { parallel = false } = {}) {
       arms.find(arm => arm.role === prior.role && affordable([arm]));
     if (arm) choice = { arm, research: null, pair: null };
     else {
+      // Pass-19 M1: preserve REPAIRABLE and return retryable BUSY when pendingCancelSettlements could fund repair!
+      if (!provisionalNatural && repairFunded(config, provisionalState, pending)) {
+        throw new EngineError("BUSY", "Cancelled evaluation job is awaiting budget settlement before repair", 3);
+      }
       pending.status = "REJECTED";
       pending.reason = "REPAIR_UNAVAILABLE";
     }
@@ -650,8 +659,13 @@ function selectTransition(store, config, state, tx, { parallel = false } = {}) {
       pair: bestPair(store, config, state), affordable, version: config.version, forceExploit,
       inFlightArms, inFlightFamilies, roleCadence });
   }
-  if (!choice) return { phase: state.phase, reason: arms.some(arm => !["research", "combine"].includes(arm.role))
-    ? "UNFUNDED_PATH" : "NO_READY_PROPOSER", closeRound: arms.some(arm => !["research", "combine"].includes(arm.role)) };
+  if (!choice) {
+    const hasProposer = arms.some(arm => !["research", "combine"].includes(arm.role));
+    if (hasProposer && !provisionalNatural && hasFundedPath(config, provisionalState)) {
+      throw new EngineError("BUSY", "Cancelled evaluation job is awaiting budget settlement", 3);
+    }
+    return { phase: state.phase, reason: hasProposer ? "UNFUNDED_PATH" : "NO_READY_PROPOSER", closeRound: hasProposer };
+  }
   const { arm, research, pair } = choice;
   const plan = fundedPlan(config, state, arm, remaining, addNeeds([publicNeed(config), armNeed(arm),
     ...(research ? [armNeed(research)] : [])]));
@@ -2657,6 +2671,7 @@ export function closeRound(store, input) {
     const funded = hasFundedPath(config, state);
     const provisionalCloseState = stateWithPendingRefundCeiling(state);
     const provisionalReason = stopReason(config, provisionalCloseState);
+    const provisionalFunded = hasFundedPath(config, provisionalCloseState);
     for (const ticket of tickets.filter(item => item.status === "REPAIRABLE")) {
       const repairPossible = (!reason && repairFunded(config, state, ticket)) ||
         (!provisionalReason && repairFunded(config, provisionalCloseState, ticket));
@@ -2666,6 +2681,12 @@ export function closeRound(store, input) {
     requireThat(tickets.every(ticket => terminalTicket.has(ticket.status)), "ROUND_UNRESOLVED", undefined, 3);
     const full = tickets.filter(ticket => !ticket.repairOf).length >= config.profile.slots;
     const ready = latest(state).arms.some(arm => !["research", "combine"].includes(arm.role));
+    // Pass-19 M2: defer budget-dependent early closure or premature finalization while pendingCancelSettlements could still fund continuation!
+    const provisionalCanContinue = !provisionalReason && (!ready || provisionalFunded);
+    const wouldStopOnBudget = (Boolean(reason) && !provisionalReason) || (ready && !funded && provisionalFunded);
+    if (wouldStopOnBudget && provisionalCanContinue) {
+      throw new EngineError("ROUND_UNRESOLVED", "Pending cancellation settlement could restore budget headroom", 3);
+    }
     requireThat(full || reason || ready && !funded, "ROUND_HAS_AVAILABLE_SLOTS", undefined, 3);
     if (tickets.length) {
       const prevRoundBest = state.rounds.length
@@ -2715,6 +2736,11 @@ export function closeRound(store, input) {
       state.round++;
     }
     const stop = stopReason(config, state) ?? (ready && !funded ? "UNFUNDED_PATH" : null);
+    const provisionalAfter = stateWithPendingRefundCeiling(state);
+    const provisionalStopAfter = stopReason(config, provisionalAfter) ?? (ready && !hasFundedPath(config, provisionalAfter) ? "UNFUNDED_PATH" : null);
+    if (stop && !provisionalStopAfter) {
+      throw new EngineError("ROUND_UNRESOLVED", "Pending cancellation settlement could restore budget headroom before finalization", 3);
+    }
     if (stop === "SPLIT_GENERATIONS") {
       state.phase = "PAUSED_DEADLOCK";
       state.reason = stop;

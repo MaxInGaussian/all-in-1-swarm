@@ -2040,7 +2040,6 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   };
   const { lease: crReplayLease } = createJobRecord(crRun.store, crReplayPlan, crReplayReqId, crReplayInHash, crCoordKey);
   markJobCancelled(crRun.store, crReplayJobId, "HARD_VETO");
-  releaseJobLease(crRun.store, crReplayJobId, crReplayLease);
   const crRemainingBefore = crCfg.limits.evalCalls - crState0.usage.evalCalls;
   crState0.usage.evalCalls += crRemainingBefore;
   crState0.pendingCancelSettlements = {
@@ -2053,6 +2052,13 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   };
   crState0.rev++;
   fs.writeFileSync(crRun.store.file("state.json"), canonical(crState0));
+  // Pass-19 M2: while cancelled replay worker still holds a live lease (NO repairable ticket in round),
+  // closeRound() MUST defer with ROUND_UNRESOLVED instead of prematurely freezing the finalist on provisional EVALUATOR_LIMIT!
+  assert.throws(() => closeRound(crRun.store, { requestId: "req-close-round-live-lease" }), { code: "ROUND_UNRESOLVED" });
+  assert.equal(crRun.store.state().phase, "ACTIVE", "live pending settlement must prevent premature freeze in closeRound");
+  assert.equal(crRun.store.state().round, 0, "deferred closeRound must not advance round");
+  // Once cancelled worker releases its lease, closeRound() reconciles the refund and stays ACTIVE!
+  releaseJobLease(crRun.store, crReplayJobId, crReplayLease);
   const crOut = closeRound(crRun.store, { requestId: "req-close-round-reconcile" });
   assert.equal(crOut.phase, "ACTIVE", "closeRound must reconcile pendingCancelSettlements before stopReason/hasFundedPath so it does not prematurely freeze");
   assert.equal(crRun.store.state().pendingCancelSettlements, undefined);
@@ -2149,8 +2155,12 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   const vVoteRes = vetoRun.vote(vVer0, "VETO", veto(vVer0.replay));
   assert.equal(vVoteRes.status, "REPAIRABLE", "hard veto with pending replay settlement must preserve REPAIRABLE");
   assert.ok(vetoRun.store.state().pendingCancelSettlements?.[vRep1JobId]);
-  // While Seat 1 replay worker still holds its live lease, closeRound MUST NOT drop REPAIRABLE!
+  // While Seat 1 replay worker still holds its live lease:
+  // (a) closeRound MUST NOT drop REPAIRABLE (throws ROUND_UNRESOLVED), and
+  // (b) Pass-19 M1: select/select-batch MUST NOT flip REPAIRABLE to REJECTED/REPAIR_UNAVAILABLE (throws BUSY)!
   assert.throws(() => closeRound(vetoRun.store, { requestId: "req-veto-close-early" }), { code: "ROUND_UNRESOLVED" });
+  assert.throws(() => selectTicket(vetoRun.store, { requestId: "req-veto-select-early" }), { code: "BUSY" });
+  assert.equal(vetoRun.store.state().tickets[vSub.ticket].status, "REPAIRABLE", "select before lease release must preserve REPAIRABLE");
   // Once Seat 1 replay worker cancels pre-spawn (0 ops) and releases its lease, selectTicket reconciles & dispatches the repair!
   releaseJobLease(vetoRun.store, vRep1JobId, vRep1Lease);
   const vRepairSel = vetoRun.select();
