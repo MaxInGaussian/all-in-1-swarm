@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
 import {fixture,proposer,reviewer} from "./fixtures.mjs";
-import {exportReport,init,planInit,requestResearch,resume,submit,vote} from "../lib/machine.mjs";
+import {exportReport,init,planInit,requestResearch,resume,stop,submit,vote} from "../lib/machine.mjs";
 import {signDispatch} from "../lib/verify.mjs";
 import {workerBrief} from "../lib/brief.mjs";
 import {example} from "../lib/init-spec.mjs";
@@ -274,6 +274,14 @@ test("verification guidance follows the current seat, replay, panel loss and rec
     }
     return status;
   }
+  check("verify-eval",/Seat 0 .*run verify-eval/,/run vote/);
+  stop(f.store,f.request());
+  const stopped=check("resume",/Run stopped .*run resume/,/run (verify-eval|vote)/);
+  assert.equal(stopped.phase,"STOPPED");
+  assert.deepEqual(stopped.verification,{action:"resume",reason:"run-stopped",seat:null});
+  assert.deepEqual(JSON.parse(invoke(f,"report","--json").data).ticketSummary[0].verification,stopped.verification);
+  assert.deepEqual(JSON.parse(invoke(f,"explain","C1","--json").data).verification,stopped.verification);
+  resume(f.store,{...f.request(),preflight:f.preflight});
   check("verify-eval",/Seat 0 .*run verify-eval/,/run vote/);
   const replay=f.verify(x);
   check("vote",/Seat 0 .*run vote/,/run verify-eval/);

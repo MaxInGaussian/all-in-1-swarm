@@ -20,4 +20,4 @@ Integrates your local OpenAI Codex CLI (authenticated via `codex login` / ChatGP
 
 ### Session identity
 
-A generic login message cannot identify a keychain account. If the bridge cannot bind a thread to a stable account ID or explicit API credential, the run can finish with `resumable: false`. Start a new run in that case. OAuth tokens may rotate under the same verified account.
+ChatGPT replies require a stable account ID. A generic login message or an ambient `OPENAI_API_KEY` cannot identify a keychain account. For API-key login, the local Codex authentication record must explicitly select key authentication and contain the credential. If identity is unavailable, a run can finish with `resumable: false`. Start a new run in that case. OAuth tokens may rotate under the same verified account.

@@ -295,11 +295,15 @@ export async function diagnose(home) {
         validateParents(home,module);
         const {loadConfig}=await import(pathToFileURL(module).href);
         const effective=loadConfig({homeDir:home,env:{...defaults,...process.env},requireAllowlist:false});
+        const missing=[];
         for(const [key,value] of [[feishuPins[0],effective.agyBin],[feishuPins[1],effective.larkBin]]) {
-          if(value===pins[key] && defaults[key]===value) continue;
+          // An unconfigured optional bridge may keep its bare fallback names.
+          if(!effective.allowedOpenIds.length && value===pins[key] && defaults[key]===value) continue;
           if(!usablePin(path.isAbsolute(value) ? value : resolveTool(value)))
-            throw Error("Broken "+key.replace("FEISHU_DEFAULT_","")+" "+value+" in Feishu configuration");
+            missing.push(key.replace("FEISHU_DEFAULT_","")+"="+value);
         }
+        if(missing.length) throw Error("Missing Feishu executables "+missing.join(", ")+
+          ". Install them on PATH or set absolute executable paths in "+effective.envFile+".");
       }
       console.log(name,"ok");
     } catch(error) {console.error(name,error.message,"Run all-in-1-swarm refresh-binaries for stale paths or reinstall for missing modules.");process.exitCode=1;}

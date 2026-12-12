@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mean, runMatched, pairedGate, scenarios, reference } from "./matched.mjs";
 import { simulate, variants, pairedJudge, limits } from "./ablation.mjs";
 import {
   admit, classifyAdmissionRoute, eligiblePairs, emptyArchive, endpointIncumbent, parentProbabilities,
@@ -312,53 +313,6 @@ test("noisy observed sign decisions have measurable errors and exact futility ne
   assert.ok(splitDisagreements>0);
 });
 
-function mean(rows,key="utility") {
-  return rows.reduce((sum,row)=>sum+row[key],0)/rows.length;
-}
-
-function runMatched(axis,options,names,seeds=200,offset=0) {
-  const samples={};
-  for(const name of names) {
-    const family=["challenger","specialist"].includes(name) ? name : "openai";
-    const variant=name==="twoFidelity" ? "fidelity" : ["noCritic","twoFamily"].includes(name) ? "full" : family==="openai" ? name : "self";
-    samples[name]=Array.from({length:seeds},(_,seed)=>{
-      const result=simulate(variant,axis,seed+offset,{...options,family,critique:name!=="noCritic",includeSpecialist:!["twoFamily","twoFidelity"].includes(name)});
-      assert.ok(result[axis]<=limits[axis],name+" exceeds "+axis);
-      assert.ok(Object.values(result).every(Number.isFinite));
-      assert.equal(result.duplicateCalls,0);
-      const cap=modeDefaults(options.mode ?? "evolve",variant==="v2"?2:3);
-      assert.ok(result.rounds<=cap.rounds && result.attempts<=cap.attempts);
-      assert.ok(result.attempts<=result.rounds*cap.profile.slots);
-      assert.equal(result.money,result.dispatchMoney+result.verifierMoney+result.calls*(options.callCost ?? 1/16));
-      assert.equal(result.time,result.dispatchMs/1000+result.verifierMoney+result.calls*(options.callTime ?? 1/8));
-      assert.equal(result.votes,result.verified*2);
-      assert.equal(result.verifierMoney,result.votes*.125);
-      if(options.mode==="optimize") assert.equal(result.merges,result.escapes);
-      return result;
-    });
-  }
-  return samples;
-}
-
-// One-sided paired non-inferiority check at the workload's declared
-// minimum meaningful difference (one percentage point). Preserve seed
-// alignment, including ties, instead of treating the arms as independent.
-function pairedGate(a,b,label) {
-  assert.equal(a.length,b.length);
-  const differences=a.map((row,i)=>row.utility-b[i].utility);
-  const n=differences.length;
-  const gain=differences.reduce((s,x)=>s+x,0)/n;
-  const se=Math.sqrt(differences.reduce((s,x)=>s+(x-gain)**2,0)/(n*(n-1)));
-  const lower=gain-1.645*se;
-  assert.ok(lower>=-.01,label+" paired lower bound "+lower);
-  return {gain,se,lower};
-}
-
-const reference=["self","challenger","specialist","independent","sequential"];
-const scenarios=[
-  ...["money","time","calls"].flatMap(axis=>["evolve","optimize"].map(mode=>({axis,mode}))),
-  {axis:"time",mode:"evolve",free:true},
-];
 for (const {axis,mode,free} of scenarios) {
   test("production scheduler matched "+mode+" "+axis+(free?" with free evaluation":""),t=>{
     const options=free ? {mode,callTime:0,callCost:0} : {mode};
@@ -402,24 +356,6 @@ for (const {axis,mode,free} of scenarios) {
     assert.ok(vsNoCritic>=-tolerance,"critique regression "+vsNoCritic);
     if(!free) assert.ok(mean(samples.full,"critiques")>0);
     t.diagnostic(JSON.stringify({axis,mode,free:!!free,means,comparisons}));
-  });
-}
-
-for(const {axis,mode,free} of scenarios) {
-  test("unannotated production roster "+mode+" "+axis+(free?" free":""),t=>{
-    const options={mode,focusMetric:false,...(free?{callTime:0,callCost:0}:{})};
-    for(const offset of [400,800,1200]) {
-      const rows=runMatched(axis,options,["full","twoFamily"],400,offset);
-      const paired=pairedGate(rows.full,rows.twoFamily,"unannotated "+offset);
-      const work=mean(rows.full,"specialistJobs");
-      assert.ok(work>0,"backup roster was never exercised");
-      assert.ok(paired.gain>=-.005,"unannotated specialist dilution "+paired.gain);
-      const adverse=runMatched(axis,{...options,specialistFamily:"flex-1",reverseRoster:true,discount:1},["full"],400,offset);
-      const perturbed=pairedGate(adverse.full,rows.twoFamily,"reordered roster "+offset);
-      assert.ok(perturbed.gain>=-.005,"reordered roster dilution "+perturbed.gain);
-      assert.ok(mean(adverse.full,"specialistJobs")>0);
-      t.diagnostic(JSON.stringify({offset,work,...paired,perturbed}));
-    }
   });
 }
 
@@ -468,4 +404,17 @@ test("a crossover competes for normal slots and requires a registered integrator
     break;
   }
   assert.ok(exercised);
+});
+
+test("overlap has no invented union and copying a measured union earns zero integration",()=>{
+  let overlaps=0,measured=0;
+  for(let seed=0;seed<100;seed++) {
+    const row=simulate("full","money",seed,{critique:false});
+    assert.equal(row.unions+row.overlaps,row.merges);
+    assert.ok(row.attributions<=row.unions);
+    assert.equal(row.integration,0);
+    measured+=row.attributions;
+    overlaps+=row.overlaps;
+  }
+  assert.ok(overlaps>0 && measured>0);
 });

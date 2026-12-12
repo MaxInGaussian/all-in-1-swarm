@@ -4,7 +4,7 @@ import { authenticateDispatch, issueReview, researchCard, selectPanel, validateV
 import { replayPassed } from "./evaluate.mjs";
 import { relativeReward } from "./bandit.mjs";
 import { shapley } from "./crossover.mjs";
-import { checkLedger } from "./accounting.mjs";
+import { checkLedger, reconcileReviewBudget } from "./accounting.mjs";
 
 // The MAC also binds cancellations, reservation changes and interrupted
 // evaluator charges, for which there is no completed worker response.
@@ -15,7 +15,7 @@ export function stateMac(key, state) {
 
 // Unversioned authenticated snapshots came from two different v3 writers.
 // Only the earlier one predates explicit readiness attestations.
-export const POLICY_REVISION=4;
+export const POLICY_REVISION=5;
 function rewardRevision(state) {
   return state.policyRevision ?? (state.readiness[0].arms.every(a=>a.state===undefined) ? 1 : 2);
 }
@@ -24,12 +24,34 @@ function rewardRevision(state) {
 // accounting and revision-specific rewards have passed verification.
 export function migratePolicy(store,config,state) {
   if(config.version!==3 || state.policyRevision===POLICY_REVISION) return;
-  state.previousPolicyRevision=rewardRevision(state);
+  const source=rewardRevision(state);
+  const history=state.policyHistory ?? [state.previousPolicyRevision].filter(Number.isInteger);
+  state.policyHistory=[...history,source];
+  state.previousPolicyRevision=source;
   state.policyRevision=POLICY_REVISION;
-  // Previous writers mixed paired and unpaired observations. Do not
-  // seed the next trust region or forecast with incompatible gains.
-  if(state.previousPolicyRevision<3) delete state.trust;
-  state.calibration=[];
+  // A revision-4 writer could already have truncated the original hop.
+  // Discard mixed estimates when their provenance is incomplete.
+  const resetTrust=state.policyHistory.some(rev=>rev<3) ||
+    (source===4 && history.includes(3));
+  if(resetTrust) delete state.trust;
+  if(source<4) {
+    state.calibration=[];
+    recoverReviewOperations(store,state);
+    reconcileReviewBudget(config,state);
+  }
+  for(const ticket of Object.values(state.tickets)) {
+    if(resetTrust) delete ticket.observedGain;
+    if(source<4) ticket.calibration=[];
+    if(source===1 && (ticket.status==="SELECTED" || ticket.status==="CRITIQUING"))
+      ticket.requiresPreflight=true;
+  }
+  for(const x of Object.values(state.history)) if(x.ticket && state.tickets[x.ticket])
+    x.ordinal=state.tickets[x.ticket].ordinal;
+  checkLedger(config,state);
+  deriveRewards(config,state,true);
+}
+
+function recoverReviewOperations(store,state) {
   // Old writers cached each dispatched brief by request ID. Those
   // authenticated result hashes retain the original reviewer and retry
   // even when the ticket now references a replacement panel.
@@ -59,23 +81,18 @@ export function migratePolicy(store,config,state) {
       }
     }
   }
-  for(const ticket of Object.values(state.tickets)) {
-    if(state.previousPolicyRevision<3) delete ticket.observedGain;
-    ticket.calibration=[];
-    if(state.previousPolicyRevision===1 && (ticket.status==="SELECTED" || ticket.status==="CRITIQUING"))
-      ticket.requiresPreflight=true;
-  }
-  for(const x of Object.values(state.history)) if(x.ticket && state.tickets[x.ticket])
-    x.ordinal=state.tickets[x.ticket].ordinal;
-  checkLedger(config,state);
-  deriveRewards(config,state,true);
 }
 
 export function deriveRewards(config,state,settle=false) {
   const revision=rewardRevision(state);
   const rewards=new Map();
   const attributions=new Map();
-  const proposer=t=>state.dispatches.findLast(d=>d.ticket===t.id && d.arm===t.arm);
+  const proposer=t=>{
+    const own=d=>d.ticket===t.id && d.arm===t.arm;
+    // A superseded draft lost at the original proposal, even if its
+    // speculative revision had already been handed off.
+    return t.duplicateDraft ? state.dispatches.find(own) : state.dispatches.findLast(own);
+  };
   for (const t of Object.values(state.tickets)) {
     const worker=proposer(t);
     if (!worker?.proof || worker.status==="infra") continue;
@@ -171,7 +188,7 @@ function checkAdmissions(state) {
 export function auditState(store,config,state,key) {
   requireThat(state.schema_version===3 && config.schema_version===3,"SCHEMA_DRIFT",undefined,3);
   requireThat(state.authentication,"MISSING_AUDIT_EVIDENCE","No authenticated v3 snapshot. Preserve this run for inspection and start a new run.",3);
-  requireThat([undefined,3,POLICY_REVISION].includes(state.policyRevision),"UNKNOWN_POLICY_REVISION",undefined,3);
+  requireThat([undefined,3,4,POLICY_REVISION].includes(state.policyRevision),"UNKNOWN_POLICY_REVISION",undefined,3);
   let usage=zeroBudget();
   const charge=amount=>{ usage=budgetAdd(usage,amount); };
   const workerCost=d=>charge({dispatches:1,money:d.money,activeMs:d.ms});
@@ -208,7 +225,7 @@ export function auditState(store,config,state,key) {
     requireThat(replay?.passed && ["ticket","bundle","planEpoch","seat"].every(k=>vote[k]===replay[k] && vote[k]===response[k]) &&
       response.receipt===vote.receipt && decision.verdict===vote.verdict && canonical(decision.findings)===canonical(vote.findings),
       "VOTE_DRIFT",undefined,3);
-    if(state.policyRevision===POLICY_REVISION || state.reviewOperations) {
+    if(state.policyRevision>=4 || state.reviewOperations) {
       const op=state.reviewOperations?.[operation];
       requireThat(op?.status==="settled" && op.principal===vote.principal && op.receipt===vote.receipt,"REVIEW_DRIFT",undefined,3);
       settled.add(operation);

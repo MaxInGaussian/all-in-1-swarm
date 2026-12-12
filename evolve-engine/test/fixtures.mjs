@@ -65,6 +65,9 @@ const rows = workspaces.map(root => {
   const observation = { combined_score: score, correct, checks: { schema: true },
     metrics: purpose==="reflection" && alpha.includes("omit-quality") ? {} : { quality }, instance_scores: Object.fromEntries(cases.map(id => [id, score])),
     asi_trace: purpose === "reflection" ? [{ unit: "alpha", diagnosticCode: "trace", suggestedAction: "Recheck the public score" }] : [] };
+  if (purpose==="validation" && alpha.includes("partial-instances")) {
+    observation.instance_scores=block==="block-0" ? {"public-one":score} : {"public-two":score+1};
+  }
   return { score, observation };
 });
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({

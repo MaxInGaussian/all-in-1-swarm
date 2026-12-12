@@ -22,8 +22,17 @@ export function trustUpdate(radius,observed,predicted,maximum,minimum=1) {
 // speculative sibling finishes later. Break ties by experimental ordinal.
 export function recordTrust(state,ticket,config,observedGain) {
   ticket.observedGain=observedGain;
-  const steps=Object.values(state.tickets).filter(t=>t.round===ticket.round &&
-    t.editBudget && Number.isSafeInteger(t.observedGain)).sort((a,b)=>a.ordinal-b.ordinal);
+  recomputeTrust(state,config);
+}
+
+export function recomputeTrust(state,config) {
+  const observed=Object.values(state.tickets).filter(t=>t.editBudget && Number.isSafeInteger(t.observedGain))
+    .sort((a,b)=>a.ordinal-b.ordinal);
+  if(!observed.length) {
+    delete state.trust;
+    return;
+  }
+  const steps=observed.filter(t=>t.round===observed.at(-1).round);
   const best=steps.reduce((a,b)=>b.observedGain>a.observedGain ? b : a);
   state.trust=trustUpdate(steps[0].editBudget.maxPatchBytes,best.observedGain,
     best.predictedGain,config.limits.diffBytes,Math.ceil(config.profile.exploitMaxPatchBytes/8));
@@ -74,7 +83,7 @@ export function specialization(state,outcomes,incumbent,config,arm) {
   const prior=arm.focusMetric==="bottleneck" ? weakest : arm.focusMetric;
   // Only observations of this arm can disprove its declared specialty.
   if(mass.has(prior)) mass.set(prior,2*discount**outcomes.length);
-  let wins=0, trials=0, measured=0;
+  let wins=0, trials=0, measured=0, hits=0, misses=0, independent=0;
   for(const d of outcomes) {
     const t=state.tickets[d.ticket],x=state.history[t.artifact],p=state.history[t.parents[0]];
     const w=weight(t,d.ordinal);
@@ -84,15 +93,27 @@ export function specialization(state,outcomes,incumbent,config,arm) {
     if(!metrics.every(k=>Number.isInteger(x.vector[k]) && Number.isInteger(p.vector[k]))) continue;
     measured++;
     const changes=metrics.map(k=>Math.abs(x.vector[k]-p.vector[k]));
+    // A single edited unit aligned with a metric is direct scope
+    // evidence. Otherwise infer the dominant movement from the vector.
+    const units=x.parentUnits ?? x.units;
+    const largest=Math.max(...changes);
+    const moved=units?.length===1 && mass.has(units[0]) ? units[0] :
+      largest>=config.profile.coordGain ? metrics[changes.indexOf(largest)] : null;
+    if(moved && moved===weakest) {
+      hits+=w;
+      // Independent evidence of specialization: the arm targeted this
+      // dimension even when another dimension was the bottleneck.
+      if(metrics.some(k=>p.vector[k]<p.vector[moved])) independent+=w;
+    } else if(moved) misses+=w;
     const total=changes.reduce((a,b)=>a+b,0);
-    if(total<config.profile.coordGain) continue;
+    if(!total) continue;
     metrics.forEach((k,i)=>mass.set(k,mass.get(k)+w*changes[i]/total));
   }
   const count=[...mass.values()].reduce((s,v)=>s+v,0);
   const mean=metrics.reduce((s,k)=>s+incumbent.vector[k],0)/Math.max(1,metrics.length);
   const value=metrics.reduce((s,k)=>s+mass.get(k)*(mean-incumbent.vector[k])/1e6,0)/(3*(1+count));
   const best=metrics.toSorted((a,b)=>mass.get(b)-mass.get(a))[0];
-  return {value,measured,focus:count && mass.get(best)>.6*count ? best : null,
+  return {value,measured,hits,misses,independent,focus:count && mass.get(best)>.6*count ? best : null,
     proven:wins>=.2 && wins/(1+trials)>.05};
 }
 
@@ -111,9 +132,6 @@ export function schedule(config,state,arms,count,plan,feasible,pair=null,{adapti
   const incumbent=endpointIncumbent(state.archive,state.history,config);
   // Apply resource costs after mixing transfer and local estimates so
   // switching estimators cannot discount the cost of the same dispatch.
-  // Canonicalize the sampling order independently of roster arrival.
-  // A seeded permutation balances indistinguishable cold arms over runs.
-  arms=arms.map(arm=>({arm,rank:draw(seed,"pilot",arm.id)})).sort((a,b)=>a.rank-b.rank).map(x=>x.arm);
   const scores=indices(arms,state.dispatches,ordinal,{...p,latencyPenalty:0,costPenalty:0});
   const costs=indices(arms,state.dispatches,ordinal,p);
   const islands=[];
@@ -143,6 +161,20 @@ export function schedule(config,state,arms,count,plan,feasible,pair=null,{adapti
     const evidence=adaptive ? specialization(state,outcomes,incumbent,config,arm) : {value:0};
     const focus=evidence.value;
     const residual=residualValue(state,outcomes,incumbent,config);
+    // Integration consumes an ordinary slot. Compare the parents' measured
+    // envelope to the incumbent, discounting conflicting edits which have
+    // no independently testable union.
+    let combination=.008;
+    if(combine && adaptive) {
+      const parents=pair.parents.map(id=>state.history[id]);
+      const upside=config.evaluation.coords.map(({id})=>
+        (Math.max(...parents.map(x=>x.vector[id]))-incumbent.vector[id])/1e6);
+      const margin=Math.max(0,...upside);
+      combination=margin+Math.min(0,...upside)-(pair.level===3 ? .15 : 0);
+      // With no material headroom, budget for a rejected proposal.
+      // Optimize also protects its scarce escape slots from unmeasurable unions.
+      if(margin<=p.practicalGain/1e6 || (optimize && pair.level===3)) combination-=.25;
+    }
     for(let i=0;i<Math.min(count,4);i++) {
       const island=islands[i];
       const isEscape=escape && arm.role!=="reflective_diff";
@@ -157,11 +189,9 @@ export function schedule(config,state,arms,count,plan,feasible,pair=null,{adapti
       // Transfer gains only to the extent that their target still has headroom.
       const transfer=adaptive && !combine;
       const expected=transfer ? .3*index+.7*(residual-.125)-lag+uncertainty : index;
-      // Quote noise below one utility mill should not decide a cold pilot.
-      const penalty=(scores[arm.id]-costs[arm.id])/1e6;
-      const cost=past.length ? penalty : Math.round(penalty*1000)/1000;
+      const cost=(scores[arm.id]-costs[arm.id])/1e6;
       const utility=expected + focus - cost - .04*(1-availability) - .002*past.filter(d=>d.status==="pending").length+
-        (explore && preferred===arm.role ? .008 : 0)+(combine?.008:0);
+        (explore && preferred===arm.role ? .008 : 0)+(combine?combination:0);
       actions.push({arm,evidence,model:arm.model,role:arm.role,effort:arm.effort,fidelity:"F2",budget:budget.need,
         units:parent.units,utility,uncertainty:transfer ? uncertainty : 0,family:arm.family,...estimate(arm,target),attempts:outcomes.length,marginal,
         failure:state.tickets[past.at(-1)?.ticket]?.reason, island,parent:parent.artifact,target,
@@ -176,21 +206,42 @@ export function schedule(config,state,arms,count,plan,feasible,pair=null,{adapti
       .sort((a,b)=>incumbent.vector[a.id]-incumbent.vector[b.id]);
     const weakest=metrics[0]?.id;
     const ordinary=[...new Set(actions.filter(a=>!a.pair).map(a=>a.arm))];
-    const priority=a=>p.rolePriors[a.role]-1000*Math.round((p.costPenalty*a.estimateMoney/p.moneyScale+
-      p.latencyPenalty*a.estimateMs/p.latencyScaleMs)/1000);
+    const priority=a=>p.rolePriors[a.role];
     const core=ordinary.filter(a=>a.focusMetric!=="bottleneck").sort((a,b)=>
       Number(!!b.focusMetric)-Number(!!a.focusMetric) || priority(b)-priority(a))
       .slice(0,Math.max(p.slots,metrics.length));
-    // Never exclude a tied, unannotated arm by its position at the cut.
-    const tied=ordinary.filter(a=>!a.focusMetric && core.some(b=>!b.focusMetric && priority(a)===priority(b)));
-    if(tied.length>=2 && metrics.length>1 && optimize) for(const a of actions.filter(a=>tied.includes(a.arm))) {
-      // An unknown local worker gets one pilot opportunity (worth at
-      // most one rejection). Prefer verified responders for exploitation,
-      // allowing measured bottleneck coverage to outweigh weak evidence.
-      const {focus}=a.evidence;
-      const pressure=focus===weakest ? (1-incumbent.vector[focus]/1e6) : 0;
-      a.utility+= a.attempts===0 ? .25 : pressure*.5;
-      if(a.attempts && !a.evidence.proven) a.utility-=.2;
+    const tied=ordinary.filter(a=>!a.focusMetric && core.some(b=>!b.focusMetric && b.role===a.role));
+    // Pilot each funded alternative before spending a second slot on
+    // the same unknown model. Keep prices continuous in the utility.
+    const pilotRoster=optimize && metrics.length>1 && tied.length>p.slots;
+    if(pilotRoster) for(const a of actions.filter(a=>tied.includes(a.arm))) {
+      const {hits,misses,independent}=a.evidence;
+      if(!a.attempts) {
+        // One rejection's worth of exploration. The joint objective
+        // cancels this bonus and charges the same opportunity cost if
+        // the batch repeats a pilot before observing its first result.
+        const opportunity=.25;
+        const pilot=opportunity+.01*draw(seed,"pilot",a.arm.id);
+        a.utility+=pilot;
+        a.uncertainty+=pilot+opportunity;
+        continue;
+      }
+      // Route a demonstrated specialist back to its measured bottleneck.
+      // This steers edits only. Paired validation still uses the endpoint.
+      if(hits>misses) {
+        a.target=weakest;
+        // Consistent single-coordinate edits are stronger evidence
+        // than a plurality of edits across several coordinates.
+        a.utility+=misses ? .15 : .30;
+        Object.assign(a,estimate(a.arm,a.target));
+      }
+      a.utility+=.14*Math.min(1,independent*2)-.10*Math.min(1,2*Math.min(hits,misses));
+    }
+    if(optimize) for(const a of actions) {
+      if(weakest && a.arm.focusMetric===weakest && a.evidence.focus===weakest) {
+        a.target=weakest;
+        Object.assign(a,estimate(a.arm,a.target));
+      }
     }
     const main=actions.filter(a=>core.includes(a.arm));
     const focused=main.filter(a=>a.evidence.focus===weakest);
@@ -206,7 +257,8 @@ export function schedule(config,state,arms,count,plan,feasible,pair=null,{adapti
       // A backup can establish its own specialty. A lone historical win
       // cannot displace current coverage indefinitely.
       if(tied.includes(a.arm)) continue;
-      a.blocked=!(uncovered && (a.attempts===0 || a.evidence.proven));
+      const stale=!optimize || main.every(x=>!x.evidence.proven);
+      a.blocked=!(stale && uncovered && (a.attempts===0 || a.evidence.proven));
     }
   }
   const strongest=actions.filter(a=>!a.blocked).toSorted((a,b)=>b.utility-a.utility)[0]?.model;

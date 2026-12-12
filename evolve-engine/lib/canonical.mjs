@@ -111,7 +111,7 @@ export function parseJSON(input, { decimals = false, spans = false } = {}) {
       if (!token) fail();
       pos += token.length;
       type = token === "null" ? "null" : /^[tf]/.test(token) ? "boolean" : "number";
-      if (type === "number" && !decimals) requireThat(/^-?(?:0|[1-9]\d*)$/.test(token),"UNSAFE_NUMBER");
+      if (type === "number" && !decimals) requireThat(/^(?:0|-?[1-9]\d*)$/.test(token),"UNSAFE_NUMBER");
       value = type !== "number" ? JSON.parse(token) : decimals ? new Decimal(token) : Number(token);
       if (!decimals && type === "number") requireThat(Number.isSafeInteger(value), "UNSAFE_NUMBER");
     }

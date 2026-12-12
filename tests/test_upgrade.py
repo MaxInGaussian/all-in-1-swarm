@@ -16,6 +16,7 @@ class Upgrade(unittest.TestCase):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.home = Path(root.name)
+        self.codex_home = self.home / ".codex"
         self.log = self.home / "log"
         self.vendor = self.home / "codex"
         self.vendor.write_text("""#!/usr/bin/env node
@@ -36,7 +37,9 @@ else if(args.includes("exec")){
         envfile = self.home / "coding.env"
         envfile.write_text("GLM_API_KEY=fixture\nCLAUDE_OAUTH_ENABLED=false\nGROK_OAUTH_ENABLED=false\n"
                            "CURSOR_OAUTH_ENABLED=false\nDEVIN_OAUTH_ENABLED=false\n")
-        self.env = dict(HOME=str(self.home), LOG=str(self.log), CLAUDE_BIN=str(self.vendor),
+        # Allowlist the subprocess environment. Neither login files nor
+        # API credentials from the machine running the suite are fixtures.
+        self.env = dict(HOME=str(self.home), CODEX_HOME=str(self.codex_home), LOG=str(self.log), CLAUDE_BIN=str(self.vendor),
                         PATH=str(self.home)+os.pathsep+os.environ["PATH"], CODING_BRIDGE_ENV=str(envfile),
                         CODING_BRIDGE_CACHE=str(self.home / "cache"))
         self.input = dict(prompt="task", cwd=str(self.home))
@@ -65,8 +68,23 @@ else if(args.includes("exec")){
             for kind in ["EMPTY", "MALFORMED"]:
                 self.assertFalse(self.invoke(name, "run", args, **{kind: "1"})["ok"])
 
+    def bind_codex_account(self):
+        auth=self.codex_home/"auth.json"
+        auth.parent.mkdir(exist_ok=True)
+        auth.write_text(json.dumps({"auth_mode":"chatgpt","tokens":{"account_id":"fixture-account"}}))
+
+    def test_codex_explicit_key_auth_is_local_to_the_fixture(self):
+        self.codex_home.mkdir()
+        auth=self.codex_home/"auth.json"
+        auth.write_text(json.dumps({"auth_mode":"apikey","OPENAI_API_KEY":"fixture-key"}))
+        self.assertTrue(self.invoke("codex","run",self.input)["ok"])
+        reply=dict(self.input,thread_id="thread-1")
+        self.assertTrue(self.invoke("codex","reply",reply)["ok"])
+        auth.write_text(json.dumps({"auth_mode":"apikey","OPENAI_API_KEY":"different-key"}))
+        self.assertIn("SESSION_MISMATCH",self.invoke("codex","reply",reply)["error"])
+
     def test_codex_catalog_fast_and_bound_reply(self):
-        self.env["OPENAI_API_KEY"]="fixture-principal"
+        self.bind_codex_account()
         args = dict(self.input, model="m", speed="fast", sandbox="read-only", reasoning_effort="persistent")
         self.assertTrue(self.invoke("codex", "run", args)["ok"])
         reply = dict(self.input, thread_id="thread-1")
@@ -210,10 +228,10 @@ else if (args[0]==='--version')"""))
         self.assertEqual(self.log.read_text().count('"auth"'),3)  # one per status, run and reply
         config.write_text(config.read_text()+"CLAUDE_OAUTH_MODEL=changed\n")
         self.assertIn("MISMATCH",self.invoke("coding","reply",reply)["error"])
-        self.env["OPENAI_API_KEY"]="fixture-principal"
+        self.bind_codex_account()
         self.assertTrue(self.invoke("codex","run",self.input)["ok"])
-        (self.home/".codex").mkdir(exist_ok=True)
-        (self.home/".codex/config.toml").write_text('model = "changed"\n')
+        self.codex_home.mkdir(exist_ok=True)
+        (self.codex_home/"config.toml").write_text('model = "changed"\n')
         self.assertIn("MISMATCH",self.invoke("codex","reply",dict(self.input,thread_id="thread-1"))["error"])
 
     def test_standard_default_and_read_only_dry_review(self):
@@ -278,7 +296,7 @@ else if (args[0]==='--version')"""))
         migrated=base/"state/evolve"/project/"run"
         self.assertEqual((migrated/"data").read_text(),"retained")
         script='import {Store} from "./evolve-engine/lib/store.mjs"; console.log(new Store(process.argv[1]).workerDirectory())'
-        got=subprocess.check_output(["node","--input-type=module","-e",script,str(migrated)],cwd=ROOT,text=True)
+        got=subprocess.check_output(["node","--input-type=module","-e",script,str(migrated)],cwd=ROOT,env=self.env,text=True)
         self.assertEqual(Path(got.strip()),work.resolve())
         admin=bin_dir/"all-in-1-swarm"
         subprocess.run([admin,"--help"],env=env,capture_output=True,check=True)
@@ -360,8 +378,8 @@ else if (args[0]==='--version')"""))
     def test_catalog_identity_speed_unpinned_default_and_dry_run(self):
         self.vendor.write_text(self.vendor.read_text().replace("is_default:true","is_default:false")
                               .replace(',{id:"standard"}',''))
-        (self.home/".codex").mkdir()
-        (self.home/".codex/config.toml").write_text('service_tier = "priority"\n')
+        self.codex_home.mkdir()
+        (self.codex_home/"config.toml").write_text('service_tier = "priority"\n')
         args=dict(self.input,speed="standard",dry_run=True)
         for _ in range(2):
             argv=self.invoke("codex","run",args)["args"]
@@ -454,7 +472,7 @@ global.fetch=async url=>{
         self.assertTrue(self.invoke("coding","run",args,**change)["ok"])
 
     def test_codex_session_is_bound_to_effective_login(self):
-        auth=self.home/".codex/auth.json"
+        auth=self.codex_home/"auth.json"
         auth.parent.mkdir()
         def write(account,token):
             auth.write_text(json.dumps({"tokens":{"account_id":account,"access_token":token}}))
@@ -544,6 +562,70 @@ else if (args[0]==='--version')"""))
         denied=self.invoke("codex","reply",dict(self.input,thread_id="thread-1"),ACCOUNT="two")
         self.assertFalse(denied["ok"])
         self.assertNotIn('"resume"',self.log.read_text())
+
+    def test_ambient_key_cannot_bind_an_unidentified_chatgpt_thread(self):
+        self.vendor.write_text(self.vendor.read_text().replace("not logged in","Logged in using ChatGPT"))
+        self.env["OPENAI_API_KEY"]="constant-ambient-key"
+        auth=self.codex_home/"auth.json"
+        auth.parent.mkdir()
+        for mode in [None,"chatgpt"]:
+            with self.subTest(mode=mode):
+                if mode:
+                    auth.write_text(json.dumps({"auth_mode":mode,"tokens":{"access_token":"first"},
+                                                "OPENAI_API_KEY":"constant-ambient-key"}))
+                result=self.invoke("codex","run",self.input,ACCOUNT="first")
+                self.assertTrue(result["ok"])
+                self.assertFalse(result["resumable"])
+                if mode:
+                    auth.write_text(auth.read_text().replace("first","second"))
+                reply=dict(self.input,thread_id=result["thread_id"])
+                self.assertFalse(self.invoke("codex","reply",reply,ACCOUNT="second")["ok"])
+        self.assertNotIn('"resume"',self.log.read_text())
+        self.assertFalse((self.home/".local/state/codex-bridge/sessions").exists())
+
+    def test_strict_codex_cli_flags_never_reach_discovery_or_execution(self):
+        task=json.dumps(self.input)
+        dry=json.dumps(dict(self.input,dry_run=True))
+        for args in [
+            ["run","--dry-run=true"],["run","--bogus"],["run","--args",task,"--args",dry],
+            ["codex_run","--dry-run","--dry-run"],["run","--args",task,"--args-file","missing"],
+            ["run","--args-file","missing","--args-file","other"],["run","--args","--dry-run"],
+            ["run","--args-file"],["run","--args","[]"],["run","--args","null"],
+            ["run","--model","m"],["codex_review","--offline"],["reply","--dry-run"],
+            ["generate-image","--dry-run"],["models","--model"],["models","--model","m","--model","n"],
+            ["codex_status","--json","--brief"],["doctor","--offline","--offline"],
+        ]:
+            with self.subTest(args=args):
+                result=self.bridge("codex","--cli",*args,data=task)
+                self.assertNotEqual(result.returncode,0)
+                self.assertFalse(json.loads(result.stdout)["ok"])
+        self.assertFalse(self.log.exists())
+        valid=self.bridge("codex","--cli","codex_run","--dry-run","--args",task)
+        self.assertTrue(json.loads(valid.stdout)["dry_run"])
+        self.assertFalse(self.log.exists())
+
+    def test_grok_negative_login_overrides_models_and_known_principal(self):
+        self.env["GROK_BIN"]=str(self.vendor)
+        Path(self.env["CODING_BRIDGE_ENV"]).write_text(
+            "CLAUDE_OAUTH_ENABLED=false\nGROK_OAUTH_ENABLED=true\nCURSOR_OAUTH_ENABLED=false\nDEVIN_OAUTH_ENABLED=false\n")
+        self.vendor.write_text(self.vendor.read_text().replace("if (args[0]==='--version')",
+            """if(args[0]==='models') console.log(JSON.stringify({models:["grok"],accountId:"first",...JSON.parse(process.env.AUTH)}));
+else if(args.includes('-p')) console.log(JSON.stringify({text:'answer',sessionId:'grok-session'}));
+else if (args[0]==='--version')"""))
+        args=dict(self.input,provider="grok-oauth")
+        self.assertTrue(self.invoke("coding","run",args,AUTH='{"loggedIn":true}')["ok"])
+        for denial in [{"loggedIn":False},{"logged_in":False},{"loggedIn":True,"authenticated":False},
+                       {"auth":{"isAuthenticated":False}},{"status":"logged_out"}]:
+            with self.subTest(denial=denial):
+                auth=json.dumps(denial)
+                status=self.invoke("coding","status",{"force_verify":True},AUTH=auth)
+                provider=status["providers"]["grok-oauth"]
+                self.assertNotEqual(provider["state"],"READY")
+                self.assertFalse(provider["oauth_status"]["logged_in"])
+                for cmd,task in [("run",args),("reply",dict(args,session_id="grok-session"))]:
+                    self.assertIn("PROVIDER_BLOCKED",self.invoke("coding",cmd,task,AUTH=auth)["error"])
+        self.assertNotIn('"-r"',self.log.read_text())
+        self.assertEqual(self.log.read_text().count('"-p"'),1)
 
     def test_grok_requires_stable_identity_and_allows_token_rotation(self):
         self.env["GROK_BIN"]=str(self.vendor)
@@ -653,6 +735,33 @@ else if (args[0]==='--version')"""))
         self.assertNotEqual(call("doctor",AGY_BIN="/missing/agy").returncode,0)
         (self.home/".config/feishu-bridge.env").write_text("LARK_BIN=/missing/lark-cli\n")
         self.assertNotEqual(call("doctor").returncode,0)
+
+    def test_doctor_resolves_bare_feishu_defaults_when_configured(self):
+        # Keep the fixture independent of any real Feishu binaries on the host.
+        (self.home/"claude").symlink_to(self.vendor)
+        which=self.home/"which"
+        which.write_text('#!/bin/sh\ncase "$1" in agy|lark-cli) test -x "$HOME/$1" || exit 1;; esac\nexec /usr/bin/which "$@"\n')
+        which.chmod(0o755)
+        subprocess.run(["node",ROOT/"evolve-engine/bin/admin.mjs","install",ROOT],
+                       env=self.env,check=True,capture_output=True)
+        admin=self.home/".local/bin/all-in-1-swarm"
+        def doctor():
+            return subprocess.run([admin,"doctor"],env=self.env,capture_output=True,text=True)
+        unconfigured=doctor()
+        self.assertEqual(unconfigured.returncode,0,unconfigured.stderr)
+        config=self.home/".config/feishu-bridge.env"
+        config.write_text("FEISHU_ALLOWED_OPEN_IDS=ou_fixture\nAGY_BIN=agy\nLARK_BIN=lark-cli\n")
+        config.chmod(0o600)
+        missing=doctor()
+        self.assertNotEqual(missing.returncode,0)
+        for part in ("AGY_BIN=agy","LARK_BIN=lark-cli","PATH","feishu-bridge.env"):
+            self.assertIn(part,missing.stderr)
+        for name in ("agy","lark-cli"):
+            binary=self.home/name
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+        configured=doctor()
+        self.assertEqual(configured.returncode,0,configured.stderr)
 
     def test_codex_model_tables_follow_cli_configuration(self):
         for name,expected in [("README.md","Configured Codex CLI model"),("README.zh-CN.md","Codex CLI 配置的默认模型")]:

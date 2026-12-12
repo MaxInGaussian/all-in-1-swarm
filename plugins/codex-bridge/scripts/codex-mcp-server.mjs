@@ -355,44 +355,74 @@ async function handleRequest(msg) {
   }
 }
 
+function parseCliFlags(toolName, args) {
+  const sources=["--args","--args-file"];
+  const options=new Map([
+    ["status",["--brief","--json"]],
+    ["doctor",["--offline","--json"]],
+    ["models",["--model","--json"]],
+    ["run",[...sources,"--dry-run"]],
+    ["review",[...sources,"--dry-run"]],
+    ["reply",sources],
+    ["generate-image",sources],
+    ["generate_image",sources],
+  ]);
+  const allowed=options.get(toolName);
+  if(!allowed) throw Error("Unknown tool: "+toolName);
+  const flags=new Map();
+  for(let i=0;i<args.length;i++) {
+    const flag=args[i];
+    if(!allowed.includes(flag) || flags.has(flag)) throw Error("Unsupported or repeated option "+flag);
+    if(sources.includes(flag) || flag==="--model") {
+      const value=args[++i];
+      if(!value?.trim() || value.startsWith("-")) throw Error("Missing value for "+flag);
+      flags.set(flag,value);
+    } else flags.set(flag,true);
+  }
+  if(flags.has("--args") && flags.has("--args-file")) throw Error("Choose --args or --args-file");
+  if(flags.has("--brief") && flags.has("--json")) throw Error("Choose --brief or --json");
+  return flags;
+}
+
 async function runCliMode(cliArgs) {
-  const toolName = cliArgs[0];
+  const toolName = TOOLS.some(t=>t.name===cliArgs[0]) ? cliArgs[0].slice("codex_".length) : cliArgs[0];
   if (!toolName || toolName === "--help" || toolName === "-h") {
+    if(cliArgs.length>1) throw Error("Unsupported arguments after help");
     process.stdout.write(
       [
-        "Usage: codex-bridge <status [--brief|--json]|doctor --offline|models --model ID|run [--dry-run]|reply|generate-image|review> [--args '<json>' | --args-file <path> | stdin JSON]",
+        "Usage: codex-bridge <status [--brief|--json]|doctor [--offline] [--json]|models [--model ID] [--json]>",
+        "       codex-bridge <run [--dry-run]|reply|generate-image|review [--dry-run]> [--args '<json>' | --args-file <path> | stdin JSON]",
         "Also accepts full MCP tool names: codex_status, codex_run, codex_reply, codex_generate_image, codex_review.",
       ].join("\n") + "\n"
     );
     return void (process.exitCode = 0);
   }
 
-  if (toolName === "models" || toolName === "doctor" || (toolName === "status" && cliArgs.includes("--brief"))) {
+  const flags=parseCliFlags(toolName,cliArgs.slice(1));
+  if (toolName === "models" || toolName === "doctor" || flags.has("--brief")) {
     const { resolveCodexBin, catalog, readCachedCodexModels, isExecutableFile } = await import("./lib/capabilities.mjs");
     const models = toolName === "models" ? await catalog() : readCachedCodexModels();
-    const model = cliArgs.includes("--model") ? cliArgs[cliArgs.indexOf("--model")+1] : null;
+    const model = flags.get("--model");
     const bin = resolveCodexBin();
     if(toolName==="doctor" && !isExecutableFile(bin)) {
       const recovery="Install Codex or correct CODEX_BIN, then run all-in-1-swarm refresh-binaries";
-      console.log(cliArgs.includes("--json") ? JSON.stringify({ok:false,bin,error:"CODEX_BIN_UNAVAILABLE",recovery}) :
+      console.log(flags.has("--json") ? JSON.stringify({ok:false,bin,error:"CODEX_BIN_UNAVAILABLE",recovery}) :
         "Codex executable unavailable at "+bin+". "+recovery);
       process.exitCode=1;
       return;
     }
     console.log(toolName === "models" ? JSON.stringify(models.filter(m => !model || m.slug === model)) :
-      cliArgs.includes("--json") ? JSON.stringify({bin,models:models.length,offline:true}) :
+      flags.has("--json") ? JSON.stringify({bin,models:models.length,offline:true}) :
       "Codex  "+bin+"  |  "+models.length+" cached models  |  offline");
     return;
   }
   let rawJson = "";
-  const argsIdx = cliArgs.indexOf("--args");
-  const fileIdx = cliArgs.indexOf("--args-file");
-  const isNoArgTool = toolName === "codex_status" || toolName === "status";
-  if (argsIdx !== -1 && cliArgs[argsIdx + 1] !== undefined) {
-    rawJson = cliArgs[argsIdx + 1];
-  } else if (fileIdx !== -1 && cliArgs[fileIdx + 1]) {
-    rawJson = readFileSync(cliArgs[fileIdx + 1], "utf8");
-  } else if (!isNoArgTool && !process.stdin.isTTY) {
+  if (flags.has("--args")) {
+    rawJson = flags.get("--args");
+  } else if (flags.has("--args-file")) {
+    rawJson = readFileSync(flags.get("--args-file"), "utf8");
+    if(!rawJson.trim()) throw Error("Expected JSON in --args-file");
+  } else if (toolName!=="status" && !process.stdin.isTTY) {
     const chunks = [];
     for await (const chunk of process.stdin) {
       chunks.push(chunk);
@@ -404,6 +434,7 @@ async function runCliMode(cliArgs) {
   if (rawJson.trim()) {
     try {
       parsedArgs = JSON.parse(rawJson);
+      if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) throw Error("Expected object");
     } catch (err) {
       process.stdout.write(
         JSON.stringify({ ok: false, error: `Invalid JSON arguments: ${err.message}` }, null, 2) + "\n"
@@ -413,10 +444,7 @@ async function runCliMode(cliArgs) {
   }
 
   try {
-    if (cliArgs.includes("--dry-run")) {
-      if (!["review","run","codex_run","codex_review"].includes(toolName)) throw Error("UNSUPPORTED_DRY_RUN");
-      parsedArgs.dry_run = true;
-    }
+    if (flags.has("--dry-run")) parsedArgs.dry_run = true;
     const res = await dispatchTool(toolName, parsedArgs);
     if (!res) {
       process.stdout.write(

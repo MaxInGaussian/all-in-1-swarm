@@ -4,6 +4,22 @@ import { PROBE_TIMEOUT_SEC, truncateText, runProcess } from "../lib/process.mjs"
 import { parseClaudeJsonOutput } from "./claude.mjs";
 import { resolveGrokBin, buildGrokEnv } from "../lib/capabilities.mjs";
 
+function deniesLogin(info) {
+  return [info,info?.auth,info?.session,info?.account,info?.user].some(record=>{
+    if(!record || typeof record!=="object") return false;
+    for(const [key,value] of Object.entries(record)) {
+      const field=key.toLowerCase().replaceAll("_","");
+      if(/^(?:is)?(?:loggedin|signedin|authenticated|authorized)$/.test(field) &&
+          value!==true && value!==1 && value!=="true") return true;
+      if(field==="auth" && value===false) return true;
+      if(["status","authstatus","loginstatus"].includes(field) &&
+          /^(?:unauthenticated|unauthorized|not authenticated|not logged in|logged out|signed out|expired)$/i
+            .test(String(value).replace(/[_-]/g," "))) return true;
+    }
+    return false;
+  });
+}
+
 export async function checkGrokOAuthStatus(grokBin) {
   const instructions = "Run `grok login` or `grok login --device-auth`.";
   if (!grokBin) return { logged_in: false, status: "not_installed", instructions };
@@ -23,6 +39,7 @@ export async function checkGrokOAuthStatus(grokBin) {
   let principal={};
   try {
     const info=JSON.parse(res.stdout);
+    if(deniesLogin(info)) return {logged_in:false,status:"not_logged_in",instructions};
     principal={
       account_id:info.account_id ?? info.accountId ?? info.account?.id ?? null,
       user_id:info.user_id ?? info.userId ?? info.user?.id ?? null,

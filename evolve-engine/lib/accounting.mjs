@@ -1,5 +1,5 @@
 import { requireThat, record } from "./canonical.mjs";
-import { BUDGET_KEYS, budgetAdd, fits, zeroBudget } from "./contract.mjs";
+import { BUDGET_KEYS, budgetAdd, budgetSub, fits, zeroBudget } from "./contract.mjs";
 
 export function activeTicketIds(state) {
   return Object.values(state.tickets).filter(t => ["SELECTED","EVALUATING","VERIFYING","CRITIQUING"].includes(t.status))
@@ -30,6 +30,32 @@ export function abandonReviews(tx,ticket) {
     if(op.ticket!==ticket.id || op.status!=="pending") continue;
     tx.charge(op.reserved);
     op.status="charged";
+  }
+}
+
+// A legacy writer could release an issued handoff when refreshing a
+// panel, then reserve its replacement against the same funds. After
+// reconstructing spending, relinquish only revocable plans, newest first.
+// Resume can fund them again against current readiness and actual room.
+export function reconcileReviewBudget(config,state) {
+  const funded=()=>fits(budgetAdd(state.usage,state.reserved),config.limits);
+  if(funded()) return;
+  const checkSpend=()=>requireThat(fits(state.usage,config.limits),"HISTORICAL_BUDGET_EXCEEDED",
+    "Recorded spending exceeds the frozen budget. Preserve this run for inspection.",3);
+  checkSpend();
+  const tx={state,charge(amount){state.usage=budgetAdd(state.usage,amount);}};
+  for(const id of activeTicketIds(state).reverse()) {
+    const ticket=state.tickets[id];
+    if(ticket.status!=="VERIFYING" || state.leases?.[id]) continue;
+    abandonReviews(tx,ticket);
+    state.clock.activeMs=state.usage.activeMs;
+    checkSpend();
+    state.reserved=budgetSub(state.reserved,ticket.reservation);
+    ticket.reservation=zeroBudget();
+    ticket.panel=[];
+    ticket.reason="WAITING_VERIFIER";
+    if(state.phase==="ACTIVE") state.phase="WAITING_VERIFIER";
+    if(funded()) break;
   }
 }
 

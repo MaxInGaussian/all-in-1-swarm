@@ -1,5 +1,5 @@
-import { selectCritic,validateCritique } from "./critique.mjs";
-import { schedule,recordTrust,forecastGain,canIntegrate,escapeAllowance } from "./policy.mjs";
+import { planCritique,validateCritique } from "./critique.mjs";
+import { schedule,recordTrust,recomputeTrust,forecastGain,canIntegrate,escapeAllowance } from "./policy.mjs";
 import { pairKey,pairState,mechanism } from "./crossover.mjs";
 import { deriveRewards, POLICY_REVISION } from "./audit.mjs";
 import { calibrationSample } from "./fidelity.mjs";
@@ -1083,23 +1083,34 @@ function noveltyHistory(config,state,ticket) {
 function claimArtifact(config,state,tx,ticket,artifact) {
   const prior=state.history[artifact],other=state.tickets[prior?.ticket];
   if(config.version!==3 || !other || other.round!==ticket.round || other.ordinal<=ticket.ordinal ||
-      other.artifact!==artifact || other.repairOf || ticket.repairOf) return prior;
+      other.repairOf || ticket.repairOf) return prior;
+  // The history row binds the draft to its submitting ticket even while
+  // the worker is editing a revision and no final artifact is assigned.
+  const draft=other.original===artifact;
+  const current=state.history[other.artifact];
+  if(draft) other.duplicateDraft=artifact;
   requireThat(!state.leases?.[other.id],"BUSY","Retry submission after the sibling evaluation settles",3);
-  other.superseded=prior;
-  if(other.status==="CRITIQUING") cancelOutstanding(config,state,tx,other,"EXACT_DUPLICATE");
+  other.superseded=current?.ticket===other.id ? current : prior;
+  if(!other.artifact) other.artifact=artifact;
+  if(["SELECTED","CRITIQUING"].includes(other.status)) cancelOutstanding(config,state,tx,other,"EXACT_DUPLICATE");
   if(other.status==="VERIFYING") {
     abandonReviews(tx,other);
     release(tx,other);
   }
   if(other.pairKey) state.archive.pairStates[other.pairKey]="INCOMPATIBLE";
   delete other.observedGain;
+  if(config.mode==="optimize") recomputeTrust(state,config);
   delete other.contribution;
   delete other.credit;
   other.status="REJECTED";
   other.reason="EXACT_DUPLICATE";
-  state.archive.admitted=state.archive.admitted.filter(id=>id!==artifact);
+  // If the draft lost the ordinal tie, a distinct revision derived
+  // from it would never have run in canonical order.
+  const revoked=new Set([artifact]);
+  if(draft && current?.ticket===other.id) revoked.add(current.artifact);
+  state.archive.admitted=state.archive.admitted.filter(id=>!revoked.has(id));
   state.calibration=state.calibration?.filter(row=>row[2]!==other.ordinal) ?? [];
-  delete state.history[artifact];
+  for(const id of revoked) delete state.history[id];
   rebuild(state.archive,state.history,config);
   syncActive(state);
   deriveRewards(config,state,true);
@@ -1215,7 +1226,8 @@ export function submit(store, input) {
     }
     const { candidate, inspection, start, units, reason } = guarded;
     const prior = reason ? state.history[candidate.artifact] : claimArtifact(config,state,tx,ticket,candidate.artifact);
-    const rejection=duplicateReason(candidate.artifact,prior,ticket.original,reason);
+    const ownDraft=prior?.ticket===ticket.id ? ticket.original : null;
+    const rejection=duplicateReason(candidate.artifact,prior,ownDraft,reason);
     if(!rejection && config.version===3 && !prior) {
       const veto=state.ledger.some(v=>v.verdict==="VETO" && state.tickets[v.ticket].artifact===ticket.artifact);
       if(veto || hasContradiction(store,state,ticket)) {
@@ -1261,15 +1273,12 @@ export function submit(store, input) {
       context.archive=opening.archive;
       context.history=opening.history;
       if(config.profile.critique && !ticket.critique) {
-        const author=ticketArm(state,ticket);
-        const stats=state.dispatches.filter(d=>d.arm===author.id && d.reward!==null && state.tickets[d.ticket].round<ticket.round);
-        const probability=(1+stats.filter(d=>d.reward<0).length)/(2+stats.length);
-        const cost=a=>a.estimateMoney/config.profile.moneyScale+a.estimateMs/config.profile.latencyScaleMs;
-        const eligible=latest(state).arms.filter(a=>a.role!=="research" && !ticket.panel.includes(a.principal) &&
-          fits(addNeeds([armNeed(a),armNeed(author),publicNeed(config,ticket.cross)]),available(config,state)));
-        context.critic=selectCritic(eligible,author,a=>({probability,avoidedLoss:publicNeed(config).evalCalls*.01,
-          cost:cost(a),revision:cost(author)}));
-        if(context.critic) track(state,ticket,addNeeds([armNeed(context.critic),armNeed(author),publicNeed(config,ticket.cross)]));
+        const plan=planCritique(config,state,ticket.round,latest(state).arms,ticketArm(state,ticket),
+          ticket.panel,ticket.cross,need=>fits(need,available(config,state)));
+        if(plan) {
+          context.critic=plan.critic;
+          track(state,ticket,plan.need);
+        }
       }
     }
     const evalStarted = Date.now();
@@ -2098,6 +2107,7 @@ export function compatibility(state) {
 
 export function verificationStep(state,ticket) {
   if(ticket?.status!=="VERIFYING") return null;
+  if(state.phase==="STOPPED") return {action:"resume",seat:null,reason:"run-stopped"};
   const seat=expectedSeat(state,ticket);
   if(state.leases?.[ticket.id]) return {action:"wait",seat};
   if(seat===null || state.version===3 && !panelCurrent(state,ticket))

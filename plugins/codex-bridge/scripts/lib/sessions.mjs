@@ -13,12 +13,20 @@ function loginIdentity(home) {
   } catch(error) {
     if(error.code!=="ENOENT") return null;
   }
-  // Generic login status is identical for unrelated keychain accounts.
-  // Only stable principal IDs or explicit credentials can bind a thread.
+  // A key in the environment can coexist with ChatGPT login. It may
+  // invalidate an existing binding, but cannot establish one.
   const id=value=>typeof value==="string" && value.trim() ? value.trim() : null;
   const account=id(data.tokens?.account_id) ?? id(data.account_id);
-  const keys=[data.OPENAI_API_KEY,process.env.OPENAI_API_KEY,process.env.CODEX_API_KEY].map(id);
-  if(!account && !keys.some(Boolean)) return null;
+  const mode=id(data.auth_mode)?.toLowerCase();
+  const storedKey=id(data.OPENAI_API_KEY);
+  if(mode==="apikey" || mode==="api_key") {
+    if(!storedKey || account || data.tokens) return null;
+  } else {
+    // Older OAuth files store the account ID without an auth_mode.
+    if(!account || (mode && mode!=="chatgpt" && mode!=="chatgptauthtokens") ||
+        (!mode && storedKey)) return null;
+  }
+  const keys=[storedKey,id(process.env.OPENAI_API_KEY),id(process.env.CODEX_API_KEY)];
   return createHash("sha256").update(JSON.stringify(["session-v2",home,data.auth_mode,
     account,keys,process.env.OPENAI_ORG_ID,process.env.OPENAI_PROJECT_ID])).digest("hex");
 }

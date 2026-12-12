@@ -228,6 +228,7 @@ function verificationDetail(step) {
   if(!step) return null;
   if(step.action==="wait") return "Replay in progress · check status";
   if(step.action==="resume") {
+    if(step.reason==="run-stopped") return "Run stopped · run resume with fresh preflight";
     const reason={"verifier-panel":"Verifier panel unavailable","replay-failed":"Replay failed",
       "verifier-exhausted":"Verifier retries exhausted"}[step.reason];
     return reason+" · restore reviewer readiness and run resume with fresh preflight";

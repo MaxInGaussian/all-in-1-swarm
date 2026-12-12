@@ -427,7 +427,9 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
     }
   }
   const vector = record(Object.keys(observations[0].vector).map(id => [id, median(observations.map(x => x.vector[id]))]));
-  const instanceKeys = observations[0]?.instances ? Object.keys(observations[0].instances) : [];
+  const instanceKeys = config.version>=3
+    ? [...new Set(observations.flatMap(row=>Object.keys(row.instances ?? {})))]
+    : Object.keys(observations[0]?.instances ?? {});
   const instances = instanceKeys.length
     ? record(instanceKeys
       .map(id => [id, observations.map(x => x.instances?.[id]).filter(Number.isSafeInteger)])
