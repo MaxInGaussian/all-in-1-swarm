@@ -825,7 +825,8 @@ function finish(config, state, tx, ticket, status, reason, candidate = null, ext
   release(tx, ticket);
   ticket.status = status;
   ticket.reason = reason;
-  if (candidate) candidate.status = status;
+  // Never let a superseded/duplicate ticket mutate a candidate owned by another ticket (M4).
+  if (candidate && candidate.ticket === ticket.id) candidate.status = status;
   credit(config, state, ticket, status === "ADMITTED" ? candidate : null, status);
   removeActiveTicket(state, ticket.id);
   if (state.phase === "WAITING_VERIFIER" && !activeTicketIds(state).some(id => state.tickets[id]?.status === "VERIFYING")) {
@@ -1205,179 +1206,209 @@ function submitFenced(store, input) {
   const reqId = requestId(input);
   const inputHash = hash("request", ["submit", input]);
   const waitStart = performance.now();
-  const prepared = withLock(store.file("transactions", "writer.lock"), () => {
-    const lockAcquired = performance.now();
-    const lockWaitMs = Math.max(0, Math.ceil(lockAcquired - waitStart));
-    const config = store.config();
-    const inputs = store.inputs();
-    const state = store.state();
-    store.verifyState(config, state);
-    const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
-    if (cached) {
-      requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-      return { done: true, response: store.json(cached.resultHash) };
-    }
-    const existing = claimExistingJob(store, state, reqId, inputHash, inputs.coordinatorKey);
-    if (existing) {
-      return { done: false, plan: existing.plan, lease: existing.lease, config, inputs };
-    }
-    const tx = new Transaction(store, state, reqId, inputHash);
-    tx.reconcile();
-    const commitEarly = response => {
-      state.requests[reqId] = { inputHash, resultHash: store.putJSON(response) };
+  const initCfg = store.config();
+  const preEvalOrdinalDeadline = Date.now() + Math.max(30000, initCfg.evaluation.runner.timeoutMs);
+  const preEvalSelectedDeadline = Date.now() + Math.min(2000, Math.max(500, initCfg.evaluation.runner.timeoutMs));
+  let prepared;
+  while (true) {
+    prepared = withLock(store.file("transactions", "writer.lock"), () => {
+      const lockAcquired = performance.now();
+      const lockWaitMs = Math.max(0, Math.ceil(lockAcquired - waitStart));
+      const config = store.config();
+      const inputs = store.inputs();
+      const state = store.state();
+      store.verifyState(config, state);
+      const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
+      if (cached) {
+        requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+        return { done: true, response: store.json(cached.resultHash) };
+      }
+      const existing = claimExistingJob(store, state, reqId, inputHash, inputs.coordinatorKey);
+      if (existing) {
+        return { done: false, plan: existing.plan, lease: existing.lease, config, inputs };
+      }
+      const tx = new Transaction(store, state, reqId, inputHash);
+      tx.reconcile();
+      const commitEarly = response => {
+        state.requests[reqId] = { inputHash, resultHash: store.putJSON(response) };
+        state.rev++;
+        writeJSON(store.file("state.json"), state);
+        tx.clean();
+        return { done: true, response };
+      };
+      const ticket = state.tickets[input.ticket];
+      requireThat(ticket && activeTicketIds(state).includes(ticket.id) && ticket.status === "SELECTED" && state.phase === "ACTIVE",
+        "UNEXPECTED_TICKET", undefined, 3);
+      const arm = ticketArm(state, ticket);
+      const researchList = ticketResearchDispatches(state, ticket);
+      requireThat(!researchList.some(item => item.status === "pending"), "RESEARCH_NOT_FROZEN", undefined, 3);
+      const settledReceipts = researchList.map(item => item.card).filter(Boolean);
+      validateResearchReceipts(config, input, settledReceipts);
+      requireThat(typeof input.hypothesis === "string" && Buffer.byteLength(input.hypothesis) <= 4096 &&
+        (input.workspace === null || typeof input.workspace === "string"), "INVALID_SUBMISSION");
+      const proposer = state.dispatches.find(item => item.ticket === ticket.id && item.arm === ticket.arm);
+      const receiptField = input.researchReceipts !== undefined
+        ? { researchReceipts: input.researchReceipts }
+        : { researchReceipt: input.researchReceipt ?? null };
+      const checkEarlierOrdinalForEarlyTerminal = () => {
+        if (config.profile.slots <= 1) return null;
+        const pending = earlierPendingOrdinalState(store, state, {
+          kind: "submit", round: ticket.round, ticketOrdinal: ticket.ordinal,
+        });
+        if (!pending.blocked) return null;
+        const canWait = pending.liveEvaluating
+          ? Date.now() < preEvalOrdinalDeadline
+          : pending.hasSelected && Date.now() < preEvalSelectedDeadline;
+        if (canWait) return { retryOrdinalWait: true };
+        throw new EngineError("ORDINAL_WAIT_TIMEOUT", "Earlier-ordinal ticket in round has not finished evaluation", 3);
+      };
+      settle(tx, state, ticket, proposer, arm, input.dispatchReceipt, { workspace: input.workspace, hypothesis: input.hypothesis,
+        ...receiptField });
+      ticket.hypothesis = input.hypothesis;
+      if (proposer.status !== "ok") {
+        const out = finish(config, state, tx, ticket,
+          proposer.status === "infra" ? "INCOMPLETE" : "REJECTED", proposer.status === "infra" ? "PROVIDER_FAILURE" : "INVALID_PROPOSAL");
+        logEvent(store, config, state, {
+          event: "candidate_evaluated", ticketObj: ticket, status: out.status, reason: out.reason,
+        });
+        return commitEarly(out);
+      }
+      let guarded;
+      try {
+        const assigned = store.workspace(ticket.id, startingPoint(store, config, state, ticket).snapshot);
+        requireThat(input.workspace === assigned && fs.realpathSync(input.workspace) === assigned, "WORKSPACE_MISMATCH", undefined, 3);
+        guarded = candidateGuard(store, config, state, ticket, assigned);
+      } catch (error) {
+        if (!(error instanceof EngineError) && !error.code) throw error;
+        store.receipt({ ticket: ticket.id, stage: "guard", decision: error.code });
+        const out = finish(config, state, tx, ticket, "REJECTED", error.code);
+        logEvent(store, config, state, {
+          event: "candidate_evaluated", ticketObj: ticket, status: out.status, reason: out.reason,
+        });
+        return commitEarly(out);
+      }
+      const { candidate, inspection, start, units, reason } = guarded;
+      const prior = state.history[candidate.artifact];
+      const priorTicket = prior ? state.tickets[prior.ticket] : null;
+      // Unified ordinal ownership rule (M3):
+      // 1. If a higher-ordinal ticket in the same round entered EVALUATING first, lower ordinal supersedes it before Phase C commit.
+      // 2. If a higher-ordinal ticket hits an early terminal guard/novelty rejection while an earlier-ordinal ticket is still pending,
+      //    defer without mutating state.json/state.requests so the lower ordinal owns any duplicate artifact deterministically.
+      // 3. If prior already exists (from an earlier ordinal or earlier round), ALWAYS classify as EXACT_DUPLICATE even if reason is set.
+      const supersedeHigherOrdinal = Boolean(
+        prior && priorTicket &&
+        priorTicket.round === ticket.round &&
+        priorTicket.ordinal > ticket.ordinal &&
+        priorTicket.status === "EVALUATING"
+      );
+      if (reason && (!prior || supersedeHigherOrdinal)) {
+        const waitAction = checkEarlierOrdinalForEarlyTerminal();
+        if (waitAction) return waitAction;
+      }
+      if (supersedeHigherOrdinal) {
+        if (priorTicket.activeJob) {
+          markJobCancelled(store, priorTicket.activeJob, "ORDINAL_DUPLICATE_SUPERSEDED");
+          priorTicket.duplicateSupersededBy = ticket.id;
+        }
+        candidate.displaySeq = prior.displaySeq;
+      }
+      if (reason || (prior && !supersedeHigherOrdinal)) {
+        const isDupOfPrior = Boolean(prior && !supersedeHigherOrdinal);
+        if (!isDupOfPrior) {
+          if (!supersedeHigherOrdinal) assignDisplaySeq(config, state, candidate);
+          state.history[candidate.artifact] = candidate;
+          candidate.eval = store.receipt({ ticket: ticket.id, stage: "guard", decision: reason });
+        }
+        const terminalReason = isDupOfPrior ? "EXACT_DUPLICATE" : reason;
+        const out = finish(config, state, tx, ticket, "REJECTED", terminalReason, isDupOfPrior ? null : candidate);
+        logEvent(store, config, state, {
+          event: "candidate_evaluated", ticketObj: ticket, artifact: candidate.artifact, status: out.status, reason: out.reason,
+        });
+        return commitEarly(out);
+      }
+      const roundSnap = ensureRoundSnapshot(config, state);
+      const parent = primaryOf(state, ticket);
+      const baselineUnits = unitMap(store, config, config.baseline);
+      const noveltyPool = roundSnap
+        ? roundSnap.noveltyArtifacts.map(id => state.history[id]).filter(Boolean)
+        : historySorted(state).filter(item => item.scalar !== null || Object.keys(item.anchor).length);
+      const previous = noveltyPool.map(item => ({
+        artifact: item.artifact,
+        anchor: item.anchor,
+        fingerprint: fingerprints(unitMap(store, config, item.snapshot), baselineUnits),
+      }));
+      const starting = unitMap(store, config, start.snapshot);
+      const changed = [...units].filter(([id, bytes]) => !starting.get(id).equals(bytes)).map(([id]) => id);
+      const small = smallEdit(units, starting, changed);
+      const novelty = preNovelty(fingerprints(units, baselineUnits), previous, config.profile, ticket.ordinal, small);
+      if (!novelty.allowed) {
+        const waitAction = checkEarlierOrdinalForEarlyTerminal();
+        if (waitAction) return waitAction;
+        if (!supersedeHigherOrdinal) assignDisplaySeq(config, state, candidate);
+        state.history[candidate.artifact] = candidate;
+        candidate.eval = store.receipt({ ticket: ticket.id, stage: "novelty", decision: "STRUCTURAL_DUPLICATE" });
+        const out = finish(config, state, tx, ticket, "REJECTED", "STRUCTURAL_DUPLICATE", candidate);
+        logEvent(store, config, state, {
+          event: "candidate_evaluated", ticketObj: ticket, artifact: candidate.artifact, status: out.status, reason: out.reason,
+        });
+        return commitEarly(out);
+      }
+      if (!supersedeHigherOrdinal) assignDisplaySeq(config, state, candidate);
+      state.history[candidate.artifact] = candidate;
+      const control = [baselineOf(state), ...ticket.parents.map(id => state.history[id])]
+        .sort((a, b) => b.vector[ticket.target] - a.vector[ticket.target] || compare(a.artifact, b.artifact))[0];
+      ticket.evalGeneration = (ticket.evalGeneration ?? 0) + 1;
+      const jobId = jobIdFor(config, reqId, inputHash, ticket, candidate, "submit");
+      const fencingToken = fencingTokenFor(jobId, ticket.evalGeneration, state.rev);
+      ticket.status = "EVALUATING";
+      candidate.status = "EVALUATING";
+      ticket.activeJob = jobId;
+      ticket.fencingToken = fencingToken;
+      const plan = {
+        version: 1,
+        id: jobId,
+        kind: "submit",
+        requestId: reqId,
+        inputHash,
+        contractHash: config.contractHash,
+        ticketId: ticket.id,
+        ticketOrdinal: ticket.ordinal,
+        ticketEpoch: ticket.planEpoch,
+        round: ticket.round,
+        target: ticket.target,
+        parents: ticket.parents,
+        evalRetries: ticket.evalRetries ?? 0,
+        generation: ticket.evalGeneration,
+        fencingToken,
+        candidate: { artifact: candidate.artifact, snapshot: candidate.snapshot },
+        parent: { artifact: parent.artifact, snapshot: parent.snapshot, eval: parent.eval },
+        control: { artifact: control.artifact, snapshot: control.snapshot },
+        inspectionHash: store.putJSON(inspection),
+        noveltyHash: store.putJSON(canonicalNovelty(novelty)),
+        small,
+        retrySlot: "",
+        reservation: publicNeed(config),
+        arm: { model: arm?.model ?? null, principal: arm?.principal ?? null },
+        candTag: shortCandidateTag(state, candidate.artifact),
+      };
+      const { lease } = createJobRecord(store, plan, reqId, inputHash, inputs.coordinatorKey);
       state.rev++;
       writeJSON(store.file("state.json"), state);
       tx.clean();
-      return { done: true, response };
-    };
-    const ticket = state.tickets[input.ticket];
-    requireThat(ticket && activeTicketIds(state).includes(ticket.id) && ticket.status === "SELECTED" && state.phase === "ACTIVE",
-      "UNEXPECTED_TICKET", undefined, 3);
-    const arm = ticketArm(state, ticket);
-    const researchList = ticketResearchDispatches(state, ticket);
-    requireThat(!researchList.some(item => item.status === "pending"), "RESEARCH_NOT_FROZEN", undefined, 3);
-    const settledReceipts = researchList.map(item => item.card).filter(Boolean);
-    validateResearchReceipts(config, input, settledReceipts);
-    requireThat(typeof input.hypothesis === "string" && Buffer.byteLength(input.hypothesis) <= 4096 &&
-      (input.workspace === null || typeof input.workspace === "string"), "INVALID_SUBMISSION");
-    const proposer = state.dispatches.find(item => item.ticket === ticket.id && item.arm === ticket.arm);
-    const receiptField = input.researchReceipts !== undefined
-      ? { researchReceipts: input.researchReceipts }
-      : { researchReceipt: input.researchReceipt ?? null };
-    settle(tx, state, ticket, proposer, arm, input.dispatchReceipt, { workspace: input.workspace, hypothesis: input.hypothesis,
-      ...receiptField });
-    ticket.hypothesis = input.hypothesis;
-    if (proposer.status !== "ok") {
-      const out = finish(config, state, tx, ticket,
-        proposer.status === "infra" ? "INCOMPLETE" : "REJECTED", proposer.status === "infra" ? "PROVIDER_FAILURE" : "INVALID_PROPOSAL");
-      logEvent(store, config, state, {
-        event: "candidate_evaluated", ticketObj: ticket, status: out.status, reason: out.reason,
+      logPerformance(store, {
+        event: "evaluation_job_prepared",
+        ticket: ticket.id,
+        artifact: candidate.artifact,
+        job: jobId,
+        stage: "prepare",
+        lockWaitMs,
+        lockHeldMs: Math.max(0, Math.ceil(performance.now() - lockAcquired)),
       });
-      return commitEarly(out);
-    }
-    let guarded;
-    try {
-      const assigned = store.workspace(ticket.id, startingPoint(store, config, state, ticket).snapshot);
-      requireThat(input.workspace === assigned && fs.realpathSync(input.workspace) === assigned, "WORKSPACE_MISMATCH", undefined, 3);
-      guarded = candidateGuard(store, config, state, ticket, assigned);
-    } catch (error) {
-      if (!(error instanceof EngineError) && !error.code) throw error;
-      store.receipt({ ticket: ticket.id, stage: "guard", decision: error.code });
-      const out = finish(config, state, tx, ticket, "REJECTED", error.code);
-      logEvent(store, config, state, {
-        event: "candidate_evaluated", ticketObj: ticket, status: out.status, reason: out.reason,
-      });
-      return commitEarly(out);
-    }
-    const { candidate, inspection, start, units, reason } = guarded;
-    const prior = state.history[candidate.artifact];
-    const priorTicket = prior ? state.tickets[prior.ticket] : null;
-    // Deterministic ordinal duplicate ownership: if a higher-ordinal ticket in the same round entered EVALUATING
-    // OR published a pre-eval guard/novelty REJECTED record before this lower-ordinal ticket submitted,
-    // transfer ownership of candidate.artifact to this lower-ordinal ticket and mark the higher-ordinal ticket duplicate!
-    const supersedeHigherOrdinal = Boolean(
-      prior && priorTicket &&
-      priorTicket.round === ticket.round &&
-      priorTicket.ordinal > ticket.ordinal &&
-      (priorTicket.status === "EVALUATING" || (priorTicket.status === "REJECTED" && !prior.bundle))
-    );
-    if (supersedeHigherOrdinal) {
-      if (priorTicket.status === "EVALUATING" && priorTicket.activeJob) {
-        markJobCancelled(store, priorTicket.activeJob, "ORDINAL_DUPLICATE_SUPERSEDED");
-        priorTicket.duplicateSupersededBy = ticket.id;
-      } else if (priorTicket.status === "REJECTED") {
-        priorTicket.reason = "EXACT_DUPLICATE";
-      }
-      candidate.displaySeq = prior.displaySeq;
-    }
-    if (reason || (prior && !supersedeHigherOrdinal)) {
-      if (!prior || supersedeHigherOrdinal) {
-        if (!supersedeHigherOrdinal) assignDisplaySeq(config, state, candidate);
-        state.history[candidate.artifact] = candidate;
-        candidate.eval = store.receipt({ ticket: ticket.id, stage: "guard", decision: reason });
-      }
-      const out = finish(config, state, tx, ticket, "REJECTED", reason ?? "EXACT_DUPLICATE", (prior && !supersedeHigherOrdinal) ? null : candidate);
-      logEvent(store, config, state, {
-        event: "candidate_evaluated", ticketObj: ticket, artifact: candidate.artifact, status: out.status, reason: out.reason,
-      });
-      return commitEarly(out);
-    }
-    const roundSnap = ensureRoundSnapshot(config, state);
-    const parent = primaryOf(state, ticket);
-    const baselineUnits = unitMap(store, config, config.baseline);
-    const noveltyPool = roundSnap
-      ? roundSnap.noveltyArtifacts.map(id => state.history[id]).filter(Boolean)
-      : historySorted(state).filter(item => item.scalar !== null || Object.keys(item.anchor).length);
-    const previous = noveltyPool.map(item => ({
-      artifact: item.artifact,
-      anchor: item.anchor,
-      fingerprint: fingerprints(unitMap(store, config, item.snapshot), baselineUnits),
-    }));
-    const starting = unitMap(store, config, start.snapshot);
-    const changed = [...units].filter(([id, bytes]) => !starting.get(id).equals(bytes)).map(([id]) => id);
-    const small = smallEdit(units, starting, changed);
-    const novelty = preNovelty(fingerprints(units, baselineUnits), previous, config.profile, ticket.ordinal, small);
-    assignDisplaySeq(config, state, candidate);
-    state.history[candidate.artifact] = candidate;
-    if (!novelty.allowed) {
-      candidate.eval = store.receipt({ ticket: ticket.id, stage: "novelty", decision: "STRUCTURAL_DUPLICATE" });
-      const out = finish(config, state, tx, ticket, "REJECTED", "STRUCTURAL_DUPLICATE", candidate);
-      logEvent(store, config, state, {
-        event: "candidate_evaluated", ticketObj: ticket, artifact: candidate.artifact, status: out.status, reason: out.reason,
-      });
-      return commitEarly(out);
-    }
-    const control = [baselineOf(state), ...ticket.parents.map(id => state.history[id])]
-      .sort((a, b) => b.vector[ticket.target] - a.vector[ticket.target] || compare(a.artifact, b.artifact))[0];
-    ticket.evalGeneration = (ticket.evalGeneration ?? 0) + 1;
-    const jobId = jobIdFor(config, reqId, inputHash, ticket, candidate, "submit");
-    const fencingToken = fencingTokenFor(jobId, ticket.evalGeneration, state.rev);
-    ticket.status = "EVALUATING";
-    candidate.status = "EVALUATING";
-    ticket.activeJob = jobId;
-    ticket.fencingToken = fencingToken;
-    const plan = {
-      version: 1,
-      id: jobId,
-      kind: "submit",
-      requestId: reqId,
-      inputHash,
-      contractHash: config.contractHash,
-      ticketId: ticket.id,
-      ticketOrdinal: ticket.ordinal,
-      ticketEpoch: ticket.planEpoch,
-      round: ticket.round,
-      target: ticket.target,
-      parents: ticket.parents,
-      evalRetries: ticket.evalRetries ?? 0,
-      generation: ticket.evalGeneration,
-      fencingToken,
-      candidate: { artifact: candidate.artifact, snapshot: candidate.snapshot },
-      parent: { artifact: parent.artifact, snapshot: parent.snapshot, eval: parent.eval },
-      control: { artifact: control.artifact, snapshot: control.snapshot },
-      inspectionHash: store.putJSON(inspection),
-      noveltyHash: store.putJSON(canonicalNovelty(novelty)),
-      small,
-      retrySlot: "",
-      reservation: publicNeed(config),
-      arm: { model: arm?.model ?? null, principal: arm?.principal ?? null },
-      candTag: shortCandidateTag(state, candidate.artifact),
-    };
-    const { lease } = createJobRecord(store, plan, reqId, inputHash, inputs.coordinatorKey);
-    state.rev++;
-    writeJSON(store.file("state.json"), state);
-    tx.clean();
-    logPerformance(store, {
-      event: "evaluation_job_prepared",
-      ticket: ticket.id,
-      artifact: candidate.artifact,
-      job: jobId,
-      stage: "prepare",
-      lockWaitMs,
-      lockHeldMs: Math.max(0, Math.ceil(performance.now() - lockAcquired)),
-    });
-    return { done: false, plan, lease, config, inputs };
-  }, { waitMs: 3000 });
+      return { done: false, plan, lease, config, inputs };
+    }, { waitMs: 3000 });
+    if (!prepared.retryOrdinalWait) break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
   if (prepared.done) return prepared.response;
   return runFencedEvaluationJob(store, reqId, inputHash, prepared);
 }
@@ -2485,7 +2516,9 @@ export function stop(store, input) {
           ticket.activeJob = null;
           ticket.fencingToken = null;
         }
-        const cand = ticket.artifact ? state.history[ticket.artifact] : null;
+        const cand = ticket.artifact && state.history[ticket.artifact]?.ticket === ticket.id
+          ? state.history[ticket.artifact]
+          : null;
         finish(config, state, tx, ticket, "CANCELLED", "USER_STOP", cand);
       } else if (ticket?.status === "VERIFYING" && ticket.replayJobs) {
         cancelInFlightReplayJobs(store, config, tx, ticket, "USER_STOP");

@@ -294,7 +294,8 @@ function runProcess(store, config, inputs, runner, invocation) {
           cancelFile: invocation.cancelFile,
           pidFile: invocation.pidFile ?? null,
         }),
-        maxBuffer: Math.max(runner.maxOutputBytes * 2 + 131072, 1024 * 1024),
+        // Wrapper base64-encodes both stdout and stderr (up to 4/3x each), so size parent maxBuffer accordingly (M5).
+        maxBuffer: Math.max(Math.ceil(runner.maxOutputBytes * 4 / 3) * 2 + 262144, 1024 * 1024),
         timeout: runner.timeoutMs + 5000,
         killSignal: "SIGKILL",
       });
@@ -435,7 +436,7 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
         const output = runProcess(store, config, inputs, runner, {
           ...descriptor,
           invocationId: id,
-          ...(tx.cancelFile ? { cancelFile: tx.cancelFile, pidFile: tx.pidFile ?? null } : {}),
+          ...(tx.cancelFile ? { cancelFile: tx.cancelFile, pidFile: tx.pidFileFor ? tx.pidFileFor(id) : (tx.pidFile ?? null) } : {}),
         });
         processMs = Math.max(0, Math.ceil(performance.now() - start));
         return { result: { ...output, plan: key }, actual: { evalCalls: 1,

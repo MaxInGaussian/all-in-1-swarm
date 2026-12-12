@@ -2,10 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { canonical, hash, parseJSON, sha256 } from "../lib/canonical.mjs";
-import { BUDGET_KEYS, crystallize, publicGenerationFamily } from "../lib/contract.mjs";
+import { BUDGET_KEYS, crystallize, fullCalls, publicGenerationFamily } from "../lib/contract.mjs";
 import {
   closeRound, init, openRun, requestResearch, resume, retryEval, selectBatch,
   selectTicket, status, stop, submit, verifyEval, vote,
@@ -13,12 +13,14 @@ import {
 import { candidateLabel, shortCandidateTag } from "../lib/logger.mjs";
 import { chooseOperators } from "../lib/bandit.mjs";
 import {
-  JobExecutor, assertActiveLease, jobDir, listJobOperations, readJobPlan,
-  readRequestPointer, requestPointerPath, writeJobLease,
+  JobExecutor, assertActiveLease, evaluatePgidMembers, jobDir, jobPidsDir,
+  listJobOperations, readJobPlan, readRequestPointer, requestPointerPath,
+  terminateJobChild, writeJobLease,
 } from "../lib/evaluation-jobs.mjs";
 import { fixture, proposer, reviewer, temp, veto } from "./fixtures.mjs";
 
 const ENGINE_CLI = fileURLToPath(new URL("../bin/all-in-1-swarm-evolve.mjs", import.meta.url));
+const CHILD_PGID_WRAPPER = fileURLToPath(new URL("../lib/run-child-pgid.mjs", import.meta.url));
 
 const POLICY = {
   version: 1,
@@ -407,8 +409,9 @@ test("crash recovery after prepare, mid-Phase B, and after completed.json never 
         const ptr = readRequestPointer(run.store, sub.requestId);
         if (ptr) {
           const resultsDir = path.join(jobDir(run.store, ptr.jobId), "results");
-          const pidFile = path.join(jobDir(run.store, ptr.jobId), "child.pid");
-          if (fs.existsSync(resultsDir) && fs.readdirSync(resultsDir).length >= 3 && fs.existsSync(pidFile)) {
+          const pidsDir = jobPidsDir(run.store, ptr.jobId);
+          const hasPidFile = fs.existsSync(pidsDir) && fs.readdirSync(pidsDir).some(f => f.endsWith(".pid"));
+          if (fs.existsSync(resultsDir) && fs.readdirSync(resultsDir).length >= 3 && hasPidFile) {
             clearInterval(timer);
             try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
             child.on("close", () => {
@@ -1032,15 +1035,17 @@ test("Pass-3 C1+M1+M4+M5+m1: missing results fails closed, actual detached child
   for (let i = 0; i < 80; i++) {
     const jid = run.store.state().tickets[s1.ticket.id]?.activeJob;
     if (jid) {
-      const pidPath = path.join(jobDir(run.store, jid), "child.pid");
-      if (fs.existsSync(pidPath)) {
-        const parsed = JSON.parse(fs.readFileSync(pidPath, "utf8"));
-        // Verify validation op is the active sleeping child (results has >= 3 ops).
-        const rDir = path.join(jobDir(run.store, jid), "results");
-        if (fs.existsSync(rDir) && fs.readdirSync(rDir).length >= 3 && parsed?.pid) {
-          childPidInfo = parsed;
-          jobId1 = jid;
-          break;
+      const pidsDir = jobPidsDir(run.store, jid);
+      const rDir = path.join(jobDir(run.store, jid), "results");
+      if (fs.existsSync(pidsDir) && fs.existsSync(rDir) && fs.readdirSync(rDir).length >= 3) {
+        const pidFiles = fs.readdirSync(pidsDir).filter(f => f.endsWith(".pid"));
+        if (pidFiles.length) {
+          const parsed = JSON.parse(fs.readFileSync(path.join(pidsDir, pidFiles[0]), "utf8"));
+          if (parsed?.pid) {
+            childPidInfo = parsed;
+            jobId1 = jid;
+            break;
+          }
         }
       }
     }
@@ -1110,35 +1115,48 @@ test("Pass-3 C1+M1+M4+M5+m1: missing results fails closed, actual detached child
   fs.mkdirSync(resDir2, { recursive: true });
   for (const [f, buf] of backupOps) fs.writeFileSync(path.join(resDir2, f), buf);
 
-  // Pass-4 C1: stop() on EVALUATING job whose results/ was deleted MUST conservatively charge publicNeed (never 0)!
+  // Pass-4/5 C1: stop() on EVALUATING job whose results/ was deleted MUST charge exact conservative publicNeed (bounded by reservation)!
   fs.rmSync(resDir2, { recursive: true, force: true });
   const usageBeforeStop = run2.store.state().usage.evalCalls;
+  const ticketResBeforeStop = run2.store.state().tickets[s2.ticket.id].reservation.evalCalls;
+  const expectedConservativeCalls = Math.min(4 + fullCalls(run2.store.config().evaluation), ticketResBeforeStop);
   stop(run2.store, run2.request());
-  assert.ok(
-    run2.store.state().usage.evalCalls > usageBeforeStop,
-    "stop() with missing results/ must charge conservatively instead of 0"
+  assert.equal(
+    run2.store.state().usage.evalCalls - usageBeforeStop,
+    expectedConservativeCalls,
+    "stop() with missing results/ must charge exact conservative publicNeed"
   );
   assertBudgetInvariant(run2.store);
 
-  // Pass-4 M3 (2): reverse-order terminal guard/novelty duplicate rejection assigns true reason to lower-ordinal ticket
-  // and EXACT_DUPLICATE to higher-ordinal ticket!
-  const runOrd = fixture(t, {
+  // Pass-5 M3: BOTH submission orders for identical terminal guard duplicates give (PARENT_DIFF_LIMIT, EXACT_DUPLICATE)
+  // with 100% consistent state.tickets AND committed state.requests!
+  const runOrdLo = fixture(t, {
     evaluationPolicy: POLICY,
     profile: { slots: 2, batch: 0, islands: 1, minRounds: 4, patience: 4 },
   });
-  const ordBatch = selectBatch(runOrd.store, { ...runOrd.request(), maxSlots: 2 });
-  assert.equal(ordBatch.selected.length, 2);
-  const huge = `score 77\n${"x".repeat(runOrd.store.config().limits.diffBytes + 100)}\n`;
-  runOrd.edit(ordBatch.selected[0], huge);
-  runOrd.edit(ordBatch.selected[1], huge);
-  const hiRes = runOrd.submit(ordBatch.selected[1]);
-  assert.equal(hiRes.status, "REJECTED");
-  assert.equal(hiRes.reason, "PARENT_DIFF_LIMIT");
-  const loRes = runOrd.submit(ordBatch.selected[0]);
-  assert.equal(loRes.status, "REJECTED");
-  assert.equal(loRes.reason, "PARENT_DIFF_LIMIT");
-  assert.equal(runOrd.store.state().tickets[ordBatch.selected[1].ticket.id].reason, "EXACT_DUPLICATE");
-  assert.equal(runOrd.store.state().history[loRes.artifact].ticket, ordBatch.selected[0].ticket.id);
+  const loBatch = selectBatch(runOrdLo.store, { ...runOrdLo.request(), maxSlots: 2 });
+  const huge = `score 77\n${"x".repeat(runOrdLo.store.config().limits.diffBytes + 100)}\n`;
+  runOrdLo.edit(loBatch.selected[0], huge);
+  runOrdLo.edit(loBatch.selected[1], huge);
+  const loFirst0 = runOrdLo.submit(loBatch.selected[0]);
+  const loFirst1 = runOrdLo.submit(loBatch.selected[1]);
+  assert.equal(loFirst0.reason, "PARENT_DIFF_LIMIT");
+  assert.equal(loFirst1.reason, "EXACT_DUPLICATE");
+
+  const runOrdHi = fixture(t, {
+    evaluationPolicy: POLICY,
+    profile: { slots: 2, batch: 0, islands: 1, minRounds: 4, patience: 4 },
+  });
+  const hiBatch = selectBatch(runOrdHi.store, { ...runOrdHi.request(), maxSlots: 2 });
+  runOrdHi.edit(hiBatch.selected[0], huge);
+  runOrdHi.edit(hiBatch.selected[1], huge);
+  const hiSub1 = runOrdHi.submission(hiBatch.selected[1], "Higher ordinal oversized first");
+  assert.throws(() => submit(runOrdHi.store, hiSub1), { code: "ORDINAL_WAIT_TIMEOUT" });
+  const hiSub0Res = runOrdHi.submit(hiBatch.selected[0]);
+  assert.equal(hiSub0Res.reason, "PARENT_DIFF_LIMIT");
+  const hiSub1Res = submit(openRun(runOrdHi.options), hiSub1);
+  assert.equal(hiSub1Res.reason, "EXACT_DUPLICATE");
+  assert.equal(runOrdHi.store.state().history[hiSub0Res.artifact].ticket, hiBatch.selected[0].ticket.id);
 
   // Pass-4 M3 (1): live earlier SELECTED ticket delays later ticket commit cleanly (ORDINAL_WAIT_TIMEOUT keeping completed.json),
   // then retrying later ticket after earlier ticket submits commits cleanly with zero extra eval calls!
@@ -1159,4 +1177,136 @@ test("Pass-3 C1+M1+M4+M5+m1: missing results fails closed, actual detached child
   assert.equal(secondDone.status, "VERIFYING");
   assert.equal(runSel.calls().length, callsAfterFirst, "retrying deferred later ticket must commit from completed.json with 0 extra eval calls");
   assert.ok(callsAfterWait > 0);
+});
+
+test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unknown, stop on superseded dup preserves winner, roleCadence=false diversity, and dual-stream maxBuffer", async t => {
+  // M2: unparseable ps output or missing createdAtMs returns "unknown" (never "match")!
+  assert.equal(evaluatePgidMembers({ pid: 999999, pgid: 999999, start: "ps:old", createdAtMs: Date.now() }, "not-a-pid garbage\n", null), "unknown");
+  assert.equal(evaluatePgidMembers({ pid: 999999, pgid: 999999, start: "ps:old", createdAtMs: Date.now() }, "12345 NotADateAtAll\n", null), "unknown");
+  assert.equal(evaluatePgidMembers({ pid: 999999, pgid: 999999, start: "ps:old" }, "12345 Sat Dec 12 01:00:00 2026\n", null), "unknown");
+  assert.equal(evaluatePgidMembers({ pid: 999999, pgid: 999999, start: "ps:old", createdAtMs: Date.now() }, "", null), "unknown");
+
+  // m1: roleCadence=false with family filtering + forceExploit=true stays within allowed (in-flight family diversity)!
+  const divArms = [
+    { id: "exp-oa", role: "reflective_diff", family: "openai", principal: "a", model: "m1", transport: "t", estimateMs: 1000, estimateMoney: 100, maxMs: 5000, maxMoney: 500 },
+    { id: "str-an", role: "structural_rewrite", family: "anthropic", principal: "b", model: "m2", transport: "t", estimateMs: 1000, estimateMoney: 100, maxMs: 5000, maxMoney: 500 },
+  ];
+  const divChoice = chooseOperators({
+    arms: divArms, historicalArms: divArms, dispatches: [], tickets: {}, rounds: [{ material: false }, { material: false }],
+    ordinal: 1, round: 2,
+    profile: { discount: 900000, ucb: 1000000, latencyPenalty: 0, costPenalty: 0, latencyScaleMs: 60000, moneyScale: 100000,
+      rolePriors: { reflective_diff: 500000, structural_rewrite: 500000, pareto_explore: 500000, combine: 500000, research: 500000 },
+      research: false, combineCooldown: 99 },
+    pair: null, affordable: () => true, version: 2, forceExploit: true, inFlightFamilies: ["openai"], roleCadence: false,
+  });
+  assert.equal(divChoice.arm.family, "anthropic", "roleCadence=false must preserve in-flight family diversity");
+
+  // M1: surviving grandchild after normal leader exit retains per-invocation pid file and is reaped by terminateJobChild!
+  const tmpDir = temp(t);
+  const pidFile = path.join(tmpDir, "grandchild.pid");
+  const gcPidOut = path.join(tmpDir, "gc.pid");
+  const leaderScript = `
+    const fs = require("node:fs");
+    const { spawn } = require("node:child_process");
+    const gc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: "ignore" });
+    fs.writeFileSync(${JSON.stringify(gcPidOut)}, String(gc.pid));
+    gc.unref();
+    process.exit(0);
+  `;
+  const wrapRes = spawnSync(process.execPath, [CHILD_PGID_WRAPPER], {
+    input: JSON.stringify({
+      executable: process.execPath,
+      argv: ["-e", leaderScript],
+      cwd: tmpDir,
+      env: process.env,
+      input: "",
+      maxBuffer: 65536,
+      timeoutMs: 5000,
+      cancelFile: null,
+      pidFile,
+    }),
+    maxBuffer: 262144,
+    timeout: 10000,
+  });
+  assert.equal(wrapRes.status, 0);
+  const gcPid = Number(fs.readFileSync(gcPidOut, "utf8").trim());
+  assert.ok(Number.isSafeInteger(gcPid) && gcPid > 0);
+  assert.equal(fs.existsSync(pidFile), true, "pid file MUST be retained when grandchild survives leader exit");
+  let gcAliveBefore = true;
+  try { process.kill(gcPid, 0); } catch { gcAliveBefore = false; }
+  assert.equal(gcAliveBefore, true);
+  // Place retained pidFile inside a job's pids/ dir and verify terminateJobChild reaps the surviving grandchild!
+  const fakeRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0 } });
+  const fakeJobId = "a".repeat(64);
+  fs.mkdirSync(jobPidsDir(fakeRun.store, fakeJobId), { recursive: true });
+  fs.copyFileSync(pidFile, path.join(jobPidsDir(fakeRun.store, fakeJobId), `${"b".repeat(64)}.pid`));
+  const reaped = terminateJobChild(fakeRun.store, fakeJobId);
+  assert.equal(reaped, true, "terminateJobChild must reap surviving grandchild in -pgid");
+  let gcAliveAfter = true;
+  try { process.kill(gcPid, 0); } catch { gcAliveAfter = false; }
+  assert.equal(gcAliveAfter, false, "surviving grandchild must be dead after terminateJobChild");
+
+  // M5: run-child-pgid.mjs dual-stream near-maxBuffer (900KB stdout + 900KB stderr at 1MB limit) succeeds without ENOBUFS!
+  const limit = 1048576;
+  const dualScript = `
+    process.stdout.write("A".repeat(900000));
+    process.stderr.write("B".repeat(900000));
+  `;
+  const dualWrap = spawnSync(process.execPath, [CHILD_PGID_WRAPPER], {
+    input: JSON.stringify({
+      executable: process.execPath,
+      argv: ["-e", dualScript],
+      cwd: tmpDir,
+      env: process.env,
+      input: "",
+      maxBuffer: limit,
+      timeoutMs: 10000,
+      cancelFile: null,
+      pidFile: null,
+    }),
+    maxBuffer: Math.max(Math.ceil(limit * 4 / 3) * 2 + 262144, 1024 * 1024),
+    timeout: 15000,
+  });
+  assert.equal(dualWrap.status, 0, String(dualWrap.error || dualWrap.stderr));
+  const dualMeta = JSON.parse(dualWrap.stdout.toString("utf8"));
+  assert.equal(dualMeta.errorCode, null);
+  assert.equal(Buffer.from(dualMeta.stdoutB64, "base64").length, 900000);
+  assert.equal(Buffer.from(dualMeta.stderrB64, "base64").length, 900000);
+
+  // M4: stopping a superseded duplicate EVALUATING ticket AFTER the lower-ordinal winner reaches VERIFYING/ADMITTED
+  // MUST NOT overwrite the winning candidate's status to CANCELLED!
+  const runM4 = fixture(t, {
+    evaluationPolicy: POLICY,
+    profile: { slots: 2, batch: 0, islands: 1, minRounds: 4, patience: 4 },
+  });
+  const m4Batch = selectBatch(runM4.store, { ...runM4.request(), maxSlots: 2 });
+  runM4.edit(m4Batch.selected[0], "score 79\nnote shared-winner\n");
+  runM4.edit(m4Batch.selected[1], "score 79\nnote shared-winner\n");
+  runM4.setEvalSleep({ purpose: "validation", ms: 4000 });
+  const subHi = runM4.submission(m4Batch.selected[1], "Higher ordinal duplicate");
+  const hiProc = spawn(process.execPath, [ENGINE_CLI, "submit", "--repo", runM4.repo, "--state-dir", runM4.options.stateDir, "--run", runM4.options.run, "--input", "-", "--json"],
+    { stdio: ["pipe", "pipe", "pipe"], detached: true });
+  hiProc.stdin.write(JSON.stringify(subHi));
+  hiProc.stdin.end();
+  for (let i = 0; i < 60; i++) {
+    if (runM4.store.state().tickets[m4Batch.selected[1].ticket.id]?.status === "EVALUATING") break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.equal(runM4.store.state().tickets[m4Batch.selected[1].ticket.id].status, "EVALUATING");
+  // Kill hiProc so ticket[1] stays in EVALUATING (superseded) while ticket[0] finishes cleanly and gets ADMITTED!
+  try { process.kill(-hiProc.pid, "SIGKILL"); } catch { hiProc.kill("SIGKILL"); }
+  await new Promise(r => hiProc.on("close", r));
+  runM4.setEvalSleep(null);
+  const winSub = runM4.submit(m4Batch.selected[0]);
+  assert.equal(winSub.status, "VERIFYING");
+  passPanel(runM4, winSub);
+  assert.equal(runM4.store.state().history[winSub.artifact].status, "ADMITTED");
+  // Now call stop() while superseded ticket[1] is STILL EVALUATING with same artifact -> winning candidate MUST stay ADMITTED!
+  stop(runM4.store, runM4.request());
+  assert.equal(
+    runM4.store.state().history[winSub.artifact].status,
+    "ADMITTED",
+    "stop() on superseded duplicate ticket must NEVER mark the winning candidate CANCELLED"
+  );
+  assertBudgetInvariant(runM4.store);
 });

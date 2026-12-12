@@ -62,6 +62,10 @@ export function jobChildPidPath(store, jobId) {
   return path.join(jobDir(store, jobId), "child.pid");
 }
 
+export function jobPidsDir(store, jobId) {
+  return path.join(jobDir(store, jobId), "pids");
+}
+
 export function jobLeaseLockPath(store, jobId) {
   return path.join(jobDir(store, jobId), "lease.lock");
 }
@@ -168,36 +172,55 @@ function pgidAlive(pgid) {
   }
 }
 
-function pgidMembersMatch(info) {
+export function evaluatePgidMembers(info, psOutput = null, leaderStart = undefined) {
   if (!Number.isSafeInteger(info?.pgid) || info.pgid <= 0) return "mismatch";
   if (Number.isSafeInteger(info.pid) && info.start) {
     // Both run-child-pgid.mjs and store.mjs use the identical processStart() identity helper.
-    const cur = processStart(info.pid);
+    const cur = leaderStart !== undefined ? leaderStart : processStart(info.pid);
     if (cur !== null) return cur === info.start ? "match" : "mismatch";
   }
-  // Leader may have exited while descendants remain in -pgid; verify group members started at/after marker creation.
-  try {
-    const out = execFileSync("ps", ["-o", "pid=,lstart=", "-g", String(info.pgid)], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    if (!out) return "unknown";
-    if (!Number.isSafeInteger(info.createdAtMs)) return "match";
-    const minTs = info.createdAtMs - 5000;
-    for (const line of out.split("\n")) {
-      const m = /^\s*\d+\s+(.+)$/.exec(line);
-      if (!m) continue;
-      const ts = Date.parse(m[1].trim());
-      if (Number.isFinite(ts) && ts < minTs) return "mismatch";
+  // Leader exited; must positively validate remaining pgid members using createdAtMs + valid parsed ps timestamps!
+  if (!Number.isSafeInteger(info.createdAtMs)) return "unknown";
+  let out = psOutput;
+  if (out === null) {
+    try {
+      out = execFileSync("ps", ["-o", "pid=,lstart=", "-g", String(info.pgid)], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      return "unknown";
     }
-    return "match";
-  } catch {
-    return "unknown";
   }
+  const lines = String(out).trim().split("\n").map(line => line.trim()).filter(Boolean);
+  if (!lines.length) return "unknown";
+  const minTs = info.createdAtMs - 5000;
+  let parsedCount = 0;
+  for (const line of lines) {
+    const m = /^\d+\s+(.+)$/.exec(line);
+    if (!m) return "unknown";
+    const ts = Date.parse(m[1].trim());
+    if (!Number.isFinite(ts)) return "unknown";
+    parsedCount++;
+    if (ts < minTs) return "mismatch";
+  }
+  return parsedCount > 0 ? "match" : "unknown";
 }
 
-export function terminateJobChild(store, jobId) {
-  const pidFile = jobChildPidPath(store, jobId);
+function listJobPidFiles(store, jobId) {
+  const files = [];
+  const legacy = jobChildPidPath(store, jobId);
+  if (exists(legacy)) files.push(legacy);
+  const pidsDir = jobPidsDir(store, jobId);
+  if (exists(pidsDir)) {
+    for (const name of sorted(fs.readdirSync(pidsDir))) {
+      if (name.endsWith(".pid")) files.push(path.join(pidsDir, name));
+    }
+  }
+  return files;
+}
+
+function terminateOnePidFile(pidFile) {
   if (!exists(pidFile)) return true;
   let info;
   try {
@@ -211,14 +234,14 @@ export function terminateJobChild(store, jobId) {
     fs.rmSync(pidFile, { force: true });
     return true;
   }
-  const verdict = pgidMembersMatch(info);
+  const verdict = evaluatePgidMembers(info);
   if (verdict === "mismatch") {
     // Confirmed unrelated process group (PID/PGID reused); safe to drop stale marker without signaling.
     fs.rmSync(pidFile, { force: true });
     return true;
   }
   if (verdict === "unknown") {
-    // Evidence unavailable while -pgid is still alive: retain child.pid and block recovery rather than pretending gone!
+    // Evidence unavailable while -pgid is still alive: retain pid file and block recovery rather than pretending gone!
     return false;
   }
   try { process.kill(-pgid, "SIGTERM"); } catch { /* ignore */ }
@@ -236,6 +259,14 @@ export function terminateJobChild(store, jobId) {
   const gone = !pgidAlive(pgid);
   if (gone) fs.rmSync(pidFile, { force: true });
   return gone;
+}
+
+export function terminateJobChild(store, jobId) {
+  let allGone = true;
+  for (const pidFile of listJobPidFiles(store, jobId)) {
+    if (!terminateOnePidFile(pidFile)) allGone = false;
+  }
+  return allGone;
 }
 
 export function markJobCancelled(store, jobId, reason = "USER_STOP") {
@@ -572,7 +603,15 @@ export function cleanupJob(store, jobId, requestId = null, cacheEntries = []) {
     writeJSON(file, receipt);
   }
   if (exists(dir)) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    const childrenGone = terminateJobChild(store, jobId);
+    if (childrenGone) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } else {
+      // Preserve unresolved PID evidence in pids/ and child.pid instead of silently deleting it!
+      for (const name of ["plan.json", "lease.json", "completed.json", "cancel.json", "results"]) {
+        fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+      }
+    }
   }
   if (requestId) {
     const ptr = requestPointerPath(store, requestId);
@@ -596,12 +635,19 @@ export class JobExecutor {
     this.coordinatorKey = coordinatorKey;
     this.lease = lease;
     this.resultsDir = path.join(jobDir(store, plan.id), "results");
+    this.pidsDir = jobPidsDir(store, plan.id);
     mkdir(this.resultsDir);
+    mkdir(this.pidsDir);
     this.cache = new Map();
     this.operations = [];
     this.operationAmounts = new Map();
     this.cancelFile = jobCancelPath(store, plan.id);
     this.pidFile = jobChildPidPath(store, plan.id);
+  }
+
+  pidFileFor(invocationId) {
+    const opKey = hash("job-operation", [this.plan.contractHash, this.plan.id, invocationId]);
+    return path.join(this.pidsDir, `${opKey}.pid`);
   }
 
   operationManifest() {
