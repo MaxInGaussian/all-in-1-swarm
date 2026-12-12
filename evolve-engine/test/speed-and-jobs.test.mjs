@@ -13,10 +13,11 @@ import {
 import { candidateLabel, shortCandidateTag } from "../lib/logger.mjs";
 import { chooseOperators } from "../lib/bandit.mjs";
 import {
-  JobExecutor, assertActiveLease, evaluatePgidMembers, jobDir, jobPidsDir,
+  JobExecutor, assertActiveLease, createJobRecord, evaluatePgidMembers, jobDir, jobPidsDir,
   listJobOperations, readJobPlan, readRequestPointer, requestPointerPath,
   terminateJobChild, writeJobLease,
 } from "../lib/evaluation-jobs.mjs";
+import { wrapperMaxBuffer } from "../lib/evaluate.mjs";
 import { fixture, proposer, reviewer, temp, veto } from "./fixtures.mjs";
 
 const ENGINE_CLI = fileURLToPath(new URL("../bin/all-in-1-swarm-evolve.mjs", import.meta.url));
@@ -1246,7 +1247,7 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   try { process.kill(gcPid, 0); } catch { gcAliveAfter = false; }
   assert.equal(gcAliveAfter, false, "surviving grandchild must be dead after terminateJobChild");
 
-  // M5: run-child-pgid.mjs dual-stream near-maxBuffer (900KB stdout + 900KB stderr at 1MB limit) succeeds without ENOBUFS!
+  // M5 + m1: run-child-pgid.mjs dual-stream near-maxBuffer using production wrapperMaxBuffer() succeeds without ENOBUFS!
   const limit = 1048576;
   const dualScript = `
     process.stdout.write("A".repeat(900000));
@@ -1264,7 +1265,7 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
       cancelFile: null,
       pidFile: null,
     }),
-    maxBuffer: Math.max(Math.ceil(limit * 4 / 3) * 2 + 262144, 1024 * 1024),
+    maxBuffer: wrapperMaxBuffer(limit),
     timeout: 15000,
   });
   assert.equal(dualWrap.status, 0, String(dualWrap.error || dualWrap.stderr));
@@ -1272,6 +1273,114 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(dualMeta.errorCode, null);
   assert.equal(Buffer.from(dualMeta.stdoutB64, "base64").length, 900000);
   assert.equal(Buffer.from(dualMeta.stderrB64, "base64").length, 900000);
+
+  // Pass-6 M2: reused PGID with January createdAtMs and December replacement leader MUST return "unknown" (never "match")!
+  const janMs = Date.parse("2026-01-10T00:00:00Z");
+  assert.equal(
+    evaluatePgidMembers(
+      { pid: 44444, pgid: 44444, start: "ps:old", createdAtMs: janMs, maxEndAtMs: janMs + 60000 },
+      "44444 Sat Dec 12 01:00:00 2026\n",
+      null
+    ),
+    "unknown",
+    "reused PGID with replacement leader demonstrably newer than createdAtMs must return unknown"
+  );
+  assert.equal(
+    evaluatePgidMembers(
+      { pid: 44444, pgid: 44444, start: "ps:old", createdAtMs: janMs },
+      "44445 Sat Dec 12 01:00:00 2026\n",
+      null
+    ),
+    "unknown",
+    "member started demonstrably after leader lifetime must return unknown"
+  );
+
+  // Pass-6 M3: async spawn failure (nonexistent executable) emits strictly ONE valid JSON object!
+  const missingExecWrap = spawnSync(process.execPath, [CHILD_PGID_WRAPPER], {
+    input: JSON.stringify({
+      executable: "/nonexistent/binary/path/hdw-missing-bin",
+      argv: [],
+      cwd: tmpDir,
+      env: process.env,
+      input: "",
+      maxBuffer: 65536,
+      timeoutMs: 5000,
+      cancelFile: null,
+      pidFile: null,
+    }),
+    maxBuffer: wrapperMaxBuffer(65536),
+    timeout: 10000,
+  });
+  assert.equal(missingExecWrap.status, 0);
+  const missingMeta = JSON.parse(missingExecWrap.stdout.toString("utf8"));
+  assert.equal(missingMeta.errorCode, "ENOENT");
+
+  // Pass-6 M4: residual committed job directory + request pointer left after state.json commit is cleaned up on idempotent retry!
+  const runClean = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1 } });
+  const sc = runClean.select();
+  runClean.edit(sc, "score 72\nnote committed-cleanup\n");
+  const subClean = runClean.submission(sc, "Residual cleanup test");
+  const firstCleanRes = submit(runClean.store, subClean);
+  assert.equal(firstCleanRes.status, "VERIFYING");
+  const callsAfterClean = runClean.calls().length;
+  const usageAfterClean = canonical(runClean.store.state().usage);
+  // Simulate crash right between writeJSON(state.json) and cleanupJob(): recreate an unowned residual job + request pointer!
+  const residualJobId = "c".repeat(64);
+  const residualPlan = {
+    version: 1, id: residualJobId, kind: "submit", requestId: subClean.requestId,
+    inputHash: hash("request", ["submit", subClean]), contractHash: runClean.store.config().contractHash,
+    ticketId: sc.ticket.id, fencingToken: "d".repeat(64),
+  };
+  createJobRecord(runClean.store, residualPlan, subClean.requestId, residualPlan.inputHash, runClean.store.inputs().coordinatorKey);
+  assert.equal(fs.existsSync(jobDir(runClean.store, residualJobId)), true);
+  assert.equal(fs.existsSync(requestPointerPath(runClean.store, subClean.requestId)), true);
+  // Idempotent retry returns exact cached response, cleans up residual job & pointer, with 0 extra eval calls & 0 double charges!
+  const retryCleanRes = submit(openRun(runClean.options), subClean);
+  assert.equal(canonical(retryCleanRes), canonical(firstCleanRes));
+  assert.equal(fs.existsSync(jobDir(runClean.store, residualJobId)), false, "residual committed job dir must be cleaned up on retry");
+  assert.equal(fs.existsSync(requestPointerPath(runClean.store, subClean.requestId)), false, "residual request pointer must be cleaned up on retry");
+  assert.equal(runClean.calls().length, callsAfterClean);
+  assert.equal(canonical(runClean.store.state().usage), usageAfterClean);
+
+  // Pass-6 M1: 3-ticket round [T0, T1, T2]: T2 is EVALUATING, T1 hits early structural-duplicate/guard deferral while T0 is SELECTED ->
+  // T1 defers with ORDINAL_WAIT_TIMEOUT and MUST NOT prematurely cancel T2's active job!
+  const run3 = fixture(t, {
+    evaluationPolicy: POLICY,
+    arms: [
+      proposer("reflective_diff", "openai", { principal: "oa-1", model: "m-oa" }),
+      proposer("structural_rewrite", "anthropic", { principal: "an-1", model: "m-an" }),
+      proposer("pareto_explore", "google", { principal: "gg-1", model: "m-gg" }),
+    ],
+    profile: { slots: 3, batch: 0, islands: 1, minRounds: 4, patience: 4 },
+  });
+  const b3 = selectBatch(run3.store, { ...run3.request(), maxSlots: 3 });
+  assert.equal(b3.selected.length, 3);
+  run3.edit(b3.selected[0], "score 70\nnote t0-unique\n");
+  // Make T1 and T2 submit the same content, where T2 starts EVALUATING first, and T1 has a guard error (same huge content? No, T2 must be EVALUATING so use valid small content that is a structural duplicate? Even simpler: T2 is EVALUATING valid candidate, T1 submits IDENTICAL content with an earlier-round structural duplicate — wait: if T2 passed preNovelty, T1 passes preNovelty unless T1 has a guard failure! Use T1 & T2 with identical content where T1 has a smaller editBudget or test guard deferral directly: T2 is EVALUATING, T1 submits valid identical content? If T2 is EVALUATING and T1 submits identical content with reason != null, T1 defers BEFORE cancelling T2!).
+  // Set T2 to EVALUATING on a valid candidate, and simulate T1 hitting a guard failure (PARENT_UNIT_LIMIT / DIFF_LIMIT) on the same artifact? No, identical snapshot has identical diff; instead check T1 hits STRUCTURAL_DUPLICATE by setting T1's ordinal >= novelty threshold (or checking T1's cancel file is NOT created when T1 defers!).
+  // Actually: in run3, admit an earlier-round candidate C1 so T1 (non-small edit close to C1) would hit STRUCTURAL_DUPLICATE, OR test directly with T2 EVALUATING and T1 hitting guard deferral (oversized edit while T0 is SELECTED -> T2 untouched!).
+  run3.edit(b3.selected[2], "score 78\nnote t2-running\n");
+  run3.setEvalSleep({ purpose: "validation", ms: 4000 });
+  const subT2 = run3.submission(b3.selected[2], "T2 evaluating");
+  const t2Proc = spawn(process.execPath, [ENGINE_CLI, "submit", "--repo", run3.repo, "--state-dir", run3.options.stateDir, "--run", run3.options.run, "--input", "-", "--json"],
+    { stdio: ["pipe", "pipe", "pipe"], detached: true });
+  t2Proc.stdin.write(JSON.stringify(subT2));
+  t2Proc.stdin.end();
+  for (let i = 0; i < 60; i++) {
+    if (run3.store.state().tickets[b3.selected[2].ticket.id]?.status === "EVALUATING") break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  const t2JobId = run3.store.state().tickets[b3.selected[2].ticket.id].activeJob;
+  assert.ok(t2JobId);
+  // T1 submits an oversized candidate while T0 is still SELECTED -> T1 defers with ORDINAL_WAIT_TIMEOUT, and T2's job MUST NOT be cancelled!
+  const huge3 = `score 77\n${"x".repeat(run3.store.config().limits.diffBytes + 100)}\n`;
+  run3.edit(b3.selected[1], huge3);
+  assert.throws(() => run3.submit(b3.selected[1]), { code: "ORDINAL_WAIT_TIMEOUT" });
+  assert.equal(fs.existsSync(path.join(jobDir(run3.store, t2JobId), "cancel.json")), false, "deferred T1 must never cancel T2's active job");
+  try { process.kill(-t2Proc.pid, "SIGKILL"); } catch { t2Proc.kill("SIGKILL"); }
+  await new Promise(r => t2Proc.on("close", r));
+  run3.setEvalSleep(null);
+  stop(run3.store, run3.request());
 
   // M4: stopping a superseded duplicate EVALUATING ticket AFTER the lower-ordinal winner reaches VERIFYING/ADMITTED
   // MUST NOT overwrite the winning candidate's status to CANCELLED!

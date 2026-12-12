@@ -32,7 +32,8 @@ import { Store, Transaction, atomicWrite, ownerHasExited, recoverApply, withLock
 import {
   JobExecutor, assertActiveLease, claimExistingJob, cleanupJob, createJobRecord, fencingTokenFor,
   jobIdFor, markJobCancelled, planRefHash, readJobCompleted, readJobLease, readJobPlan,
-  recoverOwnedJobLease, releaseJobLease, stateOwnsJob, totalJobActuals, validateCacheEntries, writeJobCompleted,
+  readRequestPointer, recoverOwnedJobLease, releaseJobLease, stateOwnsJob, stateReferencesJobId,
+  totalJobActuals, validateCacheEntries, writeJobCompleted,
 } from "./evaluation-jobs.mjs";
 import {
   buildScoreSummary, candidateIndices, createInitProgressTracker, formatCoordDelta, formatCoordValue,
@@ -907,6 +908,35 @@ function ensureRoundSnapshot(config, state) {
   return state.roundSnapshot;
 }
 
+function reconcileCommittedRequestJob(store, config, state, reqId, coordinatorKey) {
+  let ptr;
+  try {
+    ptr = readRequestPointer(store, reqId);
+  } catch {
+    return;
+  }
+  if (!ptr) return;
+  let plan;
+  try {
+    plan = readJobPlan(store, ptr.jobId, coordinatorKey);
+  } catch {
+    return;
+  }
+  if (!plan || plan.id !== ptr.jobId || stateOwnsJob(state, plan) || stateReferencesJobId(state, ptr.jobId)) {
+    return;
+  }
+  let cacheEntries = [];
+  try {
+    const completed = readJobCompleted(store, ptr.jobId, coordinatorKey, plan);
+    if (completed?.cacheEntries?.length) {
+      cacheEntries = validateCacheEntries(store, config, completed.cacheEntries, readReflectionReceipt);
+    }
+  } catch {
+    cacheEntries = [];
+  }
+  cleanupJob(store, ptr.jobId, reqId, cacheEntries);
+}
+
 function earlierPendingOrdinalState(store, state, plan) {
   if (plan.kind !== "submit" && plan.kind !== "retry-eval") {
     return { blocked: false, liveEvaluating: false, hasSelected: false };
@@ -1118,6 +1148,7 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
       const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
       if (cached) {
         requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+        reconcileCommittedRequestJob(store, freshConfig, state, reqId, coordinatorKey);
         return { retry: false, response: store.json(cached.resultHash) };
       }
       assertActiveLease(store, plan.id, lease);
@@ -1221,6 +1252,7 @@ function submitFenced(store, input) {
       const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
       if (cached) {
         requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+        reconcileCommittedRequestJob(store, config, state, reqId, inputs.coordinatorKey);
         return { done: true, response: store.json(cached.resultHash) };
       }
       const existing = claimExistingJob(store, state, reqId, inputHash, inputs.coordinatorKey);
@@ -1301,20 +1333,22 @@ function submitFenced(store, input) {
         priorTicket.ordinal > ticket.ordinal &&
         priorTicket.status === "EVALUATING"
       );
-      if (reason && (!prior || supersedeHigherOrdinal)) {
-        const waitAction = checkEarlierOrdinalForEarlyTerminal();
-        if (waitAction) return waitAction;
-      }
-      if (supersedeHigherOrdinal) {
+      const applySupersedeHigherOrdinal = () => {
+        if (!supersedeHigherOrdinal) return;
         if (priorTicket.activeJob) {
           markJobCancelled(store, priorTicket.activeJob, "ORDINAL_DUPLICATE_SUPERSEDED");
           priorTicket.duplicateSupersededBy = ticket.id;
         }
         candidate.displaySeq = prior.displaySeq;
+      };
+      if (reason && (!prior || supersedeHigherOrdinal)) {
+        const waitAction = checkEarlierOrdinalForEarlyTerminal();
+        if (waitAction) return waitAction;
       }
       if (reason || (prior && !supersedeHigherOrdinal)) {
         const isDupOfPrior = Boolean(prior && !supersedeHigherOrdinal);
         if (!isDupOfPrior) {
+          applySupersedeHigherOrdinal();
           if (!supersedeHigherOrdinal) assignDisplaySeq(config, state, candidate);
           state.history[candidate.artifact] = candidate;
           candidate.eval = store.receipt({ ticket: ticket.id, stage: "guard", decision: reason });
@@ -1344,6 +1378,7 @@ function submitFenced(store, input) {
       if (!novelty.allowed) {
         const waitAction = checkEarlierOrdinalForEarlyTerminal();
         if (waitAction) return waitAction;
+        applySupersedeHigherOrdinal();
         if (!supersedeHigherOrdinal) assignDisplaySeq(config, state, candidate);
         state.history[candidate.artifact] = candidate;
         candidate.eval = store.receipt({ ticket: ticket.id, stage: "novelty", decision: "STRUCTURAL_DUPLICATE" });
@@ -1353,6 +1388,8 @@ function submitFenced(store, input) {
         });
         return commitEarly(out);
       }
+      // All potentially deferring checks passed — now safe to supersede the higher-ordinal evaluating job!
+      applySupersedeHigherOrdinal();
       if (!supersedeHigherOrdinal) assignDisplaySeq(config, state, candidate);
       state.history[candidate.artifact] = candidate;
       const control = [baselineOf(state), ...ticket.parents.map(id => state.history[id])]
@@ -1546,6 +1583,7 @@ function retryEvalFenced(store, input) {
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+      reconcileCommittedRequestJob(store, config, state, reqId, inputs.coordinatorKey);
       return { done: true, response: store.json(cached.resultHash) };
     }
     const existing = claimExistingJob(store, state, reqId, inputHash, inputs.coordinatorKey);
@@ -1720,6 +1758,7 @@ function verifyEvalFenced(store, input) {
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+      reconcileCommittedRequestJob(store, config, state, reqId, inputs.coordinatorKey);
       return { done: true, response: store.json(cached.resultHash) };
     }
     const existing = claimExistingJob(store, state, reqId, inputHash, inputs.coordinatorKey);
@@ -1819,6 +1858,7 @@ function verifyEvalFenced(store, input) {
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+      reconcileCommittedRequestJob(store, freshConfig, state, reqId, coordinatorKey);
       return store.json(cached.resultHash);
     }
     assertActiveLease(store, plan.id, lease);
@@ -2178,6 +2218,7 @@ function completeReleaseFenced(store, originalId) {
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+      reconcileCommittedRequestJob(store, config, state, reqId, inputs.coordinatorKey);
       return { done: true, response: store.json(cached.resultHash) };
     }
     // Enforce strictly ONE release job per frozen finalist: recover dead release job or return BUSY if live.
@@ -2275,6 +2316,7 @@ function completeReleaseFenced(store, originalId) {
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+      reconcileCommittedRequestJob(store, freshConfig, state, reqId, coordinatorKey);
       return store.json(cached.resultHash);
     }
     assertActiveLease(store, plan.id, lease);

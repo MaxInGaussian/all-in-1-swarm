@@ -249,6 +249,9 @@ function checkedFile(file, digest) {
   return resolved;
 }
 
+export const wrapperMaxBuffer = maxOutputBytes =>
+  Math.max(Math.ceil(maxOutputBytes * 4 / 3) * 2 + 262144, 1024 * 1024);
+
 function runProcess(store, config, inputs, runner, invocation) {
   const { candidates, purpose, cases, split, seed, block, panel, boundary: _boundary } = invocation;
   assertRunnerBoundary(runner, purpose === "hidden");
@@ -295,7 +298,7 @@ function runProcess(store, config, inputs, runner, invocation) {
           pidFile: invocation.pidFile ?? null,
         }),
         // Wrapper base64-encodes both stdout and stderr (up to 4/3x each), so size parent maxBuffer accordingly (M5).
-        maxBuffer: Math.max(Math.ceil(runner.maxOutputBytes * 4 / 3) * 2 + 262144, 1024 * 1024),
+        maxBuffer: wrapperMaxBuffer(runner.maxOutputBytes),
         timeout: runner.timeoutMs + 5000,
         killSignal: "SIGKILL",
       });
@@ -308,14 +311,24 @@ function runProcess(store, config, inputs, runner, invocation) {
           stderr: wrapped.stderr ?? Buffer.alloc(0),
         };
       } else {
-        const meta = JSON.parse(wrapped.stdout.toString("utf8"));
-        child = {
-          error: meta.errorCode ? { code: meta.errorCode } : null,
-          status: meta.status,
-          signal: meta.signal,
-          stdout: Buffer.from(meta.stdoutB64 || "", "base64"),
-          stderr: Buffer.from(meta.stderrB64 || "", "base64"),
-        };
+        try {
+          const meta = JSON.parse(wrapped.stdout.toString("utf8"));
+          child = {
+            error: meta.errorCode ? { code: meta.errorCode } : null,
+            status: meta.status,
+            signal: meta.signal,
+            stdout: Buffer.from(meta.stdoutB64 || "", "base64"),
+            stderr: Buffer.from(meta.stderrB64 || "", "base64"),
+          };
+        } catch {
+          child = {
+            error: { code: "SPAWN_WRAPPER_MALFORMED" },
+            status: wrapped.status,
+            signal: wrapped.signal,
+            stdout: Buffer.alloc(0),
+            stderr: wrapped.stderr ?? Buffer.alloc(0),
+          };
+        }
       }
     } else {
       child = spawnSync(executable, argv, { cwd: workspaces[0], input: canonical(request),

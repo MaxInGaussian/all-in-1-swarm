@@ -16,6 +16,35 @@ let timedOut = false;
 let cancelled = false;
 let killing = false;
 let hardTimer = null;
+let settled = false;
+
+const createdAtMs = Date.now();
+const maxEndAtMs = createdAtMs + (Number.isSafeInteger(timeoutMs) ? timeoutMs : 60000) + 5000;
+
+function writePidRecord(extra = {}) {
+  if (!pidFile || !child.pid) return;
+  try {
+    const start = processStart(child.pid);
+    const tmp = `${pidFile}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({
+      pid: child.pid,
+      pgid: child.pid,
+      start,
+      createdAtMs,
+      maxEndAtMs,
+      ...extra,
+    }), { mode: 0o600 });
+    fs.renameSync(tmp, pidFile);
+  } catch {
+    // best-effort pid tracking
+  }
+}
+
+function emitOnce(payload) {
+  if (settled) return;
+  settled = true;
+  process.stdout.write(JSON.stringify(payload));
+}
 
 const child = spawn(executable, argv, {
   cwd,
@@ -24,21 +53,7 @@ const child = spawn(executable, argv, {
   stdio: ["pipe", "pipe", "pipe"],
 });
 
-if (pidFile && child.pid) {
-  try {
-    const start = processStart(child.pid);
-    const tmp = `${pidFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify({
-      pid: child.pid,
-      pgid: child.pid,
-      start,
-      createdAtMs: Date.now(),
-    }), { mode: 0o600 });
-    fs.renameSync(tmp, pidFile);
-  } catch {
-    // best-effort pid tracking
-  }
-}
+writePidRecord();
 
 function killTree() {
   if (killing || !child.pid) return;
@@ -107,14 +122,14 @@ function cleanupTimers() {
 child.on("error", err => {
   cleanupTimers();
   if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
-  process.stdout.write(JSON.stringify({
+  emitOnce({
     errorCode: err.code || "SPAWN_ERROR",
     status: null,
     signal: null,
     cancelled,
     stdoutB64: Buffer.concat(stdoutBufs).toString("base64"),
     stderrB64: Buffer.concat(stderrBufs).toString("base64"),
-  }));
+  });
 });
 
 child.on("close", (status, signal) => {
@@ -123,7 +138,7 @@ child.on("close", (status, signal) => {
     // Reap any surviving descendants still in the detached process group.
     try { process.kill(-child.pid, "SIGKILL"); } catch { /* ignore */ }
   }
-  // Retain child.pid if any descendant process is still alive in -child.pid so recovery can track and reap it.
+  // Retain pidFile (recording leaderExitedAtMs) if any descendant process is still alive in -child.pid.
   let pgidStillAlive = false;
   if (child.pid) {
     try {
@@ -133,14 +148,20 @@ child.on("close", (status, signal) => {
       pgidStillAlive = err?.code === "EPERM";
     }
   }
-  if (pidFile && !pgidStillAlive) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
+  if (pidFile) {
+    if (pgidStillAlive) {
+      writePidRecord({ leaderExitedAtMs: Date.now() });
+    } else {
+      try { fs.unlinkSync(pidFile); } catch { /* ignore */ }
+    }
+  }
   const errorCode = cancelled ? "ECANCELLED" : timedOut ? "ETIMEDOUT" : overBuffer ? "ENOBUFS" : null;
-  process.stdout.write(JSON.stringify({
+  emitOnce({
     errorCode,
     status,
     signal,
     cancelled,
     stdoutB64: Buffer.concat(stdoutBufs).toString("base64"),
     stderrB64: Buffer.concat(stderrBufs).toString("base64"),
-  }));
+  });
 });

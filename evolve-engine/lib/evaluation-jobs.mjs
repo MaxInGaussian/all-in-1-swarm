@@ -179,7 +179,7 @@ export function evaluatePgidMembers(info, psOutput = null, leaderStart = undefin
     const cur = leaderStart !== undefined ? leaderStart : processStart(info.pid);
     if (cur !== null) return cur === info.start ? "match" : "mismatch";
   }
-  // Leader exited; must positively validate remaining pgid members using createdAtMs + valid parsed ps timestamps!
+  // Leader exited; must positively validate remaining pgid members are strictly bounded inside the leader's lifetime!
   if (!Number.isSafeInteger(info.createdAtMs)) return "unknown";
   let out = psOutput;
   if (out === null) {
@@ -195,14 +195,23 @@ export function evaluatePgidMembers(info, psOutput = null, leaderStart = undefin
   const lines = String(out).trim().split("\n").map(line => line.trim()).filter(Boolean);
   if (!lines.length) return "unknown";
   const minTs = info.createdAtMs - 5000;
+  const upperTs = Number.isSafeInteger(info.leaderExitedAtMs)
+    ? info.leaderExitedAtMs + 5000
+    : Number.isSafeInteger(info.maxEndAtMs)
+      ? info.maxEndAtMs
+      : info.createdAtMs + 60000;
   let parsedCount = 0;
   for (const line of lines) {
-    const m = /^\d+\s+(.+)$/.exec(line);
+    const m = /^(\d+)\s+(.+)$/.exec(line);
     if (!m) return "unknown";
-    const ts = Date.parse(m[1].trim());
+    const memberPid = Number(m[1]);
+    const ts = Date.parse(m[2].trim());
     if (!Number.isFinite(ts)) return "unknown";
     parsedCount++;
     if (ts < minTs) return "mismatch";
+    // A process started after the leader's lifetime (or a replacement leader with pid === pgid after original leader exited)
+    // cannot be positively established as our child — return "unknown" so we never signal a reused PGID!
+    if (ts > upperTs || memberPid === info.pgid) return "unknown";
   }
   return parsedCount > 0 ? "match" : "unknown";
 }
