@@ -284,10 +284,10 @@ function projectObjectives(coords, vector) {
 function buildCandidateTags(archive, tickets, history) {
   const tags = new Map();
   if (archive?.baseline) tags.set(archive.baseline, "C0");
-  let idx = 1;
+  let idx = Object.keys(tickets || {}).length+1;
   const ordered = Object.values(tickets || {}).sort((a, b) => (a?.ordinal || 0) - (b?.ordinal || 0));
   for (const t of ordered) {
-    if (t?.artifact && !tags.has(t.artifact)) tags.set(t.artifact, `C${idx++}`);
+    if (t?.artifact && !tags.has(t.artifact)) tags.set(t.artifact, `C${t.ordinal+1}`);
   }
   for (const id of Object.keys(history || {}).sort(compareUtf8)) {
     if (!tags.has(id)) tags.set(id, `C${idx++}`);
@@ -511,7 +511,7 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
     if (
       !initConfig ||
       typeof initConfig !== "object" ||
-      ![1, 2].includes(initConfig.version) ||
+      ![1, 2, 3].includes(initConfig.version) ||
       initConfig.runId !== runId ||
       initConfig.repo !== expectedConfigRepo ||
       !VALID_EVOLVE_MODES.has(initConfig.mode) ||
@@ -605,7 +605,7 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
     typeof config !== "object" ||
     !state ||
     typeof state !== "object" ||
-    ![1, 2].includes(config.version) ||
+    ![1, 2, 3].includes(config.version) ||
     state.version !== config.version ||
     config.runId !== runId ||
     config.repo !== expectedConfigRepo ||
@@ -624,6 +624,27 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
     };
   }
 
+  const runKey = engineHash("run",[config.repo,runId]);
+  let projection = null;
+  if (state.projectionHash || config.version === 3) {
+    try {
+      projection = readRegularJsonSafe(realRunDir,"projection.json");
+      if (projection.schema_version !== 3 || projection.rev !== state.rev || projection.runKey !== runKey ||
+          projection.contract !== config.contractHash || projection.runId !== runId || projection.mode !== config.mode ||
+          projection.endpoint !== config.release?.endpoint || projection.phase !== state.phase || !Array.isArray(projection.active) ||
+          projection.active.some(t=>state.tickets?.[t.id]?.status!==t.status) || engineHash("projection",projection) !== state.projectionHash)
+        throw new Error();
+    } catch {
+      return {ok:false,pending:false,integrityError:"Public projection is missing or stale.",snapshot:null};
+    }
+  }
+  if (projection) {
+    // Keep legacy round detail and independent finalist verification in the bridge.
+    const {phase,reason,round,usage,finalist,attempts,active,limits} = projection;
+    state = {...state, phase, reason, round, usage, finalist, nextAttempt:attempts ?? state.nextAttempt,
+      activeTickets:active.map(t=>t.id),activeTicket:active[0]?.id ?? null};
+    config = {...config,limits};
+  }
   const coords = Array.isArray(config.evaluation?.coords) ? config.evaluation.coords : [];
   const combinedCoord = coords.find((c) => c?.source === "combined")?.id || "combined";
   const endpoint = config.release?.endpoint || combinedCoord;
@@ -634,7 +655,7 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
   const ledger = Array.isArray(state.ledger) ? state.ledger : [];
   const rawRounds = Array.isArray(state.rounds) ? state.rounds : [];
 
-  const baselineArtifact = archive.baseline || "";
+  const baselineArtifact = projection?.baseline ?? archive.baseline ?? "";
   const baselineRec = baselineArtifact ? history[baselineArtifact] || null : null;
   const baselineScalar = Number.isFinite(baselineRec?.scalar) ? baselineRec.scalar : 0;
   const baselineEndpoint = Number.isFinite(baselineRec?.vector?.[endpoint])
@@ -644,19 +665,12 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
   const admittedIds = Array.isArray(archive.admitted) ? archive.admitted : [];
   const candidateTags = buildCandidateTags(archive, tickets, history);
   const dispatches = Array.isArray(state.dispatches) ? state.dispatches : [];
-  let bestScalar = baselineScalar;
-  let bestEndpoint = baselineEndpoint;
-  let bestRec = baselineRec;
-  for (const id of admittedIds) {
-    const rec = history[id];
-    if (!rec) continue;
-    if (Number.isFinite(rec.scalar) && rec.scalar > bestScalar) {
-      bestScalar = rec.scalar;
-      bestRec = rec;
-    }
-    const ep = rec.vector?.[endpoint];
-    if (Number.isFinite(ep) && ep > bestEndpoint) bestEndpoint = ep;
-  }
+  const bestRec = projection ? projection.candidate : admittedIds.map(id=>history[id])
+    .filter(x=>x && x.correct!==false && coords.every(c=>(x.vector?.[c.id] ?? 0) >=
+      Math.max(c.hardFloor ?? 0,config.release?.floors?.[c.id] ?? 0)))
+    .sort((a,b)=>(b.vector?.[endpoint] ?? b.scalar)-(a.vector?.[endpoint] ?? a.scalar) || b.scalar-a.scalar)[0] ?? baselineRec;
+  const bestScalar = bestRec?.scalar ?? 0;
+  const bestEndpoint = projection?.best ?? bestRec?.vector?.[endpoint] ?? bestScalar;
 
   const rounds = [];
   let prevBest = baselineScalar;
@@ -900,11 +914,12 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
     hasPendingApplyJournal = err?.code !== "ENOENT";
   }
 
-  const totalAdmitted = Math.max(0, admittedIds.length - (baselineArtifact ? 1 : 0));
-  const totalTickets = Object.values(tickets).length;
-  const totalVetoed = Object.values(tickets).filter((t) => t?.reason === "HARD_VETO").length;
+  const totalAdmitted = Math.max(0, (projection?.admitted ?? admittedIds.length) - (baselineArtifact ? 1 : 0));
+  const totalTickets = projection?.tickets ?? Object.values(tickets).length;
+  const totalVetoed = projection?.vetoed ?? Object.values(tickets).filter((t) => t?.reason === "HARD_VETO").length;
 
   const snapshot = {
+    runKey, projection,
     runId: config.runId,
     mode: config.mode,
     goal: String(config.goal || ""),
@@ -930,15 +945,15 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
       objectives: baselineRec?.vector ? projectObjectives(coords, baselineRec.vector) : [],
     },
     best: {
-      artifact: bestRec?.artifact || baselineArtifact,
-      tag: candidateTags.get(bestRec?.artifact || baselineArtifact) || "C0",
+      artifact: bestRec?.artifact ?? "",
+      tag: bestRec?.tag ?? candidateTags.get(bestRec?.artifact) ?? "—",
       scalar: bestScalar,
       endpointScore: bestEndpoint,
       objectives: bestRec?.vector ? projectObjectives(coords, bestRec.vector) : [],
-      hv: rounds.length > 0 ? rounds[rounds.length - 1].hv : 0,
+      hv: projection?.hv ?? (rounds.length > 0 ? rounds[rounds.length - 1].hv : 0),
     },
-    frontierCount: Array.isArray(archive.front) ? archive.front.length : 0,
-    frontierTags: Array.isArray(archive.front)
+    frontierCount: projection?.frontier?.length ?? archive.front?.length ?? 0,
+    frontierTags: projection?.frontier ? projection.frontier.map(x=>x.tag) : Array.isArray(archive.front)
       ? archive.front.map((id) => candidateTags.get(id) || id.slice(0, 6))
       : [],
     totalAdmitted,

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   canonical, compare, hash, isHash, isId, isNatural, isRecord, requireThat, shape,
@@ -15,6 +17,9 @@ const related = (reviewer, author) => reviewer.family === "unknown" || author.fa
   reviewer.family === author.family;
 
 export function selectPanel(reviewers, author, affordable = () => true) {
+  const excluded = new Set([author.principal, author.critic, author.integrator, ...(author.contributors ?? [])]
+    .map(x => x?.principal ?? x));
+  reviewers = reviewers.filter(x => !excluded.has(x.principal));
   const external = reviewers.filter(item => !item.native && item.family !== "unknown");
   const native = reviewers.filter(item => item.native && item.principal !== author.principal);
   const families = new Set(external.map(item => item.family)).size;
@@ -71,8 +76,8 @@ export function currentVotes(state, ticket) {
 
 export function expectedSeat(state, ticket) {
   const votes = currentVotes(state, ticket);
-  if (votes.some(vote => vote.verdict === "VETO")) return null;
-  const seat = ticket.panel.findIndex((_, index) => !votes.some(vote => vote.seat === index && vote.verdict === "PASS"));
+  if (!ticket.blindPanel && votes.some(vote => vote.verdict === "VETO")) return null;
+  const seat = ticket.panel.findIndex((_, index) => !votes.some(vote => vote.seat === index && (vote.verdict === "PASS" || ticket.blindPanel && vote.verdict==="VETO")));
   return seat < 0 ? null : seat;
 }
 
@@ -90,7 +95,7 @@ export function splitRound(ledger, tickets) {
 }
 
 const builtInRules = ["correctness", "scope", "evidence-integrity", "regression", "resource"];
-export function validateVote(verdict, findings, config, replay) {
+export function validateVote(verdict, findings, config, replay, bundle) {
   requireThat(["PASS", "VETO", "INCOMPLETE"].includes(verdict) && Array.isArray(findings), "INVALID_VOTE");
   const rules = new Set([...builtInRules, ...config.evaluation.invariants.map(x => x.id)]);
   const unitIds = new Set(config.scope.map(x => x.id));
@@ -103,8 +108,15 @@ export function validateVote(verdict, findings, config, replay) {
     return finding;
   });
   const hard = checked.filter(item => item.kind === "hard");
-  const evidencePinned = item => item.evidence.some(ref =>
-    ref === replay || /^\S+:[1-9]\d*(?:-[1-9]\d*)?$/.test(ref) || /^counterexample:\s*\S/.test(ref));
+  const evidencePinned = item => item.evidence.length > 0 && item.evidence.every(ref => {
+    if (ref === replay || /^counterexample:\s*\S/.test(ref)) return true;
+    const m = /^(.+):([1-9]\d*)(?:-([1-9]\d*))?$/.exec(ref);
+    if (!m || !bundle?.manifest.members.some(x => x.path === m[1])) return false;
+    const contents = fs.readFileSync(path.join(bundle.directory, m[1]), "utf8");
+    if (!contents.length) return false;
+    const lines = contents.replace(/\n$/, "").split("\n");
+    return +m[2] <= +(m[3] ?? m[2]) && +(m[3] ?? m[2]) <= lines.length;
+  });
   const blocking = hard.every(item => rules.has(item.rule) && item.statement.trim() && evidencePinned(item));
   if (verdict === "VETO" && (!hard.length || !blocking) ||
       verdict === "PASS" && (hard.length || checked.some(item => item.kind === "missing"))) {

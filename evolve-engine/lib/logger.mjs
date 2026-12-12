@@ -42,6 +42,7 @@ export function formatCoordValue(q, coord) {
 
 export function formatCoordDelta(deltaQ, coord) {
   if (!Number.isSafeInteger(deltaQ)) return "n/a";
+  if (coord?.direction === "min") deltaQ *= -1;
   const lo = Number(coord?.low);
   const hi = Number(coord?.high);
   const unitScale = !coord || !Number.isFinite(lo) || !Number.isFinite(hi) || hi === lo || (lo === 0 && hi === 1);
@@ -59,10 +60,10 @@ export function candidateIndices(state) {
   const baseline = state?.archive?.baseline;
   if (baseline) map.set(baseline, 0);
   const ordered = Object.values(state?.tickets ?? {}).sort((a, b) => a.ordinal - b.ordinal);
-  let next = 1;
+  let next = Object.keys(state?.tickets ?? {}).length + 1;
   for (const ticket of ordered) {
     if (ticket.artifact && !map.has(ticket.artifact)) {
-      map.set(ticket.artifact, next++);
+      map.set(ticket.artifact, (state.tickets[state.history?.[ticket.artifact]?.ticket]?.ordinal ?? ticket.ordinal) + 1);
     }
   }
   for (const id of Object.keys(state?.history ?? {}).sort(compare)) {
@@ -133,11 +134,7 @@ export function paretoSnapshot(config, state, prevFront = null, prevHv = null) {
   const cCoord = coordMap(config).get(cId);
   const summary = progress(state.archive, state.history, config);
 
-  let bestRec = state.history[state.archive?.baseline] ?? null;
-  for (const rec of admitted) {
-    if (!bestRec || (rec.scalar ?? -1) > (bestRec.scalar ?? -1)) bestRec = rec;
-  }
-
+  const bestRec = state.history[summary.incumbent];
   const objectiveFront = record();
   for (const coord of coords) {
     let topQ = null;
@@ -170,7 +167,7 @@ export function paretoSnapshot(config, state, prevFront = null, prevHv = null) {
     bestArtifact: bestRec?.artifact ?? null,
     bestTag: shortCandidateTag(state, bestRec?.artifact),
     bestScalar: summary.best,
-    bestDisplay: formatCoordValue(summary.best, cCoord),
+    bestDisplay: bestRec ? formatCoordValue(summary.best, coordMap(config).get(config.release.endpoint)) : "none",
     hv: summary.hv,
     hvDelta: Number.isSafeInteger(prevHv) ? summary.hv - prevHv : null,
     frontierCount: frontIds.length,
@@ -370,20 +367,11 @@ function formatEventLines(entry) {
   return lines;
 }
 
-function appendFileSafe(filePath, text) {
-  try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    fs.appendFileSync(filePath, text, { encoding: "utf8", mode: 0o600 });
-  } catch {
-    // Logging must never crash a committed state transition.
-  }
-}
-
-export function buildScoreSummary(config, state, candidate, parent = null, stages = null) {
+export function buildScoreSummary(config, state, candidate, parent = null, stages = null, previous = null) {
   const cId = combinedId(config);
   const cCoord = coordMap(config).get(cId);
   const baseline = state.history?.[state.archive?.baseline];
-  const prevBest = progress(state.archive, state.history, config).best;
+  const prevBest = previous ?? progress(state.archive, state.history, config).best;
 
   const valScalar = Number.isSafeInteger(candidate?.scalar) ? candidate.scalar : null;
   const parentScalar = Number.isSafeInteger(parent?.scalar) ? parent.scalar : null;
@@ -394,7 +382,7 @@ export function buildScoreSummary(config, state, candidate, parent = null, stage
   const mbDelta = mbBefore !== null && mbAfter !== null ? mbAfter - mbBefore : null;
 
   const deltaParent = valScalar !== null && parentScalar !== null ? valScalar - parentScalar : null;
-  const deltaBest = valScalar !== null ? valScalar - prevBest : null;
+  const deltaBest = valScalar !== null ? candidate.vector[config.release.endpoint] - prevBest : null;
   const deltaBase = valScalar !== null && baseScalar !== null ? valScalar - baseScalar : null;
 
   return {
@@ -410,8 +398,8 @@ export function buildScoreSummary(config, state, candidate, parent = null, stage
     parentDisplay: parentScalar !== null ? formatCoordValue(parentScalar, cCoord) : null,
     deltaParentQ: deltaParent,
     deltaParentDisplay: deltaParent !== null ? formatCoordDelta(deltaParent, cCoord) : null,
-    deltaBestQ: deltaBest,
-    deltaBestDisplay: deltaBest !== null ? formatCoordDelta(deltaBest, cCoord) : null,
+    deltaBestQ: deltaBest, delta_previous_best: deltaBest,
+    deltaBestDisplay: deltaBest !== null ? formatCoordDelta(deltaBest, coordMap(config).get(config.release.endpoint)) : null,
     deltaBaseQ: deltaBase,
     deltaBaseDisplay: deltaBase !== null ? formatCoordDelta(deltaBase, cCoord) : null,
     objectives: objectiveBreakdown(config, candidate?.vector, parent?.vector ?? baseline?.vector),
@@ -463,9 +451,7 @@ export function logEvent(store, config, state, payload) {
   const lines = formatEventLines({ ...recordObj, _config: config });
   recordObj.message = lines.join("\n");
 
-  const jsonLine = `${JSON.stringify(recordObj)}\n`;
-  appendFileSafe(store.file("run_log.jsonl"), jsonLine);
-  appendFileSafe(store.file("progress.log"), `${lines.join("\n")}\n`);
+  (state.outbox ??= []).push(JSON.parse(JSON.stringify(recordObj)));
   return recordObj;
 }
 
@@ -484,14 +470,13 @@ export function readRunLog(store, { tail = 0 } = {}) {
       }
     }
   }
-  const text = fs.existsSync(textPath) ? fs.readFileSync(textPath, "utf8") : "";
-  const lines = text ? text.trimEnd().split(/\r?\n/) : [];
-  const slicedEvents = tail > 0 ? events.slice(-tail) : events;
-  const slicedLines = tail > 0 ? lines.slice(-tail * 3) : lines;
+  const committed = store.state().outbox ?? events;
+  const slicedEvents = tail > 0 ? committed.slice(-tail) : committed;
+  const slicedLines = slicedEvents.map(e => e.message);
   return {
     logPath: textPath,
     jsonlPath,
-    totalEvents: events.length,
+    totalEvents: committed.length,
     events: slicedEvents,
     progressText: slicedLines.join("\n"),
   };

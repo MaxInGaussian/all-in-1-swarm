@@ -13,39 +13,53 @@ export function lines(bytes) {
   return result;
 }
 
-/** LCS with deterministic deletion ties. Positions are consumed baseline/result lines. */
+/** Bounded Myers search with a linear replacement fallback. Positions are consumed baseline/result lines. */
 export function editScript(before, after) {
   const a = lines(before);
   const b = lines(after);
-  const width = b.length + 1;
   const prefix = [];
   let begin = 0;
   while (begin < a.length && begin < b.length && a[begin].equals(b[begin])) {
     prefix.push({ sign: " ", bytes: a[begin], old: begin, next: begin });
     begin++;
   }
-  const height = a.length - begin + 1;
-  const stride = width - begin;
-  requireThat(height * stride <= 32_000_000, "DIFF_COMPLEXITY_LIMIT");
-  const table = new Uint32Array(height * stride);
-  const index = (i, j) => (i - begin) * stride + j - begin;
-  for (let i = a.length - 1; i >= begin; i--) {
-    for (let j = b.length - 1; j >= begin; j--) {
-      table[index(i, j)] = a[i].equals(b[j]) ? 1 + table[index(i + 1, j + 1)] :
-        Math.max(table[index(i + 1, j)], table[index(i, j + 1)]);
+  let endA=a.length, endB=b.length;
+  while (endA>begin && endB>begin && a[endA-1].equals(b[endB-1])) { endA--; endB--; }
+  const n=endA-begin, m=endB-begin;
+  const trace=[];
+  const offset=1025;
+  let v=new Int32Array(2051).fill(-1);
+  v[offset+1]=0;
+  const middle=[];
+  const previous=(row,k,d)=> k===-d || (k!==d && row[offset+k-1]<row[offset+k+1]) ? k+1 : k-1;
+  search: for(let d=0;d<=Math.min(n+m,1024);d++) {
+    trace.push(v.slice());
+    for(let k=-d;k<=d;k+=2) {
+      const p=previous(v,k,d);
+      let x=v[offset+p]+Number(p<k), y=x-k;
+      while(x<n && y<m && a[begin+x].equals(b[begin+y])) {x++;y++;}
+      v[offset+k]=x;
+      if(x!==n || y!==m) continue;
+      for(let depth=d;depth>0;depth--) {
+        const diag=previous(trace[depth],x-y,depth);
+        const px=trace[depth][offset+diag],py=px-diag;
+        while(x>px && y>py) { middle.push(" "); x--; y--; }
+        if(x===px) { middle.push("+"); y--; }
+        else { middle.push("-"); x--; }
+      }
+      break search;
     }
   }
-  let i = begin;
-  let j = begin;
-  while (i < a.length || j < b.length) {
-    if (i < a.length && j < b.length && a[i].equals(b[j])) {
-      prefix.push({ sign: " ", bytes: a[i], old: i++, next: j++ });
-    } else if (i < a.length && (j === b.length || table[index(i + 1, j)] >= table[index(i, j + 1)])) {
-      prefix.push({ sign: "-", bytes: a[i], old: i++, next: j });
-    } else {
-      prefix.push({ sign: "+", bytes: b[j], old: i, next: j++ });
-    }
+  let i=begin,j=begin;
+  function emit(sign) {
+    prefix.push({sign,bytes:sign==="+"?b[j]:a[i],old:i,next:j});
+    if(sign!=="+") i++;
+    if(sign!=="-") j++;
   }
+  for(const sign of middle.reverse()) emit(sign);
+  while(i<endA) emit("-");
+  while(j<endB) emit("+");
+  while(i<a.length) emit(" ");
   return prefix;
 }
 export const edits = script => script.filter(row => row.sign !== " ");

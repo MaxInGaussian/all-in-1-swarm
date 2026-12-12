@@ -42,7 +42,7 @@ export function inventoryPaths(values) {
   return paths;
 }
 
-export const modeOf = stat => stat.mode & 0o111 ? 0o755 : 0o644;
+export const modeOf = stat => stat.mode & 0o777;
 export const snapshotHash = entries => hash("snapshot", entries);
 export const artifactHash = (baseline, result) => hash("artifact", [baseline, result]);
 
@@ -99,7 +99,7 @@ export function capture(root, inventory, { optional = [], strict = false } = {})
 export function materialize(root, entries, blob) {
   inventoryPaths(entries.map(([file]) => file));
   for (const [file, mode, length, digest] of entries) {
-    requireThat([0o644, 0o755].includes(mode) && isNatural(length) && isHash(digest), "CORRUPT_SNAPSHOT", file, 3);
+    requireThat(isNatural(mode) && mode <= 0o777 && isNatural(length) && isHash(digest), "CORRUPT_SNAPSHOT", file, 3);
     const bytes = blob(digest);
     requireThat(bytes.length === length && sha256(bytes) === digest, "CORRUPT_BLOB", file, 3);
     const target = localPath(root, file);

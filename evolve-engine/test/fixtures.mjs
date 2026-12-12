@@ -51,6 +51,7 @@ if (failMarkerPath && fs.existsSync(failMarkerPath)) {
 const rows = workspaces.map(root => {
   const alpha = read(root, "alpha.txt");
   const beta = read(root, "beta.txt");
+  if (purpose==="guard" && alpha.includes("pause-evaluation")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,700);
   let score = Number(alpha.match(/\\d+/)[0]);
   const quality = Number(beta.match(/\\d+/)[0]);
   if (purpose === "validation" && block && score > 20 && ${variant !== null} &&

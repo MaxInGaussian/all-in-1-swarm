@@ -370,7 +370,15 @@ test("CLI handles JSON over stdin and files, explicit run selection, and ambiguo
 
   const input = path.join(run.root, "init.json");
   fs.writeFileSync(input, JSON.stringify(run.input));
+  assert.ok(json(["schema","init"]).properties.config.properties.evaluation);
+  assert.equal(json(["example","--mode","optimize"]).config.profile.islands,1);
+  const plan=json(["plan",...selected,"--input",input]);
+  assert.equal(plan.valid,true);
+  assert.deepEqual(run.calls(),[]);
   const launched = json(["init", ...selected, "--input", input]);
+  assert.equal(plan.baseline,launched.baseline);
+  assert.ok(json(["audit",...selected]).verified);
+  assert.match(invoke(["status",...selected,"--compact"]),/round 0/);
   assert.equal(launched.run, run.options.run);
   assert.equal(launched.phase, "ACTIVE");
   assert.equal(json(["status", ...state]).contract, launched.contract);
@@ -397,7 +405,7 @@ test("defaultStateRoot respects EVOLVE_STATE_DIR and expands leading tilde", () 
     process.env.EVOLVE_STATE_DIR = "~/custom-evolve-tilde";
     assert.equal(defaultStateRoot(), path.resolve(path.join(os.homedir(), "custom-evolve-tilde")));
     delete process.env.EVOLVE_STATE_DIR;
-    assert.ok(defaultStateRoot().endsWith(path.join(".local", "share", "all-in-1-swarm", "evolve")));
+    assert.ok(defaultStateRoot().endsWith(path.join(".local", "share", "all-in-1-swarm", "state", "evolve")));
   } finally {
     if (prev === undefined) delete process.env.EVOLVE_STATE_DIR;
     else process.env.EVOLVE_STATE_DIR = prev;

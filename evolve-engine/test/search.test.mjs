@@ -82,7 +82,7 @@ test("GEPA Pareto frontier, cell coverage, progress, and finalist preserve multi
   assert.equal(archive.islands[0].cells["3:1"], "weak");
   assert.equal(admissionRoute(archive, history, config, candidate("extra", 210000, 530000, { units: ["a", "b"] }), weak), false);
   assert.equal(admissionRoute(archive, history, config, candidate("coverage", 210000, 700000, { units: ["a", "b"] }), weak), true);
-  assert.deepEqual(progress(archive, history, config), { best: 800000, hv: 515000 });
+  assert.deepEqual(progress(archive, history, config), { best: 900000, hv: 540000, incumbent: "b", coverage: 4 });
   assert.equal(finalist(archive, history, config), b);
   const equal = candidate("tie", 800000, 300000, { changedBytes: 1 });
   assert.deepEqual(frontier([a, equal, b], ["score", "quality"]).front, ["b", "tie"]);

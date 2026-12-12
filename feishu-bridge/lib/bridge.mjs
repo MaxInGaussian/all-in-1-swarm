@@ -1,3 +1,4 @@
+import { evolutionDetail, groupSnapshot } from "./cards.mjs";
 /**
  * Core Feishu IM Bridge orchestrator for `all-in-1-swarm`.
  * Ties together:
@@ -261,7 +262,7 @@ export class FeishuBridge {
     this.activeConversations = new Map();
     // Post-turn background swarm watchers: conversationId -> { watcher, stop }
     this.postTurnWatchers = new Map();
-    // Post-turn background evolve watchers: runId -> { watcher, stop, scopeKey }
+    // Post-turn background evolve watchers: runKey -> { watcher, stop, scopeKey }
     this.postTurnEvolveWatchers = new Map();
     // In-flight evolve runId reservations held in memory until launch commits (zero premature StateStore eviction)
     this.pendingEvolveReservations = new Map();
@@ -529,11 +530,12 @@ export class FeishuBridge {
     await Promise.allSettled(entries.map((e) => e.stop({ abort: true }).catch(() => {})));
   }
 
-  async #stopPostTurnEvolveWatcher(runId) {
+  async #stopPostTurnEvolveWatcher(runId,repo) {
     if (!runId) return;
-    const entry = this.postTurnEvolveWatchers.get(runId);
+    const runKey=this.state.evolveRunKey(runId,repo);
+    const entry = this.postTurnEvolveWatchers.get(runKey);
     if (!entry) return;
-    this.postTurnEvolveWatchers.delete(runId);
+    this.postTurnEvolveWatchers.delete(runKey);
     await entry.stop({ abort: true }).catch(() => {});
   }
 
@@ -784,7 +786,7 @@ export class FeishuBridge {
       ? this.#stopPostTurnWatcher(scope.activeConversationId)
       : Promise.resolve();
     const activeEvolvePostPromise = scope.activeEvolveRunId
-      ? this.#stopPostTurnEvolveWatcher(scope.activeEvolveRunId)
+      ? this.#stopPostTurnEvolveWatcher(scope.activeEvolveRunId, scope.activeEvolveRepo)
       : Promise.resolve();
     const [stoppedWatchers, stoppedEvolveWatchers] = await Promise.all([
       postWatchersPromise,
@@ -1047,7 +1049,7 @@ export class FeishuBridge {
       elapsedSec,
       members: swarm?.members || {},
       latestEntry: recent[0] || null,
-      evolve: evolveSnap,
+      evolve: event.chat_type==="group" && evolveSnap ? groupSnapshot(evolveSnap) : evolveSnap,
       queuedCount: run?.queuedPrompt ? 1 : 0,
       permissionPrompt: run?.permissionPrompt || "",
       maxCardBytes: this.config.maxCardBytes,
@@ -1567,13 +1569,15 @@ export class FeishuBridge {
     });
   }
 
-  #isEvolveRunVisibleToScope(runId, scopeKey, event) {
+  #isEvolveRunVisibleToScope(runId, scopeKey, event,repo="") {
     if (!runId) return false;
-    const pendingRes = this.pendingEvolveReservations.get(runId);
+    const scope = this.state.getScope(scopeKey, this.config.defaultCwd);
+    repo ||= (scope.activeEvolveRunId===runId && scope.activeEvolveRepo) || scope.activeCwd || this.config.defaultCwd;
+    const pendingRes = this.pendingEvolveReservations.get(this.state.evolveRunKey(runId,repo));
     if (pendingRes && pendingRes.scopeKey !== scopeKey) {
       return false;
     }
-    const rec = this.state.getEvolveRun(runId);
+    const rec = this.state.getEvolveRun(runId,repo);
     const ownerScopeKey = rec?.ownerScopeKey || "";
     const chatType = event?.chat_type || "p2p";
     if (chatType === "group") {
@@ -1593,7 +1597,7 @@ export class FeishuBridge {
     const scope = this.state.getScope(scopeKey, this.config.defaultCwd);
     const runId = scope.activeEvolveRunId;
     if (!runId || !this.#isEvolveRunVisibleToScope(runId, scopeKey, event)) return "";
-    const rec = this.state.getEvolveRun(runId);
+    const rec = this.state.getEvolveRun(runId,scope.activeEvolveRepo);
     const repo = scope.activeEvolveRepo || rec?.repo || scope.activeCwd || this.config.defaultCwd;
     const res = readEvolveRunPublic(this.config.evolveStateDir, repo, runId);
     if (!res.ok || !res.snapshot) return "";
@@ -1609,7 +1613,7 @@ export class FeishuBridge {
 
   #discoverVisibleEvolveRuns(scopeKey, event, repo) {
     const all = discoverEvolveRuns(this.config.evolveStateDir, repo);
-    return all.filter((snap) => this.#isEvolveRunVisibleToScope(snap.runId, scopeKey, event));
+    return all.filter((snap) => this.#isEvolveRunVisibleToScope(snap.runId, scopeKey, event,repo));
   }
 
   /**
@@ -1748,10 +1752,10 @@ export class FeishuBridge {
     const effectiveRepo = repo || scope.activeEvolveRepo || scope.activeCwd || this.config.defaultCwd;
 
     if (requestedRunId) {
-      if (!this.#isEvolveRunVisibleToScope(requestedRunId, scopeKey, event)) {
+      if (!this.#isEvolveRunVisibleToScope(requestedRunId, scopeKey, event,effectiveRepo)) {
         return { ok: false, reason: "not_accessible", runId: requestedRunId, repo: effectiveRepo };
       }
-      const rec = this.state.getEvolveRun(requestedRunId);
+      const rec = this.state.getEvolveRun(requestedRunId,effectiveRepo);
       const runRepo = rec?.repo || effectiveRepo;
       const readRes = readEvolveRunPublic(this.config.evolveStateDir, runRepo, requestedRunId);
       return {
@@ -1764,7 +1768,7 @@ export class FeishuBridge {
     }
 
     if (scope.activeEvolveRunId && this.#isEvolveRunVisibleToScope(scope.activeEvolveRunId, scopeKey, event)) {
-      const rec = this.state.getEvolveRun(scope.activeEvolveRunId);
+      const rec = this.state.getEvolveRun(scope.activeEvolveRunId,effectiveRepo);
       const runRepo = scope.activeEvolveRepo || rec?.repo || effectiveRepo;
       const readRes = readEvolveRunPublic(this.config.evolveStateDir, runRepo, scope.activeEvolveRunId);
       return {
@@ -1786,7 +1790,7 @@ export class FeishuBridge {
         ok: true,
         runId: only.runId,
         repo: effectiveRepo,
-        record: this.state.getEvolveRun(only.runId),
+        record: this.state.getEvolveRun(only.runId,effectiveRepo),
         readRes: { ok: true, pending: false, integrityError: null, snapshot: only },
       };
     }
@@ -1835,6 +1839,7 @@ export class FeishuBridge {
         template: "indigo",
         body:
           `- \`${cmd} <goal>\` — Start batched interview → live round scores → best pick\n` +
+          `- \`${cmd} log|report|why|budget [--run ID]\` — Public evidence and costs\n` +
           `- \`${cmd} status [--run ID]\` — Instant score progression card\n` +
           `- \`${cmd} resume [--run ID] [clarification]\` — Resume or resolve deadlock\n` +
           `- \`${cmd} stop [--run ID]\` — Durably pause a run\n` +
@@ -1846,7 +1851,7 @@ export class FeishuBridge {
     }
 
     // `status` is read-only and non-blocking (works even while a turn is running!).
-    if (parsed.subcommand === "status") {
+    if (["status","log","report","why","budget"].includes(parsed.subcommand)) {
       const resolved = this.#resolveEvolveTarget(scopeKey, event, {
         requestedRunId: parsed.runId,
         repo: cwdOverride || "",
@@ -1862,7 +1867,7 @@ export class FeishuBridge {
           return;
         }
         if (resolved.reason === "ambiguous") {
-          const card = buildEvolveRunPickerCard(resolved.runs, {
+          const card = buildEvolveRunPickerCard(event.chat_type==="group" ? resolved.runs.map(s=>groupSnapshot(s)) : resolved.runs, {
             mode: parsed.mode,
             action: "status",
             maxCardBytes: this.config.maxCardBytes,
@@ -1902,7 +1907,7 @@ export class FeishuBridge {
         });
         return;
       }
-      const minRev = this.state.getEvolveMinRev(scopeKey, resolved.runId);
+      const minRev = this.state.getEvolveMinRev(scopeKey, resolved.runId, resolved.repo);
       if (minRev >= 0 && resolved.readRes.snapshot.rev < minRev) {
         await this.#sendNoticeSafe(chatId, {
           title: "⚠️ Run State Integrity Warning",
@@ -1914,9 +1919,14 @@ export class FeishuBridge {
       if (resolved.readRes.snapshot.rev > minRev) {
         this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
           lastRev: resolved.readRes.snapshot.rev,
-        });
+        }, resolved.repo);
       }
-      await this.#sendEvolveStatusCard(chatId, resolved.readRes.snapshot);
+      if (parsed.subcommand !== "status") {
+        await this.#sendNoticeSafe(chatId,{title:cmd+" "+parsed.subcommand,template:"indigo",
+          body:evolutionDetail(resolved.readRes.snapshot,parsed.subcommand,parsed.tail)});
+        return;
+      }
+      await this.#sendEvolveStatusCard(chatId, event.chat_type==="group"?groupSnapshot(resolved.readRes.snapshot):resolved.readRes.snapshot);
       return;
     }
 
@@ -1960,7 +1970,7 @@ export class FeishuBridge {
           return;
         }
         if (resolved.runs?.length > 0) {
-          const card = buildEvolveRunPickerCard(resolved.runs, {
+          const card = buildEvolveRunPickerCard(event.chat_type==="group" ? resolved.runs.map(s=>groupSnapshot(s)) : resolved.runs, {
             mode: parsed.mode,
             action: parsed.subcommand,
             maxCardBytes: this.config.maxCardBytes,
@@ -1979,6 +1989,7 @@ export class FeishuBridge {
       if (resolved.readRes.pending) {
         if (parsed.subcommand === "stop" && resolved.record?.pendingInit) {
           this.state.registerEvolveRun(resolved.runId, {
+            repo: resolved.repo,
             pendingInit: false,
             stoppedByUser: true,
             status: "stopped",
@@ -2020,7 +2031,7 @@ export class FeishuBridge {
       }
 
       const snap = resolved.readRes.snapshot;
-      const minRev = this.state.getEvolveMinRev(scopeKey, resolved.runId);
+      const minRev = this.state.getEvolveMinRev(scopeKey, resolved.runId, resolved.repo);
       if (minRev >= 0 && snap.rev < minRev) {
         await this.#sendNoticeSafe(chatId, {
           title: "⚠️ Run State Integrity Warning",
@@ -2058,18 +2069,19 @@ export class FeishuBridge {
           // card send failure/timeout cannot leave lastRev stale against a rollback to RELEASE_READY.
           this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
             lastRev: snap.rev,
-          });
+          }, resolved.repo);
           this.state.updateExistingEvolveRun(resolved.runId, {
+            repo: resolved.repo,
             mode: snap.mode,
             pendingInit: false,
             status: "applied",
             lastRev: snap.rev,
           });
-          await this.#sendEvolveStatusCard(chatId, snap);
+          await this.#sendEvolveStatusCard(chatId, event.chat_type==="group" ? groupSnapshot(snap) : snap);
           this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
             lastPhaseNotified: "APPLIED",
             lastRev: snap.rev,
-          });
+          }, resolved.repo);
           return;
         }
         if (snap.phase !== "RELEASE_READY") {
@@ -2091,21 +2103,22 @@ export class FeishuBridge {
         // Preview-first gate: require that THIS exact verified content_sha256 (+ full path list)
         // has already been delivered in Feishu BEFORE this `apply` message arrived!
         if (snap.phase === "RELEASE_READY") {
-          const wm = this.state.getEvolveWatermark(scopeKey, resolved.runId);
-          const previewKey = `${scopeKey}:${resolved.runId}`;
+          const wm = this.state.getEvolveWatermark(scopeKey, resolved.runId, resolved.repo);
+          const previewKey = `${scopeKey}:${this.state.evolveRunKey(resolved.runId,resolved.repo)}`;
           const previewEventSeq = this.verifiedPreviewEventSeq.get(previewKey) || 0;
           const alreadyPreviewed =
+            (event.chat_type!=="group" || previewEventSeq>0) &&
             wm?.lastVerifiedPreviewBundle === snap.finalist.contentSha256 &&
             (wm?.lastVerifiedPreviewBundleAt || 0) > 0;
           if (!alreadyPreviewed) {
-            await this.#sendEvolveStatusCard(chatId, snap);
+            await this.#sendEvolveStatusCard(chatId, event.chat_type==="group" ? groupSnapshot(snap,true) : snap);
             this.verifiedPreviewEventSeq.set(previewKey, this.#currentIngressHead());
             this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
               lastPhaseNotified: "RELEASE_READY",
               lastVerifiedPreviewBundle: snap.finalist.contentSha256,
               lastVerifiedPreviewBundleAt: this.now(),
               lastRev: snap.rev,
-            });
+            }, resolved.repo);
             return;
           }
           const sentBeforePreview =
@@ -2140,7 +2153,7 @@ export class FeishuBridge {
       if (
         needsProtectedSlot &&
         !this.state.canAcceptNewEvolveRun(resolved.runId, {
-          reservedCount: this.pendingEvolveReservations.size,
+          repo: wsCheck.path, reservedCount: this.pendingEvolveReservations.size,
         })
       ) {
         await this.#sendNoticeSafe(chatId, {
@@ -2160,28 +2173,29 @@ export class FeishuBridge {
 
       // Hold in-flight reservation in memory until preSpawnCheck passes (zero premature StateStore
       // mutation or eviction if cancelled during watcher teardown or dashboard open!).
-      this.pendingEvolveReservations.set(resolved.runId, {
+      const reservationKey=this.state.evolveRunKey(resolved.runId,wsCheck.path);
+      this.pendingEvolveReservations.set(reservationKey, {
         scopeKey,
         repo: wsCheck.path,
         mode: runMode,
       });
       const releaseMutationReservation = () => {
-        this.pendingEvolveReservations.delete(resolved.runId);
+        this.pendingEvolveReservations.delete(reservationKey);
       };
       const commitMutationReservation = () => {
-        this.pendingEvolveReservations.delete(resolved.runId);
+        this.pendingEvolveReservations.delete(reservationKey);
         // Re-verify durable public state & monotonic lastRev floor right before spawning!
         const fresh = readEvolveRunPublic(this.config.evolveStateDir, wsCheck.path, resolved.runId);
         if (!fresh.ok || !fresh.snapshot) {
           throw new Error(fresh.integrityError || `Run state unavailable for ${resolved.runId}.`);
         }
-        const liveMinRev = this.state.getEvolveMinRev(scopeKey, resolved.runId);
+        const liveMinRev = this.state.getEvolveMinRev(scopeKey, resolved.runId, resolved.repo);
         if (liveMinRev >= 0 && fresh.snapshot.rev < liveMinRev) {
           throw new Error(`State revision rollback detected for ${resolved.runId}.`);
         }
         if (parsed.subcommand === "apply") {
-          const liveWm = this.state.getEvolveWatermark(scopeKey, resolved.runId);
-          const previewKey = `${scopeKey}:${resolved.runId}`;
+          const liveWm = this.state.getEvolveWatermark(scopeKey, resolved.runId, resolved.repo);
+          const previewKey = `${scopeKey}:${this.state.evolveRunKey(resolved.runId,resolved.repo)}`;
           const livePreviewEventSeq = this.verifiedPreviewEventSeq.get(previewKey) || 0;
           const liveSentBeforePreview =
             livePreviewEventSeq > 0
@@ -2217,7 +2231,7 @@ export class FeishuBridge {
 
       try {
         if (parsed.subcommand === "stop") {
-          await this.#stopPostTurnEvolveWatcher(resolved.runId);
+          await this.#stopPostTurnEvolveWatcher(resolved.runId, resolved.repo);
         }
 
         const promptParts = [`${cmd} ${parsed.subcommand} --run ${resolved.runId}`];
@@ -2287,7 +2301,7 @@ export class FeishuBridge {
     const runId = parsed.runId || `${prefix}-${randomBytes(6).toString("hex")}`;
     if (
       !this.state.canAcceptNewEvolveRun(runId, {
-        reservedCount: this.pendingEvolveReservations.size,
+        repo: wsCheck.path, reservedCount: this.pendingEvolveReservations.size,
       })
     ) {
       await this.#sendNoticeSafe(chatId, {
@@ -2297,8 +2311,9 @@ export class FeishuBridge {
       });
       return;
     }
-    const existingRec = this.state.getEvolveRun(runId);
-    const inFlightRes = this.pendingEvolveReservations.get(runId);
+    const reservationKey=this.state.evolveRunKey(runId,wsCheck.path);
+    const existingRec = this.state.getEvolveRun(runId,wsCheck.path);
+    const inFlightRes = this.pendingEvolveReservations.get(reservationKey);
     if (
       (existingRec && existingRec.ownerScopeKey && existingRec.ownerScopeKey !== scopeKey) ||
       (inFlightRes && inFlightRes.scopeKey !== scopeKey)
@@ -2325,10 +2340,10 @@ export class FeishuBridge {
     const prevCid = scope.activeConversationId;
     // Hold in-flight reservation in memory BEFORE any await (blocks concurrent same-ID starts across
     // scopes with ZERO StateStore mutation or eviction until launch commits after dashboard open!).
-    this.pendingEvolveReservations.set(runId, { scopeKey, repo: wsCheck.path, mode: parsed.mode });
+    this.pendingEvolveReservations.set(reservationKey, { scopeKey, repo: wsCheck.path, mode: parsed.mode });
 
     const commitReservation = () => {
-      this.pendingEvolveReservations.delete(runId);
+      this.pendingEvolveReservations.delete(reservationKey);
       this.state.commitEvolveReservationAtomic(scopeKey, runId, {
         mode: parsed.mode,
         ownerScopeKey: scopeKey,
@@ -2342,7 +2357,7 @@ export class FeishuBridge {
       });
     };
     const releaseReservation = () => {
-      this.pendingEvolveReservations.delete(runId);
+      this.pendingEvolveReservations.delete(reservationKey);
     };
 
     try {
@@ -2535,7 +2550,7 @@ export class FeishuBridge {
         nowMs: this.now(),
         members: run.snapshot.members,
         latestEntry: run.latestEntry,
-        evolve: run.evolveSnapshot,
+        evolve: run.chatType==="group" && run.evolveSnapshot ? groupSnapshot(run.evolveSnapshot) : run.evolveSnapshot,
         activity,
         queuedCount: run.queuedPrompt ? 1 : 0,
         permissionPrompt: status === "running" || status === "blocked" ? run.permissionPrompt : "",
@@ -2583,6 +2598,7 @@ export class FeishuBridge {
       });
       if (run.evolveContext?.runId) {
         this.state.updateExistingEvolveRun(run.evolveContext.runId, {
+          repo: run.evolveContext.repo || run.cwd,
           conversationId: cid,
         });
       }
@@ -2643,7 +2659,7 @@ export class FeishuBridge {
           await this.#stopPostTurnWatcher(conversationId);
         }
         if (run.evolveContext?.runId) {
-          await this.#stopPostTurnEvolveWatcher(run.evolveContext.runId);
+          await this.#stopPostTurnEvolveWatcher(run.evolveContext.runId, run.evolveContext.repo || run.cwd);
         }
 
         // Send initial Live Dashboard Card first (bounded retries).
@@ -2689,7 +2705,7 @@ export class FeishuBridge {
           if (run.evolveContext?.runId) {
             const evoRunId = run.evolveContext.runId;
             const evoRepo = run.evolveContext.repo || preSpawnCheck.path;
-            const initialEvolveWm = this.state.getEvolveWatermark(scopeKey, evoRunId);
+            const initialEvolveWm = this.state.getEvolveWatermark(scopeKey, evoRunId, evoRepo);
             const evolveWatcher = new EvolveWatcher({
               evolveStateDir: this.config.evolveStateDir,
               repo: evoRepo,
@@ -2697,12 +2713,12 @@ export class FeishuBridge {
               initialWatermark: initialEvolveWm,
               pollIntervalMs: this.config.evolvePollIntervalMs,
               allowFinishDelivery: false,
-              getMinRev: () => this.state.getEvolveMinRev(scopeKey, evoRunId),
+              getMinRev: () => this.state.getEvolveMinRev(scopeKey, evoRunId, evoRepo),
               now: this.now,
               onSnapshot: (snap) => {
                 if (!isCurrentRun() || run.stoppedByUser || abortController.signal.aborted) return;
                 run.evolveSnapshot = snap;
-                if (snap.goal && !run.snapshot.title) {
+                if (run.chatType!=="group" && snap.goal && !run.snapshot.title) {
                   const evoTitle = summarizeDisplayTitle(snap.goal, {
                     prefix: snap.mode === "optimize" ? "Optimize" : "Evolve",
                     fallback: snap.repoLabel || basename(evoRepo),
@@ -2719,6 +2735,7 @@ export class FeishuBridge {
                   snap.phase === "STOPPED" &&
                   snap.rev <= (run.evolveContext.resumeStartRev ?? -1);
                 this.state.updateExistingEvolveRun(evoRunId, {
+                  repo: evoRepo,
                   mode: snap.mode,
                   pendingInit: snap.phase === "INITIALIZING",
                   status: keepActiveDuringResume
@@ -2737,7 +2754,7 @@ export class FeishuBridge {
               },
               onWatermark: (wm) => {
                 if (!isCurrentRun() || run.stoppedByUser || abortController.signal.aborted) return;
-                this.state.updateEvolveWatermark(scopeKey, evoRunId, wm);
+                this.state.updateEvolveWatermark(scopeKey, evoRunId, wm, evoRepo);
               },
               onError: (err) => {
                 if (err?.name === "AbortError") return;
@@ -2906,6 +2923,7 @@ export class FeishuBridge {
           });
           if (run.evolveContext?.runId) {
             this.state.updateExistingEvolveRun(run.evolveContext.runId, {
+              repo: run.evolveContext.repo || run.cwd,
               conversationId: finalCid,
             });
           }
@@ -2915,7 +2933,7 @@ export class FeishuBridge {
       // If an evolve/optimize turn ended awaiting interview answers or user action, use waiting_input style!
       let finalCardStatus = finalStatus;
       if (finalStatus === "done" && run.evolveContext?.runId) {
-        const evoRec = this.state.getEvolveRun(run.evolveContext.runId);
+        const evoRec = this.state.getEvolveRun(run.evolveContext.runId,run.evolveContext.repo || run.cwd);
         const latestEvoSnap = run.evolveSnapshot || run.evolveWatcher?.getSnapshot?.() || null;
         if (
           evoRec?.pendingInit ||
@@ -3015,9 +3033,10 @@ export class FeishuBridge {
           run.evolveContext.repo || run.cwd,
           run.evolveContext.runId
         );
-        const minRev = this.state.getEvolveMinRev(scopeKey, run.evolveContext.runId);
+        const minRev = this.state.getEvolveMinRev(scopeKey, run.evolveContext.runId, run.evolveContext.repo || run.cwd);
         if (latestRead.ok && latestRead.snapshot && (minRev < 0 || latestRead.snapshot.rev >= minRev)) {
           this.state.updateExistingEvolveRun(run.evolveContext.runId, {
+            repo: run.evolveContext.repo || run.cwd,
             mode: latestRead.snapshot.mode,
             pendingInit: false,
             status: TERMINAL_EVOLVE_PHASES.has(latestRead.snapshot.phase)
@@ -3048,7 +3067,7 @@ export class FeishuBridge {
         }
         if (finalCid && !ownedElsewhere) {
           const evoRec = run.evolveContext?.runId
-            ? this.state.getEvolveRun(run.evolveContext.runId)
+            ? this.state.getEvolveRun(run.evolveContext.runId,run.evolveContext.repo || run.cwd)
             : null;
           const safeQueuedEvolve =
             run.evolveContext && !evoRec?.stoppedByUser
@@ -3108,7 +3127,7 @@ export class FeishuBridge {
         finalStatus !== "stopped" &&
         this.config.postTurnWatchMs > 0
       ) {
-        const evoRec = this.state.getEvolveRun(run.evolveContext.runId);
+        const evoRec = this.state.getEvolveRun(run.evolveContext.runId,run.evolveContext.repo || run.cwd);
         const latestEvoSnap = run.evolveSnapshot || run.evolveWatcher?.getSnapshot?.() || null;
         const stillActive =
           latestEvoSnap &&
@@ -3242,8 +3261,9 @@ export class FeishuBridge {
     chatType,
     triggerMessageId,
   }) {
-    if (this.postTurnEvolveWatchers.has(runId)) return;
-    const initialWatermark = this.state.getEvolveWatermark(scopeKey, runId);
+    const runKey=this.state.evolveRunKey(runId,repo);
+    if (this.postTurnEvolveWatchers.has(runKey)) return;
+    const initialWatermark = this.state.getEvolveWatermark(scopeKey, runId, repo);
     const postAbortController = new AbortController();
     let maxTimer = null;
 
@@ -3253,11 +3273,12 @@ export class FeishuBridge {
       runId,
       initialWatermark,
       pollIntervalMs: this.config.evolvePollIntervalMs,
-      getMinRev: () => this.state.getEvolveMinRev(scopeKey, runId),
+      getMinRev: () => this.state.getEvolveMinRev(scopeKey, runId, repo),
       now: this.now,
       onSnapshot: (snap) => {
         if (this.stopped || watcher.aborted || postAbortController.signal.aborted) return;
         this.state.updateExistingEvolveRun(runId, {
+          repo: repo,
           mode: snap.mode,
           pendingInit: false,
           status: TERMINAL_EVOLVE_PHASES.has(snap.phase) ? snap.phase.toLowerCase() : "active",
@@ -3282,12 +3303,12 @@ export class FeishuBridge {
       },
       onWatermark: (wm) => {
         if (this.stopped || watcher.aborted || postAbortController.signal.aborted) return;
-        this.state.updateEvolveWatermark(scopeKey, runId, wm);
+        this.state.updateEvolveWatermark(scopeKey, runId, wm, repo);
       },
       onDrainComplete: ({ snapshot, hasPendingUndelivered }) => {
         if (this.stopped || watcher.aborted || hasPendingUndelivered) return;
         if (snapshot && PAUSED_OR_TERMINAL_EVOLVE_PHASES.has(snapshot.phase)) {
-          this.#stopPostTurnEvolveWatcher(runId);
+          this.#stopPostTurnEvolveWatcher(runId, repo);
         }
       },
       onError: (err) => {
@@ -3306,11 +3327,11 @@ export class FeishuBridge {
     };
 
     maxTimer = setTimeout(() => {
-      this.#stopPostTurnEvolveWatcher(runId);
+      this.#stopPostTurnEvolveWatcher(runId, repo);
     }, this.config.postTurnWatchMs);
     maxTimer.unref?.();
 
-    this.postTurnEvolveWatchers.set(runId, { watcher, stop, scopeKey });
+    this.postTurnEvolveWatchers.set(runKey, { watcher, stop, scopeKey });
     watcher.start();
   }
 
@@ -3321,12 +3342,13 @@ export class FeishuBridge {
    * Throws on delivery failure so EvolveWatcher holds its watermark and retries with backoff.
    */
   async #sendEvolveMilestoneCard(run, milestone, snap) {
+    if (run.chatType==="group") snap=groupSnapshot(snap);
     const abortSignal = run.abortController?.signal || null;
     if (this.stopped || run.stoppedByUser || abortSignal?.aborted) {
       return;
     }
 
-    const idemKey = `ev_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.kind}:${milestone.key}`).slice(0, 32)}`;
+    const idemKey = `ev_${sha256(`${run.scopeKey}:${snap.runKey ?? snap.runId}:${milestone.kind}:${milestone.key}`).slice(0, 32)}`;
 
     if (milestone.kind === "baseline") {
       const card = buildEvolveStartCard(snap, { maxCardBytes: this.config.maxCardBytes });
@@ -3364,14 +3386,14 @@ export class FeishuBridge {
         signal: abortSignal,
       });
       if (pathsTruncated && allFiles.length > 0 && !this.stopped && !run.stoppedByUser && !abortSignal?.aborted) {
-        const overflowPrefix = `ep_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.key}:paths`).slice(0, 32)}`;
+        const overflowPrefix = `ep_${sha256(`${run.scopeKey}:${snap.runKey ?? snap.runId}:${milestone.key}:paths`).slice(0, 32)}`;
         await this.#sendEvolveOverflowPaths(run.chatId, snap.runId, allFiles, {
           keyPrefix: overflowPrefix,
           signal: abortSignal,
         });
       }
-      if (snap.phase === "RELEASE_READY" && snap.finalist?.manifestVerified && snap.finalist?.contentSha256) {
-        this.verifiedPreviewEventSeq.set(`${run.scopeKey}:${snap.runId}`, this.#currentIngressHead());
+      if (!snap.pathsHidden && snap.phase === "RELEASE_READY" && snap.finalist?.manifestVerified && snap.finalist?.contentSha256) {
+        this.verifiedPreviewEventSeq.set(`${run.scopeKey}:${snap.runKey || snap.runId}`, this.#currentIngressHead());
       }
       return;
     }
@@ -3381,8 +3403,8 @@ export class FeishuBridge {
         missedCount: milestone.missedCount || 1,
         maxCardBytes: this.config.maxCardBytes,
       });
-      const threadIdemKey = `ev_t_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.key}:t`).slice(0, 32)}`;
-      const directIdemKey = `ev_d_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.key}:d`).slice(0, 32)}`;
+      const threadIdemKey = `ev_t_${sha256(`${run.scopeKey}:${snap.runKey ?? snap.runId}:${milestone.key}:t`).slice(0, 32)}`;
+      const directIdemKey = `ev_d_${sha256(`${run.scopeKey}:${snap.runKey ?? snap.runId}:${milestone.key}:d`).slice(0, 32)}`;
       const chatMeta = this.state.getChatMeta(run.chatId);
       const tryGroupThread =
         run.chatType === "group" &&

@@ -1,10 +1,13 @@
+import { EvaluationLease, recoverLeases } from "./operations.mjs";
+import { projection } from "./projection.mjs";
+import { activeTicketIds, checkLedger, syncActive } from "./accounting.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EngineError, canonical, hash, isHash, parseJSON, requireThat, sha256, sorted } from "./canonical.mjs";
-import { BUDGET_KEYS, budgetAdd, validateConfig, zeroBudget } from "./contract.mjs";
+import { BUDGET_KEYS, budgetAdd, validateInputs, validateConfig, zeroBudget } from "./contract.mjs";
 import { capture, localPath, materialize, relativePath, snapshotHash, walk } from "./snapshot.mjs";
 
 const nonce = () => randomBytes(16).toString("hex");
@@ -134,7 +137,10 @@ export class Store {
   }
 
   inputs() {
-    return read(this.file("private", "inputs.json"));
+    const inputs=validateInputs(this.config(),read(this.file("private","inputs.json")));
+    const digest=exists(this.file("state.json")) && this.state().privateDigest;
+    if(digest) requireThat(digest===hash("private-inputs",inputs),"PRIVATE_MANIFEST_DRIFT",undefined,3);
+    return inputs;
   }
 
   state() {
@@ -265,36 +271,104 @@ export class Store {
   }
 
   verifyState(config, state) {
-    requireThat([1, 2].includes(state.version) && state.version === config.version && state.config === config.contractHash,
+    requireThat([1, 2, 3].includes(state.version) && state.version === config.version && state.config === config.contractHash,
       "STATE_DRIFT", undefined, 3);
     for (const candidate of Object.values(state.history)) {
       for (const entry of this.snapshot(candidate.snapshot)) this.blob(entry[3]);
       if (candidate.bundle) this.bundle(candidate.bundle);
       if (candidate.eval) this.readReceipt(candidate.eval);
     }
+    for (const op of state.operations ?? []) this.readReceipt(op.receipt,op.private);
     for (const vote of state.ledger) this.readReceipt(vote.receipt);
     for (const replay of state.replays) this.readReceipt(replay.evaluation);
     if (state.hiddenReceipt) this.readReceipt(state.hiddenReceipt, true);
   }
 
+  verifyProjection(state) {
+    if (state.projectionHash) requireThat(
+      hash("projection",read(this.file("projection.json")))===state.projectionHash &&
+      hash("projection",projection(this.config(),state))===state.projectionHash,
+      "PROJECTION_DRIFT",undefined,3);
+  }
+
+  commit(config,state) {
+    const view = projection(config,state);
+    state.projectionHash = hash("projection",view);
+    writeJSON(this.file("state.json"),state);
+    this.publish(view,state);
+  }
+
+  publish(view,state) {
+    writeJSON(this.file("projection.json"),view);
+    const events = state.outbox ?? [];
+    atomicWrite(this.file("run_log.jsonl"), events.map(e => JSON.stringify(e)+"\n").join(""));
+    atomicWrite(this.file("progress.log"), events.map(e => e.message+"\n").join(""));
+  }
+
   mutate(requestId, input, transition) {
-    return withLock(this.file("transactions", "writer.lock"), () => {
+    const lock=this.file("transactions","writer.lock");
+    const locked = callback => {
+      for(let attempt=0;;attempt++) {
+        try { return withLock(lock,callback); }
+        catch(error) {
+          if (!["BUSY","LOCK_RECOVERY_REQUIRED"].includes(error.code) || attempt>=100) throw error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
+        }
+      }
+    };
+    const result = locked(() => {
       const config = this.config();
       const state = this.state();
       this.verifyState(config, state);
+      this.inputs();
+      if (!state.outbox) {
+        const legacy = this.file("run_log.jsonl");
+        state.outbox = exists(legacy) ? fs.readFileSync(legacy,"utf8").trim().split("\n").flatMap(line => {
+          try { return [JSON.parse(line)]; } catch { return []; }
+        }) : [];
+      }
       const inputHash = hash("request", input);
       const cached = Object.hasOwn(state.requests, requestId) ? state.requests[requestId] : null;
       if (cached) {
         requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
+        this.publish(projection(config,state),state);
         return this.json(cached.resultHash);
       }
       const transaction = new Transaction(this, state, requestId, inputHash);
-      transaction.reconcile();
+      const recovered=transaction.reconcile();
+      if(recovered) {
+        checkLedger(config,state);
+        state.rev++;
+        this.commit(config,state);
+      }
+      requireThat(!Object.values(state.leases ?? {}).some(x=>x.request===requestId),"OPERATION_RUNNING",undefined,3);
       const response = transition(config, state, transaction);
+      if (response instanceof EvaluationLease) {
+        checkLedger(config,state);
+        state.rev++;
+        this.commit(config,state);
+        return response;
+      }
       state.requests[requestId] = { inputHash, resultHash: this.putJSON(response) };
+      checkLedger(config, state);
       state.rev++;
-      writeJSON(this.file("state.json"), state);
+      this.commit(config,state);
       transaction.clean();
+      return response;
+    });
+    if (!(result instanceof EvaluationLease)) return result;
+    result.run();
+    return locked(()=>{
+      const config=this.config(),state=this.state();
+      this.verifyState(config,state);
+      this.inputs();
+      const tx=new Transaction(this,state,requestId,hash("request",input));
+      const response=result.finish(tx);
+      state.requests[requestId]={inputHash:tx.inputHash,resultHash:this.putJSON(response)};
+      checkLedger(config,state);
+      state.rev++;
+      this.commit(config,state);
+      tx.clean();
       return response;
     });
   }
@@ -309,7 +383,15 @@ export class Transaction {
     this.cache = new Map();
   }
 
+  evaluate(ticket,need,execute,settle) {
+    if (this.state.version!==3) return settle(execute(),this.state,ticket,
+      this.state.history[ticket?.artifact ?? this.state.finalist],this);
+    return new EvaluationLease(this,ticket,need,execute,settle,
+      {host:os.hostname(),pid:process.pid,start:processStart(process.pid),nonce:nonce()});
+  }
+
   reconcile() {
+    const recovered=recoverLeases(this,ownerHasExited);
     for (const file of sorted(fs.readdirSync(this.directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name)))) {
       const location = path.join(this.directory, file);
       const operation = read(location);
@@ -325,10 +407,11 @@ export class Transaction {
       this.charge(operation.actual ?? operation.need);
       this.current.push(location);
       const ticket = operation.ticket && this.state.tickets[operation.ticket];
-      if (ticket && this.state.activeTicket === ticket.id) {
+      if (ticket && activeTicketIds(this.state).includes(ticket.id)) {
         ticket.status = "INCOMPLETE";
         ticket.reason = "INTERRUPTED_OPERATION";
-        this.state.activeTicket = null;
+        if (ticket.artifact && this.state.history[ticket.artifact]) this.state.history[ticket.artifact].status = "INCOMPLETE";
+        syncActive(this.state);
         this.release(ticket.reservation);
         ticket.reservation = zeroBudget();
         for (const dispatch of this.state.dispatches.filter(d => d.ticket === ticket.id && d.status === "pending")) {
@@ -337,10 +420,12 @@ export class Transaction {
         if (this.state.phase === "WAITING_VERIFIER") this.state.phase = "ACTIVE";
       }
       if (operation.private && this.state.phase === "FINALIZING") {
+        this.release(this.store.config().limits.hiddenReserve);
         this.state.phase = "NO_RELEASE";
         this.state.reason = "INTERRUPTED_HIDDEN_RELEASE";
       }
     }
+    return recovered;
   }
 
   charge(amount) {
@@ -356,6 +441,7 @@ export class Transaction {
   }
 
   run(id, need, ticket, isPrivate, execute) {
+    if (this.running) return this.running.invoke(need,isPrivate,execute);
     const key = hash("operation", [this.state.config, this.requestId, id]);
     const file = path.join(this.directory, `${key}.json`);
     const initial = { rev: this.state.rev, request: this.requestId, inputHash: this.inputHash, ticket,

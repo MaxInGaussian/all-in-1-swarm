@@ -3,7 +3,8 @@
  * Zero npm dependencies — Node.js >= 20 built-ins only.
  */
 
-import { randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -803,8 +804,38 @@ export class StateStore {
     );
   }
 
-  #evolveWatermarkKey(scopeKey, runId) {
-    return `${scopeKey}:${runId}`;
+  evolveRunKey(runId,repo) {
+    try { repo=realpathSync(repo); } catch {}
+    return createHash("sha256").update(JSON.stringify(["run",[repo,runId]])).digest("hex");
+  }
+
+  #runKey(runId,repo="") {
+    if (!repo) {
+      const matching=Object.entries(this.data.evolveRuns).filter(([,v])=>v?.runId===runId);
+      return matching.length===1 ? matching[0][0] : matching.length ? "" : runId;
+    }
+    try { repo=realpathSync(repo); } catch {}
+    const key=this.evolveRunKey(runId,repo);
+    const legacy=this.data.evolveRuns[runId];
+    if (legacy?.runId===runId) {
+      if (!legacy.repo || this.evolveRunKey(runId,legacy.repo)===key) return runId;
+    }
+    return key;
+  }
+
+  #scopeRepo(scopeKey,runId) {
+    const scope=this.data.scopes[scopeKey];
+    return scope?.activeEvolveRunId===runId ? scope.activeEvolveRepo : "";
+  }
+
+  #evolveWatermarkKey(scopeKey, runId, repo = "") {
+    const key=this.#runKey(runId,repo || this.#scopeRepo(scopeKey,runId));
+    const old=scopeKey+":"+runId;
+    if(this.data.evolveWatermarks[old] && old!==scopeKey+":"+key && !this.data.evolveRuns[runId]) {
+      this.data.evolveWatermarks[scopeKey+":"+key] ??= this.data.evolveWatermarks[old];
+      delete this.data.evolveWatermarks[old];
+    }
+    return scopeKey+":"+key;
   }
 
   #getActiveScopeRunIds() {
@@ -824,7 +855,7 @@ export class StateStore {
 
   #backfillRunRevFromWatermark(wm) {
     if (!wm || typeof wm.runId !== "string" || typeof wm.lastRev !== "number") return;
-    const rec = this.data.evolveRuns[wm.runId];
+    const rec = this.data.evolveRuns[wm.runKey ?? this.#runKey(wm.runId)];
     if (rec) {
       rec.lastRev = Math.max(typeof rec.lastRev === "number" ? rec.lastRev : -1, wm.lastRev);
     }
@@ -874,8 +905,8 @@ export class StateStore {
       const settledUnscoped = runEntries
         .filter(([runId, rec]) => {
           if (!rec) return true;
-          if (protectedRunIds?.has(runId)) return false;
-          if (activeRunIds.has(runId)) return false;
+          if (protectedRunIds?.has(rec.runId)) return false;
+          if (activeRunIds.has(rec.runId)) return false;
           return !this.#isProtectedEvolveRun(rec, activeRunIds);
         })
         .sort((a, b) => (a[1]?.updatedAt || 0) - (b[1]?.updatedAt || 0));
@@ -891,7 +922,7 @@ export class StateStore {
         const settledAny = Object.entries(this.data.evolveRuns)
           .filter(([runId, rec]) => {
             if (!rec) return true;
-            if (protectedRunIds?.has(runId)) return false;
+            if (protectedRunIds?.has(rec.runId)) return false;
             return !this.#isProtectedEvolveRun(rec, activeRunIds);
           })
           .sort((a, b) => (a[1]?.updatedAt || 0) - (b[1]?.updatedAt || 0));
@@ -908,9 +939,9 @@ export class StateStore {
     }
   }
 
-  canAcceptNewEvolveRun(runId, { reservedCount = 0 } = {}) {
+  canAcceptNewEvolveRun(runId, { reservedCount = 0, repo = "" } = {}) {
     const activeRunIds = this.#getActiveScopeRunIds();
-    const existing = runId ? this.data.evolveRuns[runId] : null;
+    const existing = runId ? this.data.evolveRuns[this.#runKey(runId,repo)] : null;
     if (existing && this.#isProtectedEvolveRun(existing, activeRunIds)) {
       return true;
     }
@@ -924,8 +955,8 @@ export class StateStore {
   }
 
   updateExistingEvolveRun(runId, patch = {}) {
-    if (!runId || !this.data.evolveRuns[runId]) return null;
-    const existing = this.data.evolveRuns[runId];
+    if (!runId || !this.data.evolveRuns[this.#runKey(runId,patch.repo)]) return null;
+    const existing = this.data.evolveRuns[this.#runKey(runId,patch.repo)];
     const next = {
       ...existing,
       ...patch,
@@ -935,7 +966,7 @@ export class StateStore {
       ownerChatType: existing.ownerChatType,
       updatedAt: this.now(),
     };
-    this.data.evolveRuns[runId] = next;
+    this.data.evolveRuns[this.#runKey(runId,patch.repo)] = next;
     this.save();
     return next;
   }
@@ -950,24 +981,24 @@ export class StateStore {
   }
 
   deleteEvolveRun(runId) {
-    if (!runId || !this.data.evolveRuns[runId]) return;
-    delete this.data.evolveRuns[runId];
+    if (!runId || !this.data.evolveRuns[this.#runKey(runId,"")]) return;
+    delete this.data.evolveRuns[this.#runKey(runId,"")];
     this.save();
   }
 
   restoreEvolveRun(runId, record) {
     if (!runId) return;
     if (!record) {
-      delete this.data.evolveRuns[runId];
+      delete this.data.evolveRuns[this.#runKey(runId,record?.repo)];
     } else {
-      this.data.evolveRuns[runId] = { ...record };
+      this.data.evolveRuns[this.#runKey(runId,record?.repo)] = { ...record };
     }
     this.save();
   }
 
   registerEvolveRun(runId, patch = {}, { prune = true } = {}) {
     if (!runId) return null;
-    const existing = this.data.evolveRuns[runId] || {
+    const existing = this.data.evolveRuns[this.#runKey(runId,patch.repo)] || {
       runId,
       mode: "evolve",
       ownerScopeKey: "",
@@ -991,7 +1022,7 @@ export class StateStore {
       repo: patch.repo || existing.repo || "",
       updatedAt: this.now(),
     };
-    this.data.evolveRuns[runId] = next;
+    this.data.evolveRuns[this.#runKey(runId,patch.repo)] = next;
     if (prune) {
       this.#pruneEvolveRecords(new Set([runId]));
     }
@@ -1010,7 +1041,7 @@ export class StateStore {
     { clearSession = true, checkCapacity = true } = {}
   ) {
     if (!scopeKey || !runId) return null;
-    if (checkCapacity && !this.canAcceptNewEvolveRun(runId)) {
+    if (checkCapacity && !this.canAcceptNewEvolveRun(runId,{repo:runPatch.repo})) {
       throw new Error("Active evolve run capacity reached (500/500).");
     }
     const prevScopeSnapshot = this.data.scopes[scopeKey]
@@ -1032,7 +1063,7 @@ export class StateStore {
       scope.activeEvolveMode = runPatch.mode || "evolve";
       scope.activeEvolveRepo = runPatch.repo || "";
 
-      const existing = this.data.evolveRuns[runId] || {
+      const existing = this.data.evolveRuns[this.#runKey(runId,runPatch.repo)] || {
         runId,
         mode: "evolve",
         ownerScopeKey: "",
@@ -1056,7 +1087,7 @@ export class StateStore {
         repo: runPatch.repo || existing.repo || "",
         updatedAt: this.now(),
       };
-      this.data.evolveRuns[runId] = next;
+      this.data.evolveRuns[this.#runKey(runId,runPatch.repo)] = next;
       this.#pruneEvolveRecords(new Set([runId]));
       this.save();
       return next;
@@ -1073,9 +1104,9 @@ export class StateStore {
     }
   }
 
-  getEvolveRun(runId) {
+  getEvolveRun(runId,repo="") {
     if (!runId) return null;
-    return this.data.evolveRuns[runId] || null;
+    return this.data.evolveRuns[this.#runKey(runId,repo)] || null;
   }
 
   listEvolveRunsForScope(scopeKey) {
@@ -1101,9 +1132,9 @@ export class StateStore {
     this.save();
   }
 
-  getEvolveWatermark(scopeKey, runId) {
+  getEvolveWatermark(scopeKey, runId, repo = "") {
     if (!scopeKey || !runId) return null;
-    const key = this.#evolveWatermarkKey(scopeKey, runId);
+    const key = this.#evolveWatermarkKey(scopeKey, runId, repo);
     const wm = this.data.evolveWatermarks[key];
     if (!wm) return null;
     return {
@@ -1122,10 +1153,10 @@ export class StateStore {
     };
   }
 
-  updateEvolveWatermark(scopeKey, runId, patch = {}) {
+  updateEvolveWatermark(scopeKey, runId, patch = {}, repo = "") {
     if (!scopeKey || !runId) return null;
-    const key = this.#evolveWatermarkKey(scopeKey, runId);
-    const existing = this.getEvolveWatermark(scopeKey, runId) || {
+    const key = this.#evolveWatermarkKey(scopeKey, runId, repo);
+    const existing = this.getEvolveWatermark(scopeKey, runId, repo) || {
       runId,
       scopeKey,
       lastRev: -1,
@@ -1139,7 +1170,7 @@ export class StateStore {
       pendingDelivery: null,
       updatedAt: this.now(),
     };
-    const existingRun = this.data.evolveRuns[runId];
+    const existingRun = this.data.evolveRuns[this.#runKey(runId,repo || this.#scopeRepo(scopeKey,runId))];
     const runLastRev = typeof existingRun?.lastRev === "number" ? existingRun.lastRev : -1;
     const nextLastRev = Math.max(
       existing.lastRev,
@@ -1151,6 +1182,7 @@ export class StateStore {
       ...patch,
       runId,
       scopeKey,
+      runKey:this.#runKey(runId,repo || this.#scopeRepo(scopeKey,runId)),
       lastRev: nextLastRev,
       alertsNotified: Array.isArray(patch.alertsNotified)
         ? patch.alertsNotified.slice(-64)
@@ -1166,10 +1198,10 @@ export class StateStore {
     return next;
   }
 
-  getEvolveMinRev(scopeKey, runId) {
+  getEvolveMinRev(scopeKey, runId, repo = "") {
     if (!runId) return -1;
-    const wm = scopeKey ? this.getEvolveWatermark(scopeKey, runId) : null;
-    const rec = this.getEvolveRun(runId);
+    const wm = scopeKey ? this.getEvolveWatermark(scopeKey, runId, repo) : null;
+    const rec = this.getEvolveRun(runId,repo || this.#scopeRepo(scopeKey,runId));
     const wmRev = typeof wm?.lastRev === "number" ? wm.lastRev : -1;
     const recRev = typeof rec?.lastRev === "number" ? rec.lastRev : -1;
     return Math.max(wmRev, recRev);

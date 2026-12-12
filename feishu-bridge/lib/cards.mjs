@@ -1424,7 +1424,10 @@ export function buildEvolveSummaryCardWithMeta(
     }
 
     if (snap.phase === "RELEASE_READY") {
-      if (finalist?.manifestVerified && finalist?.contentSha256) {
+      if (snap.pathsHidden && finalist?.manifestVerified && finalist?.contentSha256) {
+        elements.push({tag:"markdown",content:"Paths are hidden in group updates. Use "+cmd+" apply --run "+snap.runId+
+          " to share the changed paths for review before confirming."});
+      } else if (finalist?.manifestVerified && finalist?.contentSha256) {
         elements.push({
           tag: "markdown",
           content:
@@ -1545,4 +1548,29 @@ export function buildEvolveRunPickerCard(
     tags: [{ text: `${runs.length} runs`, color: "blue" }],
     maxCardBytes,
   });
+}
+
+export function evolutionDetail(snap, command, tail = 5) {
+  const p = snap.projection;
+  if (command === "log") return (p?.events ?? []).slice(-tail)
+    .map(e => ["R"+(e.round+1),e.event,e.status,e.reason].filter(Boolean).join(" · ")).join("\n") || "No committed events";
+  if (command === "why") return [snap.phase, snap.reason, snap.missingEvidence, ...(p?.active ?? []).map(t=>t.reason || t.status)]
+    .filter(Boolean).join(" · ");
+  if (command === "budget") return ["evalCalls","dispatches","activeMs","money"].map(k =>
+    k+"  "+(snap.usage[k] ?? 0)+" used + "+(p?.reserved[k] ?? 0)+" reserved / "+snap.limits[k]).join("\n");
+  return [snap.phase, "Round "+snap.round, (snap.best.tag ?? "")+" "+snap.endpoint+" "+snap.best.endpointScore,
+    "HV "+snap.best.hv, "Admitted "+snap.totalAdmitted, "Vetoed "+snap.totalVetoed].join("\n");
+}
+
+// Group updates carry labels and scores. Only an explicit apply preview may
+// disclose the paths that a user must review before confirming the bundle.
+export function groupSnapshot(snapshot, preview = false) {
+  const ticket = t => t && {...t, hypothesis:"", proposer:"worker", units:[]};
+  return {...snapshot, goal:"Scored "+snapshot.mode+" run", repoLabel:"workspace",
+    recentGepaLines:[], liveProgress:null, topLessons:[], pathsHidden:!preview,
+    activeTicket:ticket(snapshot.activeTicket),
+    activeTickets:(snapshot.activeTickets ?? []).map(ticket),
+    rounds:(snapshot.rounds ?? []).map(r=>({...r, vetoReasons:[], topAdmitted:ticket(r.topAdmitted),
+      ticketDetails:(r.ticketDetails ?? []).map(ticket)})),
+    finalist:snapshot.finalist && {...ticket(snapshot.finalist), files:preview ? snapshot.finalist.files : []}};
 }

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+DATA_DIR="${ALL_IN_1_SWARM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/all-in-1-swarm}"
+[[ "$DATA_DIR" == /* ]] || DATA_DIR="$PWD/$DATA_DIR"
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 SCRIPT_DIR=""
 if [[ -n "${SCRIPT_SOURCE}" && "${SCRIPT_SOURCE}" != bash && "${SCRIPT_SOURCE}" != - && -f "${SCRIPT_SOURCE}" ]]; then
@@ -15,7 +17,8 @@ else
     exit 1
   fi
 
-  INSTALL_DIR="${ALL_IN_1_SWARM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/all-in-1-swarm}"
+  INSTALL_DIR="$DATA_DIR/source"
+  [[ ! -L "$INSTALL_DIR" ]] || exit 1
   REPO_URL="${ALL_IN_1_SWARM_REPO:-https://github.com/MaxInGaussian/all-in-1-swarm.git}"
   REPO_REF="${ALL_IN_1_SWARM_REF:-main}"
   if [[ "${INSTALL_DIR}" != /* ]]; then
@@ -23,23 +26,31 @@ else
   fi
 
   if [[ -d "${INSTALL_DIR}/.git" ]]; then
+    [[ "$(git -C "$INSTALL_DIR" remote get-url origin)" == "$REPO_URL" && -f "$INSTALL_DIR/evolve-engine/lib/machine.mjs" ]] || {
+      echo "Refusing unrelated checkout at $INSTALL_DIR" >&2
+      exit 1
+    }
     WORKTREE_STATUS="$(git -C "${INSTALL_DIR}" status --porcelain)"
     if [[ -z "${WORKTREE_STATUS}" ]]; then
       git -C "${INSTALL_DIR}" fetch --depth 1 -- origin "${REPO_REF}"
-      git -C "${INSTALL_DIR}" checkout -f FETCH_HEAD
+      git -C "$INSTALL_DIR" cat-file -e FETCH_HEAD:evolve-engine/lib/machine.mjs
+      git -C "$INSTALL_DIR" checkout --detach FETCH_HEAD
     else
       echo "Warning: ${INSTALL_DIR} has local changes. Using this checkout as-is." >&2
     fi
   else
     mkdir -p "$(dirname "${INSTALL_DIR}")"
-    if [[ "${REPO_REF}" == HEAD ]]; then
-      git clone --depth 1 -- "${REPO_URL}" "${INSTALL_DIR}"
-    elif ! git clone --depth 1 --branch "${REPO_REF}" -- "${REPO_URL}" "${INSTALL_DIR}"; then
-      # A commit SHA or full ref can be fetched even when clone --branch rejects it.
-      git clone --depth 1 -- "${REPO_URL}" "${INSTALL_DIR}"
-      git -C "${INSTALL_DIR}" fetch --depth 1 -- origin "${REPO_REF}"
-      git -C "${INSTALL_DIR}" checkout -f FETCH_HEAD
-    fi
+    [[ ! -e "$INSTALL_DIR" ]] || { echo "Refusing existing source directory" >&2; exit 1; }
+    stage="$(mktemp -d "$DATA_DIR/.source-XXXXXXXX")"
+    trap 'if [[ -d "$stage" && ! -L "$stage" ]]; then rm -rf -- "$stage"; fi' EXIT
+    git clone --no-checkout --depth 1 -- "$REPO_URL" "$stage"
+    git -C "$stage" fetch --depth 1 -- origin "$REPO_REF"
+    git -C "$stage" checkout --detach FETCH_HEAD
+    [[ -f "$stage/evolve-engine/lib/machine.mjs" ]] || exit 1
+    git -C "$stage" rev-parse --verify 'HEAD^{commit}' >/dev/null
+    [[ ! -e "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]] || exit 1
+    mv "$stage" "$INSTALL_DIR"
+    trap - EXIT
   fi
   REPO_DIR="${INSTALL_DIR}"
 fi
@@ -62,6 +73,12 @@ find_binary() {
 }
 
 NODE_BIN="$(find_binary node)"
+if [[ -z "$NODE_BIN" ]] || ! "$NODE_BIN" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)'; then
+  echo "Node.js 20 or newer is required" >&2
+  exit 1
+fi
+[[ ! -L "$ENV_FILE" && ! -L "$FEISHU_ENV_FILE" ]] || { echo "Refusing symlink credentials" >&2; exit 1; }
+ALL_IN_1_SWARM_DIR="$DATA_DIR" "$NODE_BIN" "$REPO_DIR/evolve-engine/bin/admin.mjs" migrate
 CODEX_BIN="$(find_binary codex)"
 CLAUDE_BIN="$(find_binary claude)"
 
@@ -251,6 +268,7 @@ if [[ -d "${REPO_DIR}/feishu-bridge" ]]; then
   cat > "${BIN_DIR}/all-in-1-swarm-feishu" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+export ALL_IN_1_SWARM_DIR=$(printf '%q' "$DATA_DIR")
 # Export detected binary paths as fallbacks so AGY_BIN/LARK_BIN in feishu-bridge.env or caller env still take precedence.
 if [[ -z "\${FEISHU_DEFAULT_AGY_BIN:-}" ]]; then
   FEISHU_DEFAULT_AGY_BIN=$(printf '%q' "${AGY_BIN:-agy}")
@@ -275,16 +293,25 @@ chmod 755 "${EVOLVE_ENGINE_DIR}/bin/all-in-1-swarm-evolve.mjs"
 cat > "${BIN_DIR}/all-in-1-swarm-evolve" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+export ALL_IN_1_SWARM_DIR=$(printf '%q' "$DATA_DIR")
 exec $(printf '%q %q' "${NODE_BIN}" "${EVOLVE_ENGINE_DIR}/bin/all-in-1-swarm-evolve.mjs") "\$@"
 EOF
 chmod 755 "${BIN_DIR}/all-in-1-swarm-evolve"
+
+cat > "$BIN_DIR/all-in-1-swarm" <<EOF
+#!/usr/bin/env bash
+export ALL_IN_1_SWARM_DIR=$(printf '%q' "$DATA_DIR")
+exec $(printf '%q %q' "$NODE_BIN" "$EVOLVE_ENGINE_DIR/bin/admin.mjs") "\$@"
+EOF
+chmod 755 "$BIN_DIR/all-in-1-swarm"
 
 for skill in all-in-1-swarm all-in-1-swarm-evolve all-in-1-swarm-optimize; do
   ln -sfn "${REPO_DIR}/skills/${skill}" "${SKILLS_DIR}/${skill}"
 done
 
 # 5. Initialize ~/.config/coding-bridge.env (never overwrite existing keys)
-if [[ -f "${ENV_FILE}" ]]; then
+if [[ -L "$ENV_FILE" ]]; then exit 1
+elif [[ -f "${ENV_FILE}" ]]; then
   chmod 600 "${ENV_FILE}"
   echo "==> Kept existing ${ENV_FILE} (mode 0600)."
 elif [[ -e "${ENV_FILE}" || -L "${ENV_FILE}" ]]; then

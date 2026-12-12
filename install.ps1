@@ -230,6 +230,7 @@ if ($ScriptDir -and
     (Test-Path -LiteralPath (Join-Path $ScriptDir 'plugins\codex-bridge') -PathType Container) -and
     (Test-Path -LiteralPath (Join-Path $ScriptDir 'skills\all-in-1-swarm') -PathType Container)) {
     $RepoDir = $ScriptDir
+    $DataDir = if ($env:ALL_IN_1_SWARM_DIR) { $env:ALL_IN_1_SWARM_DIR } else { Join-Path $HomeDir '.local\share\all-in-1-swarm' }
 } else {
     $GitBin = Find-Binary -Name 'git'
     if (-not $GitBin) {
@@ -247,10 +248,20 @@ if ($ScriptDir -and
         $InstallDir = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $InstallDir))
     }
 
+    $DataDir = $InstallDir
+    $InstallDir = Join-Path $DataDir 'source'
+    if ((Test-Path -LiteralPath $InstallDir) -and ((Get-Item -LiteralPath $InstallDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Refusing linked source directory'
+    }
     $RepoUrl = if ($env:ALL_IN_1_SWARM_REPO) { $env:ALL_IN_1_SWARM_REPO } else { 'https://github.com/MaxInGaussian/all-in-1-swarm.git' }
     $RepoRef = if ($env:ALL_IN_1_SWARM_REF) { $env:ALL_IN_1_SWARM_REF } else { 'main' }
 
     if (Test-Path -LiteralPath (Join-Path $InstallDir '.git') -PathType Container) {
+        $origin = Invoke-NativeCapture -FilePath $GitBin -Arguments @('-C', $InstallDir, 'remote', 'get-url', 'origin')
+        if ($origin.ExitCode -ne 0 -or $origin.Output -cne $RepoUrl -or
+            -not (Test-Path -LiteralPath (Join-Path $InstallDir 'evolve-engine\lib\machine.mjs') -PathType Leaf)) {
+            throw "Refusing unrelated checkout at $InstallDir"
+        }
         $statusRes = Invoke-NativeCapture -FilePath $GitBin -Arguments @('-C', $InstallDir, 'status', '--porcelain')
         if ($statusRes.ExitCode -ne 0) {
             throw "git status failed in $InstallDir"
@@ -259,7 +270,10 @@ if ($ScriptDir -and
             if ((Invoke-NativeCommand -FilePath $GitBin -Arguments @('-C', $InstallDir, 'fetch', '--depth', '1', '--', 'origin', $RepoRef)) -ne 0) {
                 throw "git fetch failed for $RepoRef"
             }
-            if ((Invoke-NativeCommand -FilePath $GitBin -Arguments @('-C', $InstallDir, 'checkout', '-f', 'FETCH_HEAD')) -ne 0) {
+            if ((Invoke-NativeCommand -FilePath $GitBin -Arguments @('-C', $InstallDir, 'cat-file', '-e', 'FETCH_HEAD:evolve-engine/lib/machine.mjs')) -ne 0) {
+                throw 'Incomplete checkout'
+            }
+            if ((Invoke-NativeCommand -FilePath $GitBin -Arguments @('-C', $InstallDir, 'checkout', '--detach', 'FETCH_HEAD')) -ne 0) {
                 throw 'git checkout FETCH_HEAD failed'
             }
         } else {
@@ -270,24 +284,28 @@ if ($ScriptDir -and
         if ($installParent -and -not (Test-Path -LiteralPath $installParent)) {
             New-Item -ItemType Directory -Path $installParent -Force | Out-Null
         }
-        if ($RepoRef -eq 'HEAD') {
-            if ((Invoke-NativeCommand -FilePath $GitBin -Arguments @('clone', '--depth', '1', '--', $RepoUrl, $InstallDir)) -ne 0) {
-                throw "git clone failed for $RepoUrl"
-            }
-        } else {
-            $cloneCode = Invoke-NativeCommand -FilePath $GitBin -Arguments @('clone', '--depth', '1', '--branch', $RepoRef, '--', $RepoUrl, $InstallDir)
-            if ($cloneCode -ne 0) {
-                Remove-PathSafely -Path $InstallDir
-                if ((Invoke-NativeCommand -FilePath $GitBin -Arguments @('clone', '--depth', '1', '--', $RepoUrl, $InstallDir)) -ne 0) {
-                    throw "git clone failed for $RepoUrl"
-                }
-                if ((Invoke-NativeCommand -FilePath $GitBin -Arguments @('-C', $InstallDir, 'fetch', '--depth', '1', '--', 'origin', $RepoRef)) -ne 0) {
-                    throw "git fetch failed for $RepoRef"
-                }
-                if ((Invoke-NativeCommand -FilePath $GitBin -Arguments @('-C', $InstallDir, 'checkout', '-f', 'FETCH_HEAD')) -ne 0) {
-                    throw 'git checkout FETCH_HEAD failed'
+        if (Test-Path -LiteralPath $InstallDir) {
+            throw "Refusing to replace existing directory $InstallDir"
+        }
+        $stage = Join-Path $installParent ('.swarm-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+        try {
+            foreach ($arguments in @(
+                ,@('clone', '--no-checkout', '--depth', '1', '--', $RepoUrl, $stage)
+                ,@('-C', $stage, 'fetch', '--depth', '1', '--', 'origin', $RepoRef)
+                ,@('-C', $stage, 'checkout', '--detach', 'FETCH_HEAD')
+                ,@('-C', $stage, 'rev-parse', '--verify', 'HEAD^{commit}')
+            )) {
+                if ((Invoke-NativeCommand -FilePath $GitBin -Arguments $arguments) -ne 0) {
+                    throw "Cannot install revision $RepoRef"
                 }
             }
+            if (-not (Test-Path -LiteralPath (Join-Path $stage 'evolve-engine\lib\machine.mjs') -PathType Leaf)) {
+                throw 'Incomplete checkout'
+            }
+            [System.IO.Directory]::Move($stage, $InstallDir)
+        } finally {
+            Remove-PathSafely -Path $stage
         }
     }
     $RepoDir = $InstallDir
@@ -469,6 +487,7 @@ if (Test-Path -LiteralPath $FeishuSrc -PathType Container) {
     }
 
     $feishuShimLines = @(
+        "@set `"ALL_IN_1_SWARM_DIR=$(Escape-BatchValue $DataDir)`"",
         '@echo off',
         'setlocal',
         "if not defined FEISHU_DEFAULT_AGY_BIN set `"FEISHU_DEFAULT_AGY_BIN=$(Escape-BatchValue $(if ($AgyBin) { $AgyBin } else { 'agy' }))`"",
@@ -486,6 +505,7 @@ if (Test-Path -LiteralPath $EvolveSrc -PathType Container) {
     Sync-Directory -Source $EvolveSrc -Destination $EvolveEngineDir
 
     $evolveShimLines = @(
+        "@set `"ALL_IN_1_SWARM_DIR=$(Escape-BatchValue $DataDir)`"",
         '@echo off',
         'setlocal',
         "`"$(Escape-BatchValue $NodeBin)`" `"$(Escape-BatchValue (Join-Path $EvolveEngineDir 'bin\all-in-1-swarm-evolve.mjs'))`" %*",
@@ -493,6 +513,13 @@ if (Test-Path -LiteralPath $EvolveSrc -PathType Container) {
     )
     Write-Utf8NoBom -Path (Join-Path $BinDir 'all-in-1-swarm-evolve.cmd') -Content (($evolveShimLines -join "`r`n") + "`r`n")
 }
+
+$env:ALL_IN_1_SWARM_DIR = $DataDir
+if ((Invoke-NativeCommand -FilePath $NodeBin -Arguments @((Join-Path $EvolveEngineDir 'bin\admin.mjs'), 'migrate')) -ne 0) {
+    throw 'State migration failed. Legacy data retained.'
+}
+$adminShim = "@echo off`r`nset `"ALL_IN_1_SWARM_DIR=$(Escape-BatchValue $DataDir)`"`r`n`"$(Escape-BatchValue $NodeBin)`" `"$(Escape-BatchValue (Join-Path $EvolveEngineDir 'bin\admin.mjs'))`" %*`r`n"
+Write-Utf8NoBom -Path (Join-Path $BinDir 'all-in-1-swarm.cmd') -Content $adminShim
 
 foreach ($skill in @('all-in-1-swarm', 'all-in-1-swarm-evolve', 'all-in-1-swarm-optimize')) {
     $srcSkill = Join-Path $RepoDir "skills\$skill"

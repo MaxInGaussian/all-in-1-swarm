@@ -2,9 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { EngineError, canonical, isHash, isRecord, parseJSON, requireThat } from "./canonical.mjs";
+import { checkLedger } from "./accounting.mjs";
+import { example, initSchema } from "./init-spec.mjs";
 import { ambiguity } from "./contract.mjs";
 import {
-  apply, closeRound, exportReport, init, openRun, requestResearch, resume, retryEval, runLog,
+  apply, closeRound, compileInit, exportReport, init, openRun, requestResearch, resume, retryEval, runLog,
   selectBatch, selectTicket, status, stop, submit, verifyEval, vote,
 } from "./machine.mjs";
 import { materialize, outsideRepo } from "./snapshot.mjs";
@@ -17,12 +19,20 @@ const transitions = new Map(Object.entries({
     return submit(store, input);
   },
 }));
-const commands = new Set(["init", "status", "log", ...transitions.keys(), "report", "materialize", "ambiguity"]);
-const options = new Map([["--repo", "repo"], ["--run", "run"], ["--state-dir", "stateDir"], ["--input", "input"], ["--tail", "tail"]]);
+const commands = new Set(["doctor","schema","example","plan","explain","audit","compare","init", "status", "log", ...transitions.keys(), "report", "materialize", "ambiguity"]);
+const options = new Map([["--mode","mode"],["--ticket","ticket"],["--artifacts","artifacts"],["--repo", "repo"], ["--run", "run"], ["--state-dir", "stateDir"], ["--input", "input"], ["--tail", "tail"]]);
 
 const help = `Usage: all-in-1-swarm-evolve <command> [options]
 
 Commands
+  doctor           Check local runtime and repository
+  schema init      Print the init request schema
+  example --mode optimize   Print a v3 policy template
+  plan --input FILE         Validate a frozen contract without executing evaluators
+  status --compact          Print a one-line summary
+  explain --ticket T        Show decision and public evidence
+  audit                     Verify receipts, reservations, bundles and private manifest
+  compare --artifacts A,B   Compare normalized scores
   init             Freeze the baseline and evaluate it
   status           Show phase, budgets and outstanding evidence
   log              Show GEPA-style per-step score and Pareto trajectory log
@@ -65,7 +75,9 @@ function argumentsFor(argv) {
   let command;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--json" || arg === "--help" || arg === "-h") {
+    if (arg === "--compact") flags.compact = true;
+    else if (command === "schema" && arg === "init") flags.schema = arg;
+    else if (arg === "--json" || arg === "--help" || arg === "-h") {
       flags[arg === "--json" ? "json" : "help"] = true;
     } else if (arg.startsWith("--")) {
       const [key] = arg.split("=", 1);
@@ -125,6 +137,30 @@ function exportSnapshot(store, input) {
 
 function execute(flags, stdin) {
   const { command, input: source } = flags;
+  if (command === "doctor") return {node:process.versions.node, supported:Number(process.versions.node.split(".")[0])>=20,
+    repo:fs.realpathSync(flags.repo),schema_versions:[1,2,3]};
+  if (command === "schema") {
+    requireThat(flags.schema === "init","USAGE","Use schema init");
+    return initSchema;
+  }
+  if (command === "example") return example(flags.mode ?? "evolve");
+  if (["audit","explain","compare"].includes(command)) {
+    const store=openRun(flags), config=store.config(), state=store.state();
+    if (command === "audit") {
+      store.inputs(); store.verifyState(config,state); checkLedger(config,state);
+      store.verifyProjection(state);
+      return {verified:true,rev:state.rev,artifacts:Object.keys(state.history).length};
+    }
+    if (command === "explain") {
+      const ticket=state.tickets[flags.ticket];
+      requireThat(ticket,"TICKET_NOT_FOUND");
+      return {ticket,events:runLog(store).events.filter(e=>e.ticket===ticket.id)};
+    }
+    const pair=flags.artifacts?.split(",").map(id=>state.history[id]);
+    requireThat(pair?.length===2 && pair.every(x=>x?.scalar!=null),"ARTIFACT_NOT_FOUND");
+    return {coordinates:config.evaluation.coords.map(({id})=>({id,a:pair[0].vector[id],b:pair[1].vector[id],
+      gain:pair[1].vector[id]-pair[0].vector[id]}))};
+  }
   if (command === "status" || command === "report") {
     requireThat(source === undefined, "USAGE", `${command} takes no input`);
     return (command === "status" ? status : exportReport)(openRun(flags));
@@ -138,6 +174,10 @@ function execute(flags, stdin) {
   const input = readInput(source, stdin, command === "materialize");
   if (command === "ambiguity") return ambiguity(Array.isArray(input) ? input : input?.interview);
   requireThat(isRecord(input), "INPUT_REQUIRED", `${command} requires a JSON object`);
+  if (command === "plan") {
+    const {config}=compileInit(fs.realpathSync(flags.repo),input,flags);
+    return {valid:true,version:config.version,mode:config.mode,baseline:config.baseline,limits:config.limits};
+  }
   if (command === "init") return init(flags, input);
   const store = openRun(flags);
   return (command === "materialize" ? exportSnapshot : transitions.get(command))(store, input);
@@ -160,11 +200,14 @@ export function main(argv = process.argv.slice(2), { stdin = process.stdin, stdo
     }
     requireThat(flags.command, "USAGE", "Specify a command. See --help.");
     const result = execute(flags, stdin);
-    stdout.write(`${flags.json ? canonical(result) : human(result)}\n`);
+    const compact = flags.compact && flags.command==="status";
+    const line = compact ? [result.run,result.phase,"round "+result.round,"best "+result.best,"HV "+result.hv,
+      "calls "+result.usage.evalCalls].join("  |  ") : "";
+    stdout.write((flags.json || ["schema","example"].includes(flags.command) ? canonical(result) : compact ? line : human(result))+"\n");
     return 0;
   } catch (error) {
     const code = error.code ?? "INTERNAL_ERROR";
-    const result = { error: { code, message: error.message, details: error.details ?? null } };
+    const result = { error: { code, message: error.message, details: error.details ?? null, recovery: ({UNFUNDED_PATH:"Fund one complete ticket and its panel", BUSY:"Retry the same requestId", RUN_NOT_FOUND:"Check --repo and --run"})[code] ?? "Check the contract and request arguments" } };
     if (argv.includes("--json")) stdout.write(`${canonical(result)}\n`);
     else stderr.write(`${code}: ${error.message}${error.details ? `\n${human(error.details)}` : ""}\n`);
     return error instanceof EngineError ? error.exit : 1;

@@ -22,7 +22,8 @@ if (process.env.IGNORE_TERM) {
   process.on("SIGTERM", () => {});
   setTimeout(() => process.exit(42), 6000);
 } else {
-  console.log(JSON.stringify({result: process.env.API_TIMEOUT_MS || "ok"}));
+  if (process.argv.includes("exec")) console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"ok"}}));
+  else console.log(JSON.stringify({result: process.env.API_TIMEOUT_MS || "ok"}));
 }
 """)
         vendor.chmod(0o755)
@@ -113,7 +114,7 @@ global.setTimeout = (callback, ms, ...args) => {
         with self.hook.open("a") as f:
             f.write("""
 AbortSignal.timeout = (ms) => {
-  if (ms !== 120000) throw new Error("unexpected probe deadline " + ms);
+  if (ms !== 8000) throw new Error("unexpected probe deadline " + ms);
   const controller = new AbortController();
   original(() => controller.abort(), 20);
   return controller.signal;
@@ -132,10 +133,10 @@ global.fetch = async (url, {signal}) => ({
         provider = json.loads(proc.stdout)["providers"]["glm"]
         self.assertTrue(provider["ping"]["reachable"])
         self.assertEqual(provider["ping"]["http_status"], 200)
-        self.assertEqual(provider["anthropic_check"]["error"], "Request timed out after 120000ms")
+        self.assertEqual(provider["anthropic_check"]["error"], "Request timed out after 8000ms")
 
     def test_delayed_optional_status_stdin(self):
-        with subprocess.Popen(self.cmd("coding") + ["--cli", "status"], env=self.env,
+        with subprocess.Popen(self.cmd("coding") + ["--cli", "status", "--stdin"], env=self.env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True) as proc:
             time.sleep(0.4)

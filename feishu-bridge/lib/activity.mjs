@@ -26,6 +26,7 @@ const BG_TASK_LOG_RE = /Task logs are available at:\s*(?:file:\/\/)?([^\s\r\n]+)
 const TASK_STATUS_LINE_RE = /\bStatus:\s*(DONE|COMPLETED|FAILED|ERROR|KILLED|STOPPED|CANCELLED)\b/i;
 
 const SECRET_PATTERNS = [
+  [/(--(?:[\w-]+-)?(?:token|secret|password|passwd|api[-_]key)(?:\s+|=))(?:"[^"]*"|'[^']*'|\S+)/gi, "$1[REDACTED]"],
   [/\b(?:sk-(?:ant-|proj-|cp-|live-|test-)?[A-Za-z0-9_-]{8,})\b/g, "[REDACTED]"],
   [/\b(?:gh[pousr]_[A-Za-z0-9]{16,})\b/g, "[REDACTED]"],
   [/\b(?:xox[baprs]-[A-Za-z0-9-]{10,})\b/g, "[REDACTED]"],

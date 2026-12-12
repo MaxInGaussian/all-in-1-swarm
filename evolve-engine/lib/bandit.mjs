@@ -116,6 +116,7 @@ export function chooseOperators({ arms, historicalArms, dispatches, tickets, rou
 }
 
 export function reward(child, parents, baseline, config) {
+  if (config.version===3) return relativeReward(child,parents[0] ?? baseline,config);
   if (!child || !Number.isSafeInteger(child.scalar) || !child.vector) return 0;
   const weights = coordinateWeights(config.evaluation.coords);
   const ceiling = envelope(parents, baseline, config.evaluation.coords);
@@ -130,4 +131,13 @@ export function reward(child, parents, baseline, config) {
 export function assignCredit(amount, assisted) {
   const proposer = assisted ? toQ(mul(fromQ(amount), fromQ(750000))) : amount;
   return { proposer, research: assisted ? amount - proposer : 0 };
+}
+
+export function relativeReward(child,parent,config,{hv=0,qd=0,novelty=0}={}) {
+  if (!child?.vector || child.correct===false) return -250000;
+  const relative=id=>(child.vector[id]-parent.vector[id])/Math.max(50000,1e6-parent.vector[id]);
+  const dimensions=config.evaluation.coords;
+  const regression=dimensions.reduce((s,{id})=>s+Math.max(0,-relative(id)-.002),0)/dimensions.length;
+  const endpoint=Math.tanh(relative(config.release.endpoint));
+  return Math.round(1e6*Math.max(-1,Math.min(1,.7*endpoint+.15*hv+.1*qd+.05*novelty-.25*regression)));
 }

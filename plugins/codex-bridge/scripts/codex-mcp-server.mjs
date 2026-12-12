@@ -4,790 +4,18 @@
  * to the local OpenAI Codex CLI authenticated via ChatGPT OAuth (`codex login`).
  */
 
-import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir, homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { inSession } from "./lib/sessions.mjs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { TIMEOUT_SCHEMA } from "./lib/process.mjs";
+import { handleCodexStatus } from "./lib/diagnostics.mjs";
+import { VALID_REASONING_EFFORTS, handleCodexRun, handleCodexReply, handleCodexGenerateImage, handleCodexReview } from "./lib/requests.mjs";
 
 const SERVER_INFO = {
   name: "codex-bridge",
   version: "1.1.0",
 };
-
-const IS_CLI_MODE = process.argv[2] === "--cli";
-const DEFAULT_MCP_TIMEOUT_SEC = 6 * 60 * 60;
-const MAX_MCP_TIMEOUT_SEC = 24 * 60 * 60;
-const DEFAULT_CLI_TIMEOUT_SEC = 0; // 0 = no timeout in --cli mode
-// Node schedules delays above its signed 32-bit timer limit after just 1 ms.
-const MAX_TIMER_MS = 2_147_483_647;
-const PROBE_TIMEOUT_SEC = 120;
-const KILL_GRACE_MS = 30_000;
-const TIMEOUT_SCHEMA = {
-  type: "number",
-  default: DEFAULT_MCP_TIMEOUT_SEC,
-  description: `Worker timeout in seconds. MCP defaults to ${DEFAULT_MCP_TIMEOUT_SEC} (also for 0) and clamps positive values to 10–${MAX_MCP_TIMEOUT_SEC}. CLI defaults to 0 (unlimited) and clamps positive values to 10–${Math.floor(MAX_TIMER_MS / 1000)}.`,
-};
-const MAX_MESSAGE_CHARS = 32000;
-
-function isExecutableFile(candidate) {
-  try {
-    accessSync(candidate, process.platform === "win32" ? constants.F_OK : constants.X_OK);
-    return !statSync(candidate).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function candidateBinNames(baseName) {
-  if (process.platform !== "win32" || /\.(cmd|exe|bat)$/i.test(baseName)) {
-    return [baseName];
-  }
-  return [`${baseName}.cmd`, `${baseName}.exe`, `${baseName}.bat`, baseName];
-}
-
-function findExecutableInDirs(names, dirs) {
-  const seen = new Set();
-  for (const name of names) {
-    const fileNames = candidateBinNames(name);
-    for (const dir of dirs) {
-      if (!dir) continue;
-      for (const fileName of fileNames) {
-        const candidate = join(dir, fileName);
-        if (seen.has(candidate)) continue;
-        seen.add(candidate);
-        if (isExecutableFile(candidate)) return candidate;
-      }
-    }
-  }
-  return null;
-}
-
-function buildBasePathEnv() {
-  const extraPaths =
-    process.platform === "win32"
-      ? [
-          join(homedir(), ".local", "bin"),
-          join(homedir(), ".npm-global", "bin"),
-          ...(process.env.APPDATA ? [join(process.env.APPDATA, "npm")] : []),
-        ]
-      : [
-          "/opt/homebrew/bin",
-          "/usr/local/bin",
-          join(homedir(), ".local", "bin"),
-          join(homedir(), ".npm-global", "bin"),
-          "/usr/bin",
-          "/bin",
-        ];
-  const currentPath = process.env.PATH || process.env.Path || "";
-  const parts = currentPath ? currentPath.split(delimiter).filter(Boolean) : [];
-  const seen = new Set(
-    process.platform === "win32" ? parts.map((p) => p.toLowerCase()) : parts
-  );
-  for (const p of extraPaths) {
-    const key = process.platform === "win32" ? p.toLowerCase() : p;
-    if (p && !seen.has(key)) {
-      seen.add(key);
-      parts.push(p);
-    }
-  }
-  return parts.join(delimiter);
-}
-
-function buildEnv() {
-  const env = { ...process.env };
-  if (process.platform === "win32") {
-    for (const key of Object.keys(env)) {
-      if (key.toLowerCase() === "path") delete env[key];
-    }
-  }
-  env.PATH = buildBasePathEnv();
-  env.NO_COLOR = "1";
-  return env;
-}
-
-function resolveCodexBin() {
-  if (process.env.CODEX_BIN) return process.env.CODEX_BIN;
-  const dirs = [
-    ...(process.platform !== "win32" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []),
-    join(homedir(), ".npm-global", "bin"),
-    join(homedir(), ".local", "bin"),
-    ...buildBasePathEnv().split(delimiter).filter(Boolean),
-  ];
-  return findExecutableInDirs(["codex"], dirs) || "codex";
-}
-
-function validateCwd(cwd) {
-  if (!cwd || typeof cwd !== "string") {
-    throw new Error("`cwd` is required and must be an absolute directory path.");
-  }
-  if (!isAbsolute(cwd)) {
-    throw new Error(`\`cwd\` must be an absolute path, got: ${cwd}`);
-  }
-  if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
-    throw new Error(`\`cwd\` does not exist or is not a directory: ${cwd}`);
-  }
-  return cwd;
-}
-
-function clampTimeoutSec(val, { cliMode = IS_CLI_MODE } = {}) {
-  const defaultSec = cliMode ? DEFAULT_CLI_TIMEOUT_SEC : DEFAULT_MCP_TIMEOUT_SEC;
-  if (val === undefined || val === null) {
-    return defaultSec;
-  }
-  if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
-    return defaultSec;
-  }
-  if (val === 0) {
-    return cliMode ? 0 : DEFAULT_MCP_TIMEOUT_SEC;
-  }
-  const clampedMin = Math.max(10, Math.floor(val));
-  return Math.min(clampedMin, cliMode ? Math.floor(MAX_TIMER_MS / 1000) : MAX_MCP_TIMEOUT_SEC);
-}
-
-function truncateText(str, maxChars = MAX_MESSAGE_CHARS) {
-  if (!str || str.length <= maxChars) return str || "";
-  const half = Math.floor(maxChars / 2) - 40;
-  return `${str.slice(0, half)}\n\n...[truncated ${str.length - maxChars} chars]...\n\n${str.slice(-half)}`;
-}
-
-function quoteWindowsCmdArg(arg) {
-  const s = String(arg);
-  if (/[\r\n\0]/.test(s)) {
-    throw new Error("Windows .cmd/.bat invocation cannot pass newline or NUL characters in CLI arguments.");
-  }
-  const escaped = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
-  return `"${escaped}"`;
-}
-
-function terminateChildProcess(child, force = false) {
-  if (process.platform === "win32" && child.pid) {
-    try {
-      const killer = spawn(
-        "taskkill",
-        ["/PID", String(child.pid), "/T", ...(force ? ["/F"] : [])],
-        { stdio: "ignore", windowsHide: true }
-      );
-      killer.unref();
-    } catch {}
-    return;
-  }
-  try {
-    child.kill(force ? "SIGKILL" : "SIGTERM");
-  } catch {}
-}
-
-function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
-  return new Promise((resolve) => {
-    const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-    let spawnBin = bin;
-    let spawnArgs = args;
-    const spawnOpts = {
-      cwd,
-      env: buildEnv(),
-      stdio: ["pipe", "pipe", "pipe"],
-      ...(process.platform === "win32" ? { windowsHide: true } : {}),
-    };
-
-    if (isWinBatch) {
-      try {
-        const cmdLine = `"${[quoteWindowsCmdArg(bin), ...args.map(quoteWindowsCmdArg)].join(" ")}"`;
-        spawnBin = process.env.ComSpec || "cmd.exe";
-        spawnArgs = ["/d", "/s", "/c", cmdLine];
-        spawnOpts.windowsVerbatimArguments = true;
-      } catch (err) {
-        resolve({
-          exitCode: -1,
-          stdout: "",
-          stderr: `Process spawn error: ${err.message}`,
-          timedOut: false,
-        });
-        return;
-      }
-    }
-
-    const child = spawn(spawnBin, spawnArgs, spawnOpts);
-
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let killTimer;
-
-    const timer =
-      typeof timeoutSec === "number" && timeoutSec > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            terminateChildProcess(child, false);
-            killTimer = setTimeout(() => {
-              if (child.exitCode === null && child.signalCode === null) {
-                terminateChildProcess(child, true);
-              }
-            }, KILL_GRACE_MS).unref();
-          }, timeoutSec * 1000)
-        : null;
-
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString("utf8");
-    });
-
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
-    });
-
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
-      resolve({
-        exitCode: -1,
-        stdout,
-        stderr: `${stderr}\nProcess spawn error: ${err.message}`.trim(),
-        timedOut,
-      });
-    });
-
-    child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
-      resolve({
-        exitCode: code ?? (signal ? -1 : 0),
-        signal: signal || null,
-        stdout,
-        stderr,
-        timedOut,
-      });
-    });
-
-    if (stdinText !== undefined && stdinText !== null) {
-      child.stdin.write(stdinText, "utf8");
-    }
-    child.stdin.end();
-  });
-}
-
-function parseCodexJsonl(stdout) {
-  let threadId = null;
-  const agentMessages = [];
-  const commands = [];
-  const filesChanged = [];
-  const errors = [];
-  let usage = null;
-
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || !line.startsWith("{")) continue;
-    let evt;
-    try {
-      evt = JSON.parse(line);
-    } catch {
-      continue;
-    }
-
-    if (evt.type === "thread.started" && evt.thread_id) {
-      threadId = evt.thread_id;
-    } else if (evt.type === "turn.completed" && evt.usage) {
-      usage = evt.usage;
-    } else if (evt.type === "error" || evt.type === "turn.failed") {
-      errors.push(evt.message || evt.error?.message || JSON.stringify(evt));
-    } else if (evt.type === "item.completed" && evt.item) {
-      const item = evt.item;
-      if (item.type === "agent_message" && typeof item.text === "string") {
-        agentMessages.push(item.text);
-      } else if (item.type === "command_execution") {
-        commands.push({
-          command: item.command || "",
-          exit_code: item.exit_code ?? null,
-          status: item.status || "",
-        });
-      } else if (item.type === "file_change" && Array.isArray(item.changes)) {
-        for (const ch of item.changes) {
-          filesChanged.push(`${ch.kind || "edit"}: ${ch.path || ""}`);
-        }
-      }
-    }
-  }
-
-  return { threadId, agentMessages, commands, filesChanged, errors, usage };
-}
-
-function formatCodexResult({ parsed, lastMessageFile, proc, cwd }) {
-  let finalMessage = "";
-  if (lastMessageFile && existsSync(lastMessageFile)) {
-    try {
-      finalMessage = readFileSync(lastMessageFile, "utf8").trim();
-    } catch {}
-  }
-  if (!finalMessage && parsed.agentMessages.length > 0) {
-    finalMessage = parsed.agentMessages[parsed.agentMessages.length - 1].trim();
-  }
-
-  const stderrLines = proc.stderr
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !l.includes("failed to refresh available models"));
-
-  const ok = !proc.timedOut && proc.exitCode === 0 && parsed.errors.length === 0;
-
-  const payload = {
-    ok,
-    cwd,
-    thread_id: parsed.threadId,
-    exit_code: proc.exitCode,
-    timed_out: proc.timedOut,
-    final_message: truncateText(finalMessage),
-    commands_run: parsed.commands.slice(-20),
-    files_changed: [...new Set(parsed.filesChanged)].slice(0, 100),
-    usage: parsed.usage,
-  };
-
-  if (parsed.errors.length > 0) {
-    payload.errors = parsed.errors;
-  }
-  if (!ok && stderrLines.length > 0) {
-    payload.stderr_tail = truncateText(stderrLines.slice(-25).join("\n"), 4000);
-  }
-  if (!ok && !finalMessage && proc.stdout.trim()) {
-    payload.raw_stdout_tail = truncateText(proc.stdout.trim(), 4000);
-  }
-
-  return {
-    isError: !ok,
-    text: JSON.stringify(payload, null, 2),
-  };
-}
-
-const VALID_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
-
-function appendCommonModelArgs(args, { model, reasoning_effort }) {
-  if (model && typeof model === "string" && model.trim()) {
-    args.push("-m", model.trim());
-  }
-  if (reasoning_effort && VALID_REASONING_EFFORTS.includes(reasoning_effort)) {
-    args.push("-c", `model_reasoning_effort="${reasoning_effort}"`);
-  }
-}
-
-function resolveImageInputs(images, cwd) {
-  if (images === undefined || images === null) return [];
-  if (!Array.isArray(images)) {
-    throw new Error("`images` / `reference_images` must be an array of file paths.");
-  }
-  const resolved = [];
-  for (const rawPath of images) {
-    if (typeof rawPath !== "string" || !rawPath.trim()) {
-      throw new Error("Each image path must be a non-empty string.");
-    }
-    const trimmed = rawPath.trim();
-    const absPath = isAbsolute(trimmed) ? trimmed : resolve(cwd, trimmed);
-    if (!existsSync(absPath) || !statSync(absPath).isFile()) {
-      throw new Error(`Image file does not exist or is not a file: ${absPath}`);
-    }
-    resolved.push(absPath);
-  }
-  return resolved;
-}
-
-function appendImageArgs(args, resolvedImages) {
-  for (const imgPath of resolvedImages) {
-    args.push("-i", imgPath);
-  }
-}
-
-async function probeImageInfo(filePath) {
-  if (!existsSync(filePath) || !statSync(filePath).isFile()) {
-    return { exists: false };
-  }
-  const info = {
-    exists: true,
-    file_size_bytes: statSync(filePath).size,
-    width: null,
-    height: null,
-    format: null,
-    has_alpha: null,
-  };
-
-  // Fast PNG IHDR fallback if sips is unavailable
-  try {
-    const buf = readFileSync(filePath);
-    if (
-      buf.length >= 26 &&
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47
-    ) {
-      info.format = "png";
-      info.width = buf.readUInt32BE(16);
-      info.height = buf.readUInt32BE(20);
-      const colorType = buf[25];
-      info.has_alpha = colorType === 4 || colorType === 6;
-    }
-  } catch {}
-
-  if (existsSync("/usr/bin/sips")) {
-    const res = await runProcess(
-      "/usr/bin/sips",
-      ["-g", "pixelWidth", "-g", "pixelHeight", "-g", "format", "-g", "hasAlpha", filePath],
-      { cwd: dirname(filePath), timeoutSec: PROBE_TIMEOUT_SEC }
-    );
-    if (res.exitCode === 0) {
-      const w = res.stdout.match(/pixelWidth:\s*(\d+)/);
-      const h = res.stdout.match(/pixelHeight:\s*(\d+)/);
-      const fmt = res.stdout.match(/format:\s*(\S+)/);
-      const alpha = res.stdout.match(/hasAlpha:\s*(yes|no)/i);
-      if (w) info.width = Number(w[1]);
-      if (h) info.height = Number(h[1]);
-      if (fmt) info.format = fmt[1];
-      if (alpha) info.has_alpha = alpha[1].toLowerCase() === "yes";
-    }
-  }
-
-  return info;
-}
-
-function readCachedCodexModels() {
-  const codexHome = process.env.CODEX_HOME || join(homedir(), ".codex");
-  const cachePath = join(codexHome, "models_cache.json");
-  if (!existsSync(cachePath)) return [];
-  try {
-    const raw = JSON.parse(readFileSync(cachePath, "utf8"));
-    const models = Array.isArray(raw?.models) ? raw.models : [];
-    return models
-      .filter((m) => m && m.visibility === "list" && m.slug)
-      .map((m) => ({
-        slug: m.slug,
-        display_name: m.display_name || m.slug,
-        default_reasoning_level: m.default_reasoning_level || null,
-        supported_reasoning_efforts: Array.isArray(m.supported_reasoning_levels)
-          ? m.supported_reasoning_levels.map((r) => r.effort).filter(Boolean)
-          : [],
-      }));
-  } catch {
-    return [];
-  }
-}
-
-async function handleCodexStatus() {
-  const bin = resolveCodexBin();
-  const [ver, login] = await Promise.all([
-    runProcess(bin, ["--version"], { cwd: homedir(), timeoutSec: PROBE_TIMEOUT_SEC }),
-    runProcess(bin, ["login", "status"], { cwd: homedir(), timeoutSec: PROBE_TIMEOUT_SEC }),
-  ]);
-
-  const statusText = (login.stdout || login.stderr).trim();
-  const loggedIn =
-    ver.exitCode === 0 &&
-    login.exitCode === 0 &&
-    /logged in/i.test(statusText) &&
-    !/not logged in/i.test(statusText);
-
-  return {
-    isError: ver.exitCode !== 0,
-    text: JSON.stringify(
-      {
-        codex_bin: bin,
-        version: ver.stdout.trim() || ver.stderr.trim(),
-        logged_in: loggedIn,
-        login_status: statusText,
-        available_models: readCachedCodexModels(),
-      },
-      null,
-      2
-    ),
-  };
-}
-
-async function handleCodexRun(input) {
-  const cwd = validateCwd(input.cwd);
-  if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
-    throw new Error("`prompt` is required.");
-  }
-
-  const sandbox = ["workspace-write", "read-only", "danger-full-access"].includes(
-    input.sandbox
-  )
-    ? input.sandbox
-    : "workspace-write";
-  const skipGitRepoCheck = input.skip_git_repo_check !== false;
-  const ephemeral = input.ephemeral === true;
-  const timeoutSec = clampTimeoutSec(input.timeout_seconds);
-  const resolvedImages = resolveImageInputs(input.images, cwd);
-
-  const tmpDir = mkdtempSync(join(tmpdir(), "codex-mcp-"));
-  const lastMsgPath = join(tmpDir, "last-message.txt");
-
-  try {
-    const args = [
-      "-a",
-      "never",
-      "exec",
-      "--json",
-      "-C",
-      cwd,
-      "-s",
-      sandbox,
-    ];
-    // Place -i flags before -o so clap never treats positional `-` as an image path.
-    appendImageArgs(args, resolvedImages);
-    args.push("-o", lastMsgPath);
-    if (skipGitRepoCheck) args.push("--skip-git-repo-check");
-    if (ephemeral) args.push("--ephemeral");
-    appendCommonModelArgs(args, input);
-    args.push("-");
-
-    const proc = await runProcess(resolveCodexBin(), args, {
-      cwd,
-      stdinText: input.prompt,
-      timeoutSec,
-    });
-    const parsed = parseCodexJsonl(proc.stdout);
-    return formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
-
-async function handleCodexReply(input) {
-  const cwd = validateCwd(input.cwd);
-  if (!input.thread_id || typeof input.thread_id !== "string" || !input.thread_id.trim()) {
-    throw new Error("`thread_id` is required.");
-  }
-  if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
-    throw new Error("`prompt` is required.");
-  }
-
-  const skipGitRepoCheck = input.skip_git_repo_check !== false;
-  const timeoutSec = clampTimeoutSec(input.timeout_seconds);
-  const resolvedImages = resolveImageInputs(input.images, cwd);
-
-  const tmpDir = mkdtempSync(join(tmpdir(), "codex-mcp-"));
-  const lastMsgPath = join(tmpDir, "last-message.txt");
-
-  try {
-    const args = [
-      "-a",
-      "never",
-      "exec",
-      "resume",
-      "--json",
-    ];
-    appendImageArgs(args, resolvedImages);
-    args.push("-o", lastMsgPath);
-    if (skipGitRepoCheck) args.push("--skip-git-repo-check");
-    appendCommonModelArgs(args, input);
-    args.push(input.thread_id.trim(), "-");
-
-    const proc = await runProcess(resolveCodexBin(), args, {
-      cwd,
-      stdinText: input.prompt,
-      timeoutSec,
-    });
-    const parsed = parseCodexJsonl(proc.stdout);
-    if (!parsed.threadId) parsed.threadId = input.thread_id.trim();
-    return formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
-
-async function handleCodexGenerateImage(input) {
-  const cwd = validateCwd(input.cwd);
-  if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
-    throw new Error("`prompt` is required.");
-  }
-  if (!input.output_path || typeof input.output_path !== "string" || !input.output_path.trim()) {
-    throw new Error("`output_path` is required.");
-  }
-
-  const resolvedOutput = isAbsolute(input.output_path.trim())
-    ? input.output_path.trim()
-    : resolve(cwd, input.output_path.trim());
-
-  const overwrite = input.overwrite !== false;
-  if (!overwrite && existsSync(resolvedOutput)) {
-    throw new Error(
-      `Destination file already exists and overwrite=false: ${resolvedOutput}`
-    );
-  }
-
-  mkdirSync(dirname(resolvedOutput), { recursive: true });
-
-  const resolvedRefs = resolveImageInputs(input.reference_images, cwd);
-  const size =
-    typeof input.size === "string" && input.size.trim() ? input.size.trim() : "auto";
-  const transparent = input.transparent === true;
-  const timeoutSec = clampTimeoutSec(input.timeout_seconds);
-  const reasoningEffort =
-    input.reasoning_effort && VALID_REASONING_EFFORTS.includes(input.reasoning_effort)
-      ? input.reasoning_effort
-      : "low";
-
-  const instructionLines = [
-    "Generate or edit an image using ONLY your built-in `image_gen` tool (ChatGPT OAuth mode; NEVER fall back to scripts/image_gen.py or ask for OPENAI_API_KEY).",
-    "",
-    `Image prompt: ${input.prompt.trim()}`,
-    `Target size: ${size}`,
-    `Transparent background: ${transparent ? "YES — request a transparent background and preserve the alpha channel in the final saved file." : "No (standard opaque image unless specified in the prompt)."}`,
-    resolvedRefs.length > 0
-      ? `Reference images attached (${resolvedRefs.length}): ${resolvedRefs.join(", ")}. Follow them as visual reference / edit source according to the prompt.`
-      : "Reference images: none.",
-    "",
-    `Save requirement: Copy the final generated image from $CODEX_HOME/generated_images/... directly to \`${resolvedOutput}\` (${overwrite ? "overwrite if it already exists" : "do not overwrite existing files"}). Keep the generated image intact without unrequested downscaling. After copying, verify the file exists and reply concisely with the saved path and dimensions.`,
-  ];
-
-  const tmpDir = mkdtempSync(join(tmpdir(), "codex-mcp-"));
-  const lastMsgPath = join(tmpDir, "last-message.txt");
-
-  try {
-    const args = [
-      "-a",
-      "never",
-      "exec",
-      "--json",
-      "-C",
-      cwd,
-      "-s",
-      "workspace-write",
-    ];
-    appendImageArgs(args, resolvedRefs);
-    args.push("-o", lastMsgPath, "--skip-git-repo-check");
-    appendCommonModelArgs(args, {
-      model: input.model,
-      reasoning_effort: reasoningEffort,
-    });
-    args.push("-");
-
-    const proc = await runProcess(resolveCodexBin(), args, {
-      cwd,
-      stdinText: instructionLines.join("\n"),
-      timeoutSec,
-    });
-    const parsed = parseCodexJsonl(proc.stdout);
-    const base = formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
-    const payload = JSON.parse(base.text);
-    const imgInfo = await probeImageInfo(resolvedOutput);
-
-    const ok = Boolean(payload.ok && imgInfo.exists && (imgInfo.file_size_bytes || 0) > 0);
-    const enriched = {
-      ok,
-      output_path: resolvedOutput,
-      ...imgInfo,
-      reference_images: resolvedRefs,
-      thread_id: payload.thread_id,
-      exit_code: payload.exit_code,
-      timed_out: payload.timed_out,
-      final_message: payload.final_message,
-      usage: payload.usage,
-    };
-
-    if (!imgInfo.exists) {
-      enriched.errors = [
-        ...(payload.errors || []),
-        `Expected generated image was not found at ${resolvedOutput}.`,
-      ];
-    } else if (payload.errors) {
-      enriched.errors = payload.errors;
-    }
-    if (!ok && payload.stderr_tail) {
-      enriched.stderr_tail = payload.stderr_tail;
-    }
-
-    return {
-      isError: !ok,
-      text: JSON.stringify(enriched, null, 2),
-    };
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
-
-async function handleCodexReview(input) {
-  const cwd = validateCwd(input.cwd);
-  const target = ["uncommitted", "base", "commit"].includes(input.target)
-    ? input.target
-    : "uncommitted";
-  const timeoutSec = clampTimeoutSec(input.timeout_seconds);
-  const customPrompt =
-    typeof input.prompt === "string" && input.prompt.trim()
-      ? input.prompt.trim()
-      : null;
-
-  const tmpDir = mkdtempSync(join(tmpdir(), "codex-mcp-"));
-  const lastMsgPath = join(tmpDir, "last-message.txt");
-
-  try {
-    // Note: `codex exec review` does not allow combining a custom [PROMPT]
-    // with --uncommitted/--base/--commit in some CLI versions, so if customPrompt
-    // is given alongside a target we run a read-only `codex exec` review prompt
-    // that inspects the requested git diff directly.
-    if (customPrompt) {
-      let scopeHint = "Review all uncommitted changes (`git status` and `git diff`).";
-      if (target === "base" && input.base_branch) {
-        scopeHint = `Review all changes against base branch \`${input.base_branch}\` (\`git diff ${input.base_branch}...HEAD\`).`;
-      } else if (target === "commit" && input.commit_sha) {
-        scopeHint = `Review commit \`${input.commit_sha}\` (\`git show ${input.commit_sha}\`).`;
-      }
-      const reviewPrompt = [
-        "You are an independent, rigorous code reviewer. Do not modify any files.",
-        scopeHint,
-        "",
-        "Additional review focus:",
-        customPrompt,
-        "",
-        "Report concrete findings grouped by severity (Critical / Major / Minor) with file paths and line numbers, or explicitly state LGTM if no issues are found.",
-      ].join("\n");
-
-      const args = [
-        "-a",
-        "never",
-        "exec",
-        "--json",
-        "-C",
-        cwd,
-        "-s",
-        "read-only",
-        "--ephemeral",
-        "--skip-git-repo-check",
-        "-o",
-        lastMsgPath,
-      ];
-      appendCommonModelArgs(args, input);
-      args.push("-");
-
-      const proc = await runProcess(resolveCodexBin(), args, {
-        cwd,
-        stdinText: reviewPrompt,
-        timeoutSec,
-      });
-      const parsed = parseCodexJsonl(proc.stdout);
-      return formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
-    }
-
-    const args = ["-a", "never", "exec", "review", "--json", "--ephemeral", "-o", lastMsgPath];
-    if (target === "uncommitted") {
-      args.push("--uncommitted");
-    } else if (target === "base") {
-      if (!input.base_branch) {
-        throw new Error("`base_branch` is required when `target` is 'base'.");
-      }
-      args.push("--base", input.base_branch);
-    } else if (target === "commit") {
-      if (!input.commit_sha) {
-        throw new Error("`commit_sha` is required when `target` is 'commit'.");
-      }
-      args.push("--commit", input.commit_sha);
-    }
-    appendCommonModelArgs(args, input);
-
-    const proc = await runProcess(resolveCodexBin(), args, {
-      cwd,
-      timeoutSec,
-    });
-    const parsed = parseCodexJsonl(proc.stdout);
-    return formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
 
 const TOOLS = [
   {
@@ -820,7 +48,7 @@ const TOOLS = [
         sandbox: {
           type: "string",
           enum: ["workspace-write", "read-only", "danger-full-access"],
-          default: "workspace-write",
+          default: "read-only",
           description:
             "Codex sandbox mode. Use 'workspace-write' for coding workers and 'read-only' for investigators/reviewers.",
         },
@@ -829,9 +57,14 @@ const TOOLS = [
           description:
             "Optional Codex model override (omit to use the user's configured default in ~/.codex/config.toml).",
         },
+        speed: { type: "string", enum: ["fast","standard"] },
+        allow_web_search: { type: "boolean" },
+        strict_config: { type: "boolean" },
+        profile: { type: "string" },
+        output_schema: { type: "string" },
         reasoning_effort: {
           type: "string",
-          enum: ["low", "medium", "high", "xhigh", "max", "ultra"],
+          enum: VALID_REASONING_EFFORTS,
           description: "Optional Codex reasoning effort override.",
         },
         skip_git_repo_check: {
@@ -880,9 +113,14 @@ const TOOLS = [
           type: "string",
           description: "Optional Codex model override.",
         },
+        speed: { type: "string", enum: ["fast","standard"] },
+        allow_web_search: { type: "boolean" },
+        strict_config: { type: "boolean" },
+        profile: { type: "string" },
+        sandbox: { type: "string", enum: ["workspace-write","read-only","danger-full-access"] },
         reasoning_effort: {
           type: "string",
-          enum: ["low", "medium", "high", "xhigh", "max", "ultra"],
+          enum: VALID_REASONING_EFFORTS,
           description: "Optional Codex reasoning effort override.",
         },
         images: {
@@ -947,9 +185,14 @@ const TOOLS = [
           type: "string",
           description: "Optional Codex model override.",
         },
+        speed: { type: "string", enum: ["fast","standard"] },
+        allow_web_search: { type: "boolean" },
+        strict_config: { type: "boolean" },
+        profile: { type: "string" },
+        output_schema: { type: "string" },
         reasoning_effort: {
           type: "string",
-          enum: ["low", "medium", "high", "xhigh", "max", "ultra"],
+          enum: VALID_REASONING_EFFORTS,
           default: "low",
           description:
             "Optional Codex reasoning effort override (defaults to 'low' for fast image generation).",
@@ -994,9 +237,14 @@ const TOOLS = [
           type: "string",
           description: "Optional Codex model override.",
         },
+        speed: { type: "string", enum: ["fast","standard"] },
+        allow_web_search: { type: "boolean" },
+        strict_config: { type: "boolean" },
+        profile: { type: "string" },
+        output_schema: { type: "string" },
         reasoning_effort: {
           type: "string",
-          enum: ["low", "medium", "high", "xhigh", "max", "ultra"],
+          enum: VALID_REASONING_EFFORTS,
           description: "Optional Codex reasoning effort override.",
         },
         timeout_seconds: TIMEOUT_SCHEMA,
@@ -1024,17 +272,18 @@ async function dispatchTool(toolName, args) {
     return handleCodexStatus();
   }
   if (toolName === "codex_run" || toolName === "run") {
-    return handleCodexRun(args);
+    return inSession(args, false, handleCodexRun);
   }
   if (toolName === "codex_reply" || toolName === "reply") {
-    return handleCodexReply(args);
+    return inSession(args, true, handleCodexReply);
   }
   if (
     toolName === "codex_generate_image" ||
     toolName === "generate-image" ||
     toolName === "generate_image"
   ) {
-    return handleCodexGenerateImage(args);
+    if (args.sandbox !== undefined && args.sandbox !== "workspace-write") throw new Error("INVALID_SANDBOX");
+    return inSession({...args,sandbox:"workspace-write"},false,handleCodexGenerateImage);
   }
   if (toolName === "codex_review" || toolName === "review") {
     return handleCodexReview(args);
@@ -1109,13 +358,23 @@ async function runCliMode(cliArgs) {
   if (!toolName || toolName === "--help" || toolName === "-h") {
     process.stdout.write(
       [
-        "Usage: codex-bridge <status|run|reply|generate-image|review> [--args '<json>' | --args-file <path> | stdin JSON]",
+        "Usage: codex-bridge <status [--brief|--json]|doctor --offline|models --model ID|run [--dry-run]|reply|generate-image|review> [--args '<json>' | --args-file <path> | stdin JSON]",
         "Also accepts full MCP tool names: codex_status, codex_run, codex_reply, codex_generate_image, codex_review.",
       ].join("\n") + "\n"
     );
     process.exit(0);
   }
 
+  if (toolName === "models" || toolName === "doctor" || (toolName === "status" && cliArgs.includes("--brief"))) {
+    const { resolveCodexBin, catalog, readCachedCodexModels } = await import("./lib/capabilities.mjs");
+    const models = toolName === "models" ? await catalog() : readCachedCodexModels();
+    const model = cliArgs.includes("--model") ? cliArgs[cliArgs.indexOf("--model")+1] : null;
+    const bin = resolveCodexBin();
+    console.log(toolName === "models" ? JSON.stringify(models.filter(m => !model || m.slug === model)) :
+      cliArgs.includes("--json") ? JSON.stringify({bin,models:models.length,offline:true}) :
+      "Codex  "+bin+"  |  "+models.length+" cached models  |  offline");
+    return;
+  }
   let rawJson = "";
   const argsIdx = cliArgs.indexOf("--args");
   const fileIdx = cliArgs.indexOf("--args-file");
@@ -1145,6 +404,7 @@ async function runCliMode(cliArgs) {
   }
 
   try {
+    if (cliArgs.includes("--dry-run")) parsedArgs.dry_run = true;
     const res = await dispatchTool(toolName, parsedArgs);
     if (!res) {
       process.stdout.write(
@@ -1162,8 +422,8 @@ async function runCliMode(cliArgs) {
   }
 }
 
-if (process.argv[2] === "--cli") {
-  runCliMode(process.argv.slice(3)).catch((err) => {
+if (process.argv[2]) {
+  runCliMode(process.argv.slice(process.argv[2] === "--cli" ? 3 : 2)).catch((err) => {
     process.stdout.write(
       JSON.stringify({ ok: false, error: err.message || String(err) }, null, 2) + "\n"
     );

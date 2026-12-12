@@ -292,3 +292,30 @@ test("paired simulation 3 (injected evaluator failures): v2 preserves null quali
   assert.equal(recovered.status, "ADMITTED");
   assert.ok(v2Run.store.state().history[recovered.artifact].scalar > v1Run.store.state().history[v1Run.store.state().archive.baseline].scalar);
 });
+
+import { simulate, variants } from "./ablation.mjs";
+test("v3 production scheduler ablation under separate matched money, time and public-call caps",t=>{
+  for (const axis of ["money","time","calls"]) {
+    const means={};
+    for(const variant of variants) {
+      const samples=Array.from({length:24},(_,i)=>simulate(variant,axis,i));
+      const stats=Object.fromEntries(Object.keys(samples[0]).map(k=>[k,samples.reduce((s,x)=>s+x[k],0)/samples.length]));
+      assert.ok(Object.values(stats).every(Number.isFinite));
+      means[variant]=stats;
+    }
+    const independent=Math.max(...variants.slice(0,3).map(v=>means[v].utility));
+    const swarmGain=means.full.utility-independent;
+    t.diagnostic(JSON.stringify({axis,swarmGain,means}));
+    assert.ok(swarmGain>0,axis+" gain "+swarmGain);
+    assert.equal(means.full.falseElimination,0);
+  }
+});
+
+test("sensitivity to zero evaluator cost and latency",t=>{
+  const gain=Array.from({length:24},(_,i)=>{
+    const result=v=>simulate(v,"time",i,{callTime:0,callCost:0}).utility;
+    return result("full")-result("self");
+  });
+  assert.ok(gain.every(Number.isFinite));
+  t.diagnostic("Free evaluator, matched wall time, mean full minus Self-MoA "+gain.reduce((a,b)=>a+b,0)/gain.length);
+});

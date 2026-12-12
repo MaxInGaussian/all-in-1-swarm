@@ -21,6 +21,27 @@
   <em>左侧：<code>/all-in-1-swarm</code> 终端实时流程 · 右侧：<code>agy</code> 指挥官蜂调度并行 Provider 工蜂与跨模型交叉验证</em>
 </p>
 
+## 安装前准备
+
+安装 Git 和 Node.js 20+，登录需要的 CLI。调用模型可能计费。Codex 的 read-only 使用厂商沙箱，Coding 的 readonly 可能只通过工具限制或规划模式约束操作。请在操作系统级沙箱内运行不可信代码。飞书全局权限默认关闭，需主动开启。
+
+远程安装将源码放在 ~/.local/share/all-in-1-swarm/source/，同级 state/{evolve,feishu}/ 保存运行状态。首次复制旧状态并保留原件。本地源码保持原位。Evolve 用自适应岛群探索不同机制，Optimize 围绕满足发布条件的当前最佳方案调整修改范围。设置 config.schema_version 为 3 启用新策略。飞书支持 /evolve 和 /optimize 的 status、log、report、why、budget、stop、resume、apply 子命令。
+
+两种桥接默认均为只读。编辑时，Codex 需显式设置 `sandbox: "workspace-write"`，coding-bridge 需设置 `mode: "edit"`。初始化示例包含新生成的私密协调密钥，应保存在仓库外。请先完成访谈并替换示例评测器、哈希与预检信息，再执行 plan。
+
+```sh
+all-in-1-swarm doctor
+all-in-1-swarm version
+all-in-1-swarm refresh-binaries
+all-in-1-swarm-evolve doctor
+all-in-1-swarm-evolve schema init
+all-in-1-swarm-evolve example --mode optimize
+all-in-1-swarm-evolve plan --input /path/to/private-init.json
+all-in-1-swarm-evolve log --run ID --tail 5
+all-in-1-swarm-evolve report --run ID
+# all-in-1-swarm uninstall --keep-state
+```
+
 ## ⚡ 30 秒快速开始
 
 **macOS / Linux：**
@@ -299,19 +320,19 @@ CLI 自己的 `~/.grok/auth.json`（`grok login`），绝不会回落到 API Key
 （网页搜索仍留在原生 Antigravity）。在 `readonly` 与 `review` 模式下，`grok` 还会加上
 `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search`
 —— OS 级 Seatbelt/Landlock 只读文件系统约束 + 网络封锁 + 仅读/搜/列目录的工具白名单 —— 由于该模式下终端不可用，
-桥接会把请求的 git diff 直接内联提供给评审（不包含未跟踪文件的内容）。
+桥接会把请求的 git diff 直接内联提供给评审（工作区评审包含未跟踪文件的内容）。
 
 **`cursor-agent -p` 隔离（`cursor-oauth`）。** `coding-bridge` 直接以本地子进程调用官方 `cursor-agent`（`agent`）CLI，形如 `cursor-agent -p --output-format json --workspace <PATH> --trust [--model <SLUG>] [--resume <SESSION_ID>]`，并通过 `stdin` 传入 prompt（避免长提示词或大 diff 触碰操作系统 `argv` 长度上限）。桥接会从子进程环境中删除 `CURSOR_API_KEY` 与 `GROK_BUILD_API_KEY`，确保始终使用本地 Cursor 订阅登录态（`cursor-agent login`）；传入 `--trust` 可避免在 Swarm 新建的 `workspace: "share"` 隔离副本中触发 `Workspace Trust Required` 报错。在 `readonly` 与 `review` 模式下使用 `--trust --mode plan`（不传 `--force`）并内联提供请求的 git diff；`accept-edits` 使用 `--trust --force --sandbox enabled`；`edit` 使用 `--trust --force`。
 
-**`devin -p` 隔离（`devin-oauth`）。** `coding-bridge` 直接以本地子进程调用官方 `devin` CLI，cwd 设为目标目录，形如 `devin -p --prompt-file <TMPFILE> --permission-mode <MODE> --export <TMPFILE> [--model <M>] [--resume <SESSION_ID>]`。prompt 写入权限为 `0600` 的临时文件（用后删除），因此长提示词或大 diff 不会触碰操作系统 `argv` 长度上限；stdout 即最终消息，`session_id`（如 `sable-beauty` 这类可读 ID）与 Token 用量来自导出的 ATIF JSON，`coding_agent_reply` 通过 `--resume` 续接会话。桥接会从子进程环境中删除 `DEVIN_API_KEY`、`DEVIN_ORG_ID`、`DEVIN_PERMISSION_MODE`、`WINDSURF_API_KEY` 与 `CODEIUM_API_KEY`，确保认证始终来自 CLI 自己的 `devin auth login` 凭据（`~/.local/share/devin/credentials.toml`），不会回退到 API / 组织 Token 计费。`edit` 映射为 `--permission-mode dangerous`（自动批准所有工具 —— 仅用于隔离的 `workspace: "share"` 副本），`accept-edits` 映射为 `accept-edits`，`readonly` 与 `review` 映射为 `normal` —— 在非交互的 `-p` 模式下，任何需要确认的工具调用（写文件、Shell、联网）都会被自动拒绝，读取则被允许；评审时桥接会内联提供请求的 git diff（不包含未跟踪文件的内容）。Devin 没有关闭联网搜索的开关，因此非 `readonly` 运行会附带明确的「不要使用 web search/fetch」指令，除非传入 `allow_web_search: true`（联网搜索仍交给 Antigravity 原生）。`devin -p` 会拒绝在未信任的目录中运行（例如 Swarm 新建的工作树）：请在该目录交互式运行一次 `devin` 完成信任，或显式设置 `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false` 选择跳过（传入 `--respect-workspace-trust false`；默认不设置，保留 CLI 的工作区信任保护）。`accept-edits` 会自动放行文件写入 / 编辑类工具调用，但非交互模式下仍会拒绝 Shell 命令，因此需要运行构建或测试的工蜂应在其隔离的 `workspace: "share"` 副本中使用 `edit`。
+**`devin -p` 隔离（`devin-oauth`）。** `coding-bridge` 直接以本地子进程调用官方 `devin` CLI，cwd 设为目标目录，形如 `devin -p --prompt-file <TMPFILE> --permission-mode <MODE> --export <TMPFILE> [--model <M>] [--resume <SESSION_ID>]`。prompt 写入权限为 `0600` 的临时文件（用后删除），因此长提示词或大 diff 不会触碰操作系统 `argv` 长度上限；stdout 即最终消息，`session_id`（如 `sable-beauty` 这类可读 ID）与 Token 用量来自导出的 ATIF JSON，`coding_agent_reply` 通过 `--resume` 续接会话。桥接会从子进程环境中删除 `DEVIN_API_KEY`、`DEVIN_ORG_ID`、`DEVIN_PERMISSION_MODE`、`WINDSURF_API_KEY` 与 `CODEIUM_API_KEY`，确保认证始终来自 CLI 自己的 `devin auth login` 凭据（`~/.local/share/devin/credentials.toml`），不会回退到 API / 组织 Token 计费。`edit` 映射为 `--permission-mode dangerous`（自动批准所有工具 —— 仅用于隔离的 `workspace: "share"` 副本），`accept-edits` 映射为 `accept-edits`，`readonly` 与 `review` 映射为 `normal` —— 在非交互的 `-p` 模式下，任何需要确认的工具调用（写文件、Shell、联网）都会被自动拒绝，读取则被允许；评审时桥接会内联提供请求的 git diff（工作区评审包含未跟踪文件的内容）。Devin 没有关闭联网搜索的开关，因此非 `readonly` 运行会附带明确的「不要使用 web search/fetch」指令，除非传入 `allow_web_search: true`（联网搜索仍交给 Antigravity 原生）。`devin -p` 会拒绝在未信任的目录中运行（例如 Swarm 新建的工作树）：请在该目录交互式运行一次 `devin` 完成信任，或显式设置 `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false` 选择跳过（传入 `--respect-workspace-trust false`；默认不设置，保留 CLI 的工作区信任保护）。`accept-edits` 会自动放行文件写入 / 编辑类工具调用，但非交互模式下仍会拒绝 Shell 命令，因此需要运行构建或测试的工蜂应在其隔离的 `workspace: "share"` 副本中使用 `edit`。
 
 **权限模式与蜂群角色映射**
 
 | `mode` | Claude CLI 参数（API 与 `claude-oauth`） | Grok CLI 参数（`grok-oauth`） | Cursor CLI 参数（`cursor-oauth`） | Devin CLI 参数（`devin-oauth`） | 适用角色 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `"edit"` *(默认)* | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions` | `--always-approve` | `--trust --force` | `--permission-mode dangerous` | 在隔离 `workspace: "share"` 副本内工作的编码工蜂 |
+| `"edit"` | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions` | `--always-approve` | `--trust --force` | `--permission-mode dangerous` | 在隔离 `workspace: "share"` 副本内工作的编码工蜂 |
 | `"accept-edits"` | `--permission-mode acceptEdits --permission-prompts none` | `--permission-mode acceptEdits` | `--trust --force --sandbox enabled` | `--permission-mode accept-edits` | 以编辑为主 / 启用沙箱的工蜂 |
-| `"readonly"` | `--permission-mode dontAsk --allowedTools Read Grep Glob "Bash(git status*)" "Bash(git diff*)" "Bash(git show*)" "Bash(git log*)" --disallowedTools Edit Write NotebookEdit` | `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` | `--trust --mode plan` | `--permission-mode normal` | 只读调查员与 `@verifier` |
+| `"readonly"` *(默认)* | `--permission-mode dontAsk --allowedTools Read Grep Glob "Bash(git status*)" "Bash(git diff*)" "Bash(git show*)" "Bash(git log*)" --disallowedTools Edit Write NotebookEdit` | `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` | `--trust --mode plan` | `--permission-mode normal` | 只读调查员与 `@verifier` |
 
 **安全。** 不做 Token 抓取，也不用第三方 OAuth 反向代理：`codex-bridge` 直接调用官方本地 Codex
 CLI，`claude-oauth` 直接使用官方 `claude login` 会话，`grok-oauth` 直接使用官方 `grok`（`grok-build`）CLI
@@ -471,9 +492,9 @@ rm -rf ~/.gemini/config/evolve-engine
 rm -f  ~/.gemini/config/skills/{all-in-1-swarm,all-in-1-swarm-evolve,all-in-1-swarm-optimize}
 rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve}
 # 可选：rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
-# 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.local/share/all-in-1-swarm/feishu-bridge
+# 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.local/share/all-in-1-swarm/state/feishu
 # 可选清理演化运行记录和工蜂工作区。
-# rm -rf ~/.local/share/all-in-1-swarm/evolve ~/.local/share/all-in-1-swarm/evolve.workspaces
+# rm -rf ~/.local/share/all-in-1-swarm/state/evolve ~/.local/share/all-in-1-swarm/state/evolve.workspaces
 ```
 
 **卸载（Windows PowerShell）**
