@@ -7,7 +7,8 @@ import { processStart, withLock } from "./store.mjs";
 
 const spec = JSON.parse(fs.readFileSync(0, "utf8"));
 const {
-  executable, argv, cwd, env, input, maxBuffer, timeoutMs, cancelFile, pidFile, pidMeta, coordinatorKey,
+  executable, argv, cwd, env, input, maxBuffer, timeoutMs, cancelFile, pidFile, leaseFile, pidMeta, coordinatorKey,
+  _testHoldBeforeGateMs,
 } = spec;
 
 let stdoutBufs = [];
@@ -105,20 +106,54 @@ function emitOnce(payload) {
   process.stdout.write(JSON.stringify(payload));
 }
 
-function withPidLock(fn) {
-  if (!pidFile) return fn();
-  return withLock(`${pidFile}.lock`, fn, { waitMs: 3000 });
+function isCancelledNow() {
+  return Boolean(cancelFile && (fs.existsSync(cancelFile) || !fs.existsSync(path.dirname(cancelFile))));
 }
 
-// Pass-14/15 M2: synchronize wrapper publication, cancelFile check, detached spawn(), and child PID publication
-// atomically under <pidFile>.lock (with deferred SIGTERM and fail-closed error handling if PID publication fails)!
+function isLeaseSupersededNow() {
+  if (!leaseFile || !pidMeta?.leaseNonce) return false;
+  try {
+    const current = JSON.parse(fs.readFileSync(leaseFile, "utf8"));
+    return !(
+      current &&
+      !current.released &&
+      current.generation === pidMeta.leaseGeneration &&
+      current.nonce === pidMeta.leaseNonce
+    );
+  } catch {
+    return true;
+  }
+}
+
+// Global lock ordering matches recoverOwnedJobLease(): lease.lock -> <pidFile>.lock (zero deadlock possible!).
+function withLaunchLocks(fn) {
+  const runWithPidLock = () => (pidFile ? withLock(`${pidFile}.lock`, fn, { waitMs: 3000 }) : fn());
+  if (leaseFile) {
+    const leaseLockFile = path.join(path.dirname(leaseFile), "lease.lock");
+    return withLock(leaseLockFile, runWithPidLock, { waitMs: 3000 });
+  }
+  return runWithPidLock();
+}
+
+function abortGatedChild() {
+  if (child?.stdio?.[3]) {
+    try { child.stdio[3].destroy(); } catch { /* ignore */ }
+  }
+  if (child?.pid) {
+    try { process.kill(-child.pid, "SIGKILL"); } catch { /* ignore */ }
+    try { child.kill("SIGKILL"); } catch { /* ignore */ }
+  }
+  if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
+}
+
+// Pass-16 M2+M3+C1: validate lease + cancelFile under lease.lock -> <pidFile>.lock, spawn a POSIX fd-3 exec gate
+// so executable CANNOT run until phase:"child" with non-null originalLeaderStart is durably published!
 let preSpawnResult = null;
 try {
-  withPidLock(() => {
+  withLaunchLocks(() => {
     deferSigterm = true;
     try {
-      writeWrapperPidRecord();
-      if (deferredSigterm || (cancelFile && (fs.existsSync(cancelFile) || !fs.existsSync(path.dirname(cancelFile))))) {
+      if (deferredSigterm || isCancelledNow() || isLeaseSupersededNow()) {
         if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
         preSpawnResult = {
           errorCode: "ECANCELLED",
@@ -131,30 +166,64 @@ try {
         };
         return;
       }
-      child = spawn(executable, argv, {
-        cwd,
-        env,
-        detached: true,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      if (child.pid) {
-        // Publish phase:"child" IMMEDIATELY after spawn() before calling processStart(), then enrich with originalLeaderStart!
-        writePidRecord();
+      writeWrapperPidRecord();
+      if (pidFile) {
+        // Spawn POSIX /bin/sh fd-3 gate: blocks on fd 3 until wrapper writes "GO\n"; if wrapper dies before
+        // publishing phase:"child" + originalLeaderStart, OS closes fd 3 (EOF) and gate exits without exec'ing!
+        child = spawn(
+          "/bin/sh",
+          ["-c", 'IFS= read -r g <&3 && [ "$g" = GO ] && exec 3<&- && exec "$@"', "_", executable, ...argv],
+          {
+            cwd,
+            env,
+            detached: true,
+            stdio: ["pipe", "pipe", "pipe", "pipe"],
+          }
+        );
+        if (!child.pid) {
+          throw new Error("Failed to spawn gated child process");
+        }
+        child.stdio[3]?.on("error", () => {});
+        if (Number.isSafeInteger(_testHoldBeforeGateMs) && _testHoldBeforeGateMs > 0) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(_testHoldBeforeGateMs, 5000));
+        }
         originalLeaderStart = processStart(child.pid);
+        if (typeof originalLeaderStart !== "string" || !originalLeaderStart) {
+          throw new Error("Unable to establish positive child process start identity");
+        }
         writePidRecord();
+        // Final check BEFORE releasing fd-3 gate: if cancelled or lease superseded, abort gate so executable never runs!
+        if (deferredSigterm || isCancelledNow() || isLeaseSupersededNow()) {
+          abortGatedChild();
+          preSpawnResult = {
+            errorCode: "ECANCELLED",
+            status: null,
+            signal: deferredSigterm ? "SIGTERM" : null,
+            cancelled: true,
+            preSpawnCancelled: true,
+            stdoutB64: "",
+            stderrB64: "",
+          };
+          return;
+        }
+        child.stdio[3].end("GO\n");
+      } else {
+        child = spawn(executable, argv, {
+          cwd,
+          env,
+          detached: true,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        originalLeaderStart = child.pid ? processStart(child.pid) : null;
       }
     } catch (err) {
-      if (child?.pid) {
-        try { process.kill(-child.pid, "SIGKILL"); } catch { /* ignore */ }
-        try { child.kill("SIGKILL"); } catch { /* ignore */ }
-      }
-      if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
+      abortGatedChild();
       preSpawnResult = {
         errorCode: "PID_TRACKING_FAILED",
         status: null,
         signal: null,
         cancelled: false,
-        preSpawnCancelled: !child?.pid,
+        preSpawnCancelled: true,
         stdoutB64: "",
         stderrB64: Buffer.from(String(err?.message || "PID publication failed")).toString("base64"),
       };
@@ -163,6 +232,7 @@ try {
     }
   });
 } catch (err) {
+  abortGatedChild();
   preSpawnResult = {
     errorCode: "PID_TRACKING_FAILED",
     status: null,
@@ -179,7 +249,7 @@ if (preSpawnResult) {
   process.exit(0);
 }
 
-if (deferredSigterm || (cancelFile && fs.existsSync(cancelFile))) {
+if (deferredSigterm || isCancelledNow()) {
   cancelled = true;
   killTree();
 }

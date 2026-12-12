@@ -190,14 +190,17 @@ export function evaluatePgidMembers(info, psOutput = null, leaderStart = undefin
   ) {
     return "mismatch";
   }
-  if (info.start) {
-    // Both run-child-pgid.mjs and store.mjs use the identical processStart() identity helper.
-    const cur = leaderStart !== undefined ? leaderStart : processStart(info.pid);
-    if (cur !== null) {
-      // If leaderExitedAtMs was already recorded, a live pid === pgid is a replacement leader, not our original leader!
-      if (Number.isSafeInteger(info.leaderExitedAtMs)) return "mismatch";
-      return cur === info.start ? "match" : "mismatch";
-    }
+  // Positive process start identity is MANDATORY for every child PID record (Pass-16 C1):
+  // never fall back to wide timeout-window matching for a live leader with start: null!
+  if (typeof info.start !== "string" || !info.start) {
+    return "unknown";
+  }
+  // Both run-child-pgid.mjs and store.mjs use the identical processStart() identity helper.
+  const cur = leaderStart !== undefined ? leaderStart : processStart(info.pid);
+  if (cur !== null) {
+    // If leaderExitedAtMs was already recorded, a live pid === pgid is a replacement leader, not our original leader!
+    if (Number.isSafeInteger(info.leaderExitedAtMs)) return "mismatch";
+    return cur === info.start ? "match" : "mismatch";
   }
   // Leader exited; must positively validate remaining pgid members are strictly bounded inside the leader's lifetime!
   if (!Number.isSafeInteger(info.createdAtMs)) return "unknown";
@@ -231,8 +234,7 @@ export function evaluatePgidMembers(info, psOutput = null, leaderStart = undefin
     if (ts < minTs) return "mismatch";
     // A process started after the leader's lifetime (or a replacement leader with pid === pgid after original leader exited)
     // cannot be positively established as our child — return "unknown" so we never signal a reused PGID!
-    const leaderMustBeDead = Boolean(info.start) || Number.isSafeInteger(info.leaderExitedAtMs);
-    if (ts > upperTs || (leaderMustBeDead && memberPid === info.pgid)) return "unknown";
+    if (ts > upperTs || memberPid === info.pgid) return "unknown";
   }
   return parsedCount > 0 ? "match" : "unknown";
 }
@@ -487,6 +489,7 @@ export function writeJobCompleted(store, jobId, data, coordinatorKey, expectedLe
 export function stateReferencesJobId(state, jobId) {
   if (!state || !isHash(jobId)) return false;
   if (state.releaseJob?.jobId === jobId) return true;
+  if (state.pendingCancelSettlements?.[jobId]) return true;
   for (const ticket of Object.values(state.tickets ?? {})) {
     if (ticket?.activeJob === jobId) return true;
     for (const entry of Object.values(ticket?.replayJobs ?? {})) {
@@ -607,6 +610,13 @@ export function claimExistingJob(store, state, requestId, inputHash, coordinator
   );
   requireThat(plan.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
   if (!stateOwnsJob(state, plan)) {
+    // Pass-16 M1: never delete a cancelled job dir while pendingCancelSettlements still awaits budget refund!
+    requireThat(
+      !state.pendingCancelSettlements?.[ptr.jobId],
+      "BUSY",
+      "Cancelled job is awaiting budget settlement",
+      3
+    );
     requireThat(
       !stateReferencesJobId(state, ptr.jobId),
       "CORRUPT_JOB_RECORD",
@@ -665,6 +675,13 @@ export function checkInFlightRequestReservation(store, state, requestId, inputHa
     3
   );
   if (!stateOwnsJob(state, plan)) {
+    // Pass-16 M1: never delete a cancelled job dir while pendingCancelSettlements still awaits budget refund!
+    requireThat(
+      !state.pendingCancelSettlements?.[ptr.jobId],
+      "BUSY",
+      "Cancelled job is awaiting budget settlement",
+      3
+    );
     requireThat(
       !stateReferencesJobId(state, ptr.jobId),
       "CORRUPT_JOB_RECORD",
@@ -839,6 +856,7 @@ export class JobExecutor {
     this.operationAmounts = new Map();
     this.cancelFile = jobCancelPath(store, plan.id);
     this.pidFile = jobChildPidPath(store, plan.id);
+    this.leaseFile = path.join(jobDir(store, plan.id), "lease.json");
   }
 
   pidFileFor(invocationId) {

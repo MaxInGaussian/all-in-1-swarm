@@ -452,8 +452,20 @@ test("crash recovery after prepare, mid-Phase B, and after completed.json never 
         if (ptr) {
           const resultsDir = path.join(jobDir(run.store, ptr.jobId), "results");
           const pidsDir = jobPidsDir(run.store, ptr.jobId);
-          const hasPidFile = fs.existsSync(pidsDir) && fs.readdirSync(pidsDir).some(f => f.endsWith(".pid"));
-          if (fs.existsSync(resultsDir) && fs.readdirSync(resultsDir).length >= 3 && hasPidFile) {
+          const pidFiles = fs.existsSync(pidsDir) ? fs.readdirSync(pidsDir).filter(f => f.endsWith(".pid")) : [];
+          let hasLiveChildPid = false;
+          for (const pf of pidFiles) {
+            const fullPf = path.join(pidsDir, pf);
+            if (fs.existsSync(`${fullPf}.lock`)) continue;
+            try {
+              const pInfo = JSON.parse(fs.readFileSync(fullPf, "utf8"));
+              if (pInfo?.phase === "child" && pInfo?.pid && pInfo?.start) {
+                hasLiveChildPid = true;
+                break;
+              }
+            } catch { /* retry next tick */ }
+          }
+          if (fs.existsSync(resultsDir) && fs.readdirSync(resultsDir).length >= 3 && hasLiveChildPid) {
             clearInterval(timer);
             try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
             child.on("close", () => {
@@ -1092,11 +1104,16 @@ test("Pass-3 C1+M1+M4+M5+m1: missing results fails closed, actual detached child
       if (fs.existsSync(pidsDir) && fs.existsSync(rDir) && fs.readdirSync(rDir).length >= 3) {
         const pidFiles = fs.readdirSync(pidsDir).filter(f => f.endsWith(".pid"));
         if (pidFiles.length) {
-          const parsed = JSON.parse(fs.readFileSync(path.join(pidsDir, pidFiles[0]), "utf8"));
-          if (parsed?.pid) {
-            childPidInfo = parsed;
-            jobId1 = jid;
-            break;
+          const fullPf = path.join(pidsDir, pidFiles[0]);
+          if (!fs.existsSync(`${fullPf}.lock`)) {
+            try {
+              const parsed = JSON.parse(fs.readFileSync(fullPf, "utf8"));
+              if (parsed?.phase === "child" && parsed?.pid && parsed?.start) {
+                childPidInfo = parsed;
+                jobId1 = jid;
+                break;
+              }
+            } catch { /* retry next tick */ }
           }
         }
       }
@@ -1686,6 +1703,17 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(reconcilePendingCancelSettlements(settleRun.store, settleCfg, structuredClone(stoppedState)).changed, false);
   // Worker cancels pre-spawn (0 ops executed) and releases its lease.
   releaseJobLease(settleRun.store, settleJobId, settleLease);
+  // Pass-16 M1: even after lease is released, claimExistingJob() and checkInFlightRequestReservation() MUST NOT delete
+  // the job dir while state.pendingCancelSettlements[settleJobId] still awaits budget refund (fail closed with BUSY)!
+  assert.throws(
+    () => claimExistingJob(settleRun.store, settleRun.store.state(), subSettle.requestId, settleInHash, settleCoordKey),
+    { code: "BUSY" }
+  );
+  assert.throws(
+    () => checkInFlightRequestReservation(settleRun.store, settleRun.store.state(), subSettle.requestId, settleInHash, settleCoordKey),
+    { code: "BUSY" }
+  );
+  assert.equal(fs.existsSync(jobDir(settleRun.store, settleJobId)), true, "pendingCancelSettlements must protect jobDir from premature cleanup");
   // Pass-15 M1: if resume() throws (e.g., invalid preflight) AFTER reconcilePendingCancelSettlements() runs in-memory,
   // jobDir and pendingCancelSettlements MUST remain intact on disk until state.json actually commits!
   assert.throws(() => resume(settleRun.store, { requestId: "req-resume-bad-preflight", preflight: null }));
@@ -1703,7 +1731,8 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(resumedState.usage.evalCalls, usageBeforeEval.evalCalls);
   assertBudgetInvariant(settleRun.store);
 
-  // Pass-15 M2 (a): PID publication failure MUST fail closed (PID_TRACKING_FAILED) without leaving any untracked child!
+  // Pass-15/16 M2+m1: PID publication failure MUST fail closed (PID_TRACKING_FAILED) without leaving any untracked child
+  // AND telemetry + op journal must both consistently record 0 chargedEvalCalls!
   const badPidMarker = path.join(tmpDir, "untracked-should-not-run.txt");
   const badPidBlocker = path.join(tmpDir, "not-a-pids-dir");
   fs.writeFileSync(badPidBlocker, "blocker");
@@ -1729,57 +1758,164 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(badPidMeta.errorCode, "PID_TRACKING_FAILED");
   assert.equal(fs.existsSync(badPidMarker), false, "failed PID publication must never leave an untracked child running");
 
-  // Pass-15 M2 (b): cancellation between detached spawn() and processStart() completion (phase:"child" with start:null)
-  // MUST still match and reap the detached child PGID cleanly!
-  const midJobId = "1".repeat(64);
-  const midReqId = "req-mid-spawn-cancel";
-  const midInHash = hash("request", ["submit", midReqId]);
-  const midPlan = {
-    version: 1, id: midJobId, kind: "submit", requestId: midReqId,
-    inputHash: midInHash, contractHash: fakeRun.store.config().contractHash,
-    ticketId: "t-mid-spawn", fencingToken: "2".repeat(64),
+  // Pass-16 m1: evaluate.mjs preserves PID_TRACKING_FAILED and records chargedEvalCalls=0 in both op journal and telemetry!
+  const m1JobId = "e".repeat(64);
+  const cfgM1 = fakeRun.store.config();
+  const inM1 = fakeRun.store.inputs();
+  const baseCandM1 = Object.values(fakeRun.store.state().history)[0];
+  let m1Actual = null;
+  const badPidTx = {
+    cancelFile: path.join(tmpDir, "never-exists-cancel.json"),
+    pidFileFor: () => path.join(badPidBlocker, `${"a".repeat(64)}.pid`),
+    pidMetaFor: id => ({ jobId: m1JobId, opKey: "a".repeat(64), invocationId: id, leaseGeneration: 1, leaseNonce: fakeLeaseNonce }),
+    cache: new Map(),
+    run: (_id, _need, _ticket, isPriv, execFn) => {
+      const out = execFn();
+      m1Actual = out.actual;
+      return { result: out.result, receipt: fakeRun.store.receipt(out.result, isPriv), recovered: false };
+    },
   };
-  createJobRecord(fakeRun.store, midPlan, midReqId, midInHash, fakeCoordKey);
-  const midLease = { host: os.hostname(), pid: 99999998, start: "ps:dead-mid", nonce: "3".repeat(32), generation: 1, startedAtMs: Date.now() };
-  writeJobLease(fakeRun.store, midJobId, midLease);
-  const midInvId = "3".repeat(64);
-  const midOpKey = hash("job-operation", [fakeRun.store.config().contractHash, midJobId, midInvId]);
-  const midPidOut = path.join(tmpDir, "mid-child.pid");
-  const midSpawner = spawnSync(process.execPath, ["-e", `
+  const badPidCtx = evaluationContext(fakeRun.store, cfgM1, inM1, badPidTx, "t-pid-fail", { jobId: m1JobId });
+  const badPidObs = badPidCtx.invoke(
+    [{ artifact: baseCandM1.artifact, snapshot: baseCandM1.snapshot }],
+    { purpose: "validation", split: cfgM1.evaluation.validation.id, cases: cfgM1.evaluation.validation.cases, seed: 0, block: 9, panel: false }
+  );
+  assert.equal(badPidObs.error, "PID_TRACKING_FAILED");
+  assert.deepEqual(m1Actual, { evalCalls: 0, activeMs: 0 });
+  const m1Perf = fs.readFileSync(fakeRun.store.file("performance.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const m1Entry = m1Perf.find(e => e.event === "evaluation_stage_finished" && e.job === m1JobId);
+  assert.ok(m1Entry);
+  assert.equal(m1Entry.chargedEvalCalls, 0, "PID_TRACKING_FAILED pre-spawn failure must log chargedEvalCalls=0");
+
+  // Pass-16 C1: start:null on a live replacement leader MUST return "unknown" and NEVER signal an unrelated PGID!
+  const c1JobId = "1".repeat(64);
+  const c1ReqId = "req-c1-start-null";
+  const c1InHash = hash("request", ["submit", c1ReqId]);
+  const c1Plan = {
+    version: 1, id: c1JobId, kind: "submit", requestId: c1ReqId,
+    inputHash: c1InHash, contractHash: fakeRun.store.config().contractHash,
+    ticketId: "t-c1-null", fencingToken: "2".repeat(64),
+  };
+  createJobRecord(fakeRun.store, c1Plan, c1ReqId, c1InHash, fakeCoordKey);
+  const c1Lease = { host: os.hostname(), pid: 99999998, start: "ps:dead-c1", nonce: "3".repeat(32), generation: 1, startedAtMs: Date.now() };
+  writeJobLease(fakeRun.store, c1JobId, c1Lease);
+  const c1InvId = "3".repeat(64);
+  const c1OpKey = hash("job-operation", [fakeRun.store.config().contractHash, c1JobId, c1InvId]);
+  const c1PidOut = path.join(tmpDir, "c1-unrelated.pid");
+  const c1Spawner = spawnSync(process.execPath, ["-e", `
     const fs = require("node:fs");
     const { spawn } = require("node:child_process");
     const c = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: "ignore", detached: true });
-    fs.writeFileSync(${JSON.stringify(midPidOut)}, String(c.pid));
+    fs.writeFileSync(${JSON.stringify(c1PidOut)}, String(c.pid));
     c.unref();
     process.exit(0);
   `], { timeout: 5000 });
-  assert.equal(midSpawner.status, 0);
-  const midChildPid = Number(fs.readFileSync(midPidOut, "utf8").trim());
+  assert.equal(c1Spawner.status, 0);
+  const c1UnrelatedPid = Number(fs.readFileSync(c1PidOut, "utf8").trim());
   try {
-    fs.mkdirSync(jobPidsDir(fakeRun.store, midJobId), { recursive: true });
-    const midBody = {
+    fs.mkdirSync(jobPidsDir(fakeRun.store, c1JobId), { recursive: true });
+    const c1Body = {
       phase: "child",
-      pid: midChildPid,
-      pgid: midChildPid,
-      start: null, // Wrapper SIGKILLed right after immediate writePidRecord(), before processStart() completed!
-      createdAtMs: Date.now(),
-      maxEndAtMs: Date.now() + 15000,
-      jobId: midJobId,
-      opKey: midOpKey,
-      invocationId: midInvId,
-      leaseGeneration: midLease.generation,
-      leaseNonce: midLease.nonce,
+      pid: c1UnrelatedPid,
+      pgid: c1UnrelatedPid,
+      start: null, // Missing positive start identity: MUST NOT match a live replacement leader inside timeout window!
+      createdAtMs: Date.now() - 1000,
+      maxEndAtMs: Date.now() + 3600000,
+      jobId: c1JobId,
+      opKey: c1OpKey,
+      invocationId: c1InvId,
+      leaseGeneration: c1Lease.generation,
+      leaseNonce: c1Lease.nonce,
     };
-    const midPidPath = path.join(jobPidsDir(fakeRun.store, midJobId), `${midOpKey}.pid`);
-    fs.writeFileSync(midPidPath, canonical({ ...midBody, mac: signJobRecord(fakeCoordKey, "job-pid-v1", midBody) }));
-    assert.equal(terminateJobChild(fakeRun.store, midJobId), true, "terminateJobChild must reap detached child published with start:null");
-    let midStillAlive = true;
-    try { process.kill(midChildPid, 0); } catch { midStillAlive = false; }
-    assert.equal(midStillAlive, false, "detached child spawned just before wrapper death must be terminated");
-    assert.equal(cleanupJob(fakeRun.store, midJobId, midReqId, []), true);
+    assert.equal(evaluatePgidMembers(c1Body), "unknown", "start:null must always return unknown (never signal unrelated PGID)");
+    const c1PidPath = path.join(jobPidsDir(fakeRun.store, c1JobId), `${c1OpKey}.pid`);
+    fs.writeFileSync(c1PidPath, canonical({ ...c1Body, mac: signJobRecord(fakeCoordKey, "job-pid-v1", c1Body) }));
+    assert.equal(terminateJobChild(fakeRun.store, c1JobId), false, "terminateJobChild must fail closed on start:null");
+    let unrelatedAlive = true;
+    try { process.kill(c1UnrelatedPid, 0); } catch { unrelatedAlive = false; }
+    assert.equal(unrelatedAlive, true, "start:null record must NEVER kill a live replacement leader");
+    assert.equal(fs.existsSync(c1PidPath), true, "start:null PID evidence must be preserved");
   } finally {
-    try { process.kill(-midChildPid, "SIGKILL"); } catch { /* already dead */ }
+    try { process.kill(-c1UnrelatedPid, "SIGKILL"); } catch { /* already dead */ }
+    fs.rmSync(jobDir(fakeRun.store, c1JobId), { recursive: true, force: true });
+    fs.rmSync(requestPointerPath(fakeRun.store, c1ReqId), { force: true });
   }
+
+  // Pass-16 M2: wrapper SIGKILL right after spawn() (before releasing fd-3 gate) MUST prevent executable from ever running!
+  const gateJobId = "b".repeat(64);
+  const gatePidsDir = jobPidsDir(fakeRun.store, gateJobId);
+  fs.mkdirSync(gatePidsDir, { recursive: true });
+  const gateInvId = "a".repeat(64);
+  const gateOpKey = hash("job-operation", [fakeRun.store.config().contractHash, gateJobId, gateInvId]);
+  const gatePidFile = path.join(gatePidsDir, `${gateOpKey}.pid`);
+  const gateMarker = path.join(tmpDir, "gate-should-never-run.txt");
+  const gateWrapProc = spawn(process.execPath, [CHILD_PGID_WRAPPER], { stdio: ["pipe", "pipe", "pipe"] });
+  gateWrapProc.stdin.write(JSON.stringify({
+    executable: process.execPath,
+    argv: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(gateMarker)}, "EXECUTED");`],
+    cwd: tmpDir,
+    env: process.env,
+    input: "",
+    maxBuffer: 65536,
+    timeoutMs: 5000,
+    cancelFile: null,
+    pidFile: gatePidFile,
+    pidMeta: { jobId: gateJobId, opKey: gateOpKey, invocationId: gateInvId, leaseGeneration: 1, leaseNonce: fakeLeaseNonce },
+    coordinatorKey: fakeCoordKey,
+    _testHoldBeforeGateMs: 2500,
+  }));
+  gateWrapProc.stdin.end();
+  // Wait until wrapper has published phase:"wrapper" and spawned the blocked fd-3 gate, then SIGKILL wrapper before "GO"!
+  let sawWrapper = false;
+  for (let i = 0; i < 60; i++) {
+    if (fs.existsSync(gatePidFile)) {
+      sawWrapper = true;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(sawWrapper, true, "wrapper must publish phase:wrapper before spawning gated child");
+  await new Promise(r => setTimeout(r, 60)); // Ensure /bin/sh gate has spawned and is blocked on fd 3!
+  gateWrapProc.kill("SIGKILL");
+  await new Promise(r => gateWrapProc.on("close", r));
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal(fs.existsSync(gateMarker), false, "fd-3 gated executable MUST NOT execute if wrapper is SIGKILLed before publishing phase:child");
+  fs.rmSync(jobDir(fakeRun.store, gateJobId), { recursive: true, force: true });
+
+  // Pass-16 M3: delayed wrapper initialized under superseded lease MUST fail closed without spawning!
+  const supJobId = "c".repeat(64);
+  const supPidsDir = jobPidsDir(fakeRun.store, supJobId);
+  fs.mkdirSync(supPidsDir, { recursive: true });
+  const supLeaseFile = path.join(jobDir(fakeRun.store, supJobId), "lease.json");
+  // Lease has already been bumped by recovery to generation 2!
+  writeJobLease(fakeRun.store, supJobId, { host: os.hostname(), pid: process.pid, start: "ps:gen2", nonce: "9".repeat(32), generation: 2, startedAtMs: Date.now() });
+  const supInvId = "d".repeat(64);
+  const supOpKey = hash("job-operation", [fakeRun.store.config().contractHash, supJobId, supInvId]);
+  const supMarker = path.join(tmpDir, "superseded-lease-should-not-run.txt");
+  const supWrap = spawnSync(process.execPath, [CHILD_PGID_WRAPPER], {
+    input: JSON.stringify({
+      executable: process.execPath,
+      argv: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(supMarker)}, "RAN");`],
+      cwd: tmpDir,
+      env: process.env,
+      input: "",
+      maxBuffer: 65536,
+      timeoutMs: 5000,
+      cancelFile: jobCancelPath(fakeRun.store, supJobId),
+      pidFile: path.join(supPidsDir, `${supOpKey}.pid`),
+      leaseFile: supLeaseFile,
+      pidMeta: { jobId: supJobId, opKey: supOpKey, invocationId: supInvId, leaseGeneration: 1, leaseNonce: "1".repeat(32) },
+      coordinatorKey: fakeCoordKey,
+    }),
+    maxBuffer: 262144,
+    timeout: 10000,
+  });
+  assert.equal(supWrap.status, 0);
+  const supMeta = JSON.parse(supWrap.stdout.toString("utf8"));
+  assert.equal(supMeta.cancelled, true, "delayed wrapper under superseded lease must cancel pre-spawn");
+  assert.equal(supMeta.preSpawnCancelled, true);
+  assert.equal(fs.existsSync(supMarker), false, "superseded lease wrapper must NEVER spawn executable");
+  fs.rmSync(jobDir(fakeRun.store, supJobId), { recursive: true, force: true });
 
   // Pass-9/10 m1: performance.jsonl persists ordinalWaitMs separately from per-acquisition lockWaitMs under deterministic ordinal contention!
   const ordRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 2, batch: 0, islands: 1, minRounds: 4, patience: 4 } });

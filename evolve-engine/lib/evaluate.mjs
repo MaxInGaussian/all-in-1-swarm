@@ -285,7 +285,19 @@ function runProcess(store, config, inputs, runner, invocation) {
     const env = { PATH: "/usr/bin:/bin", LANG: "C", TZ: "UTC", TMPDIR: temporary };
     let child;
     if (invocation.cancelFile) {
-      if (fs.existsSync(invocation.cancelFile)) {
+      let preLeaseSuperseded = false;
+      if (invocation.leaseFile && invocation.pidMeta?.leaseNonce) {
+        try {
+          const curLease = parseJSON(fs.readFileSync(invocation.leaseFile));
+          if (!curLease || curLease.released || curLease.generation !== invocation.pidMeta.leaseGeneration ||
+              curLease.nonce !== invocation.pidMeta.leaseNonce) {
+            preLeaseSuperseded = true;
+          }
+        } catch {
+          preLeaseSuperseded = true;
+        }
+      }
+      if (fs.existsSync(invocation.cancelFile) || preLeaseSuperseded) {
         child = {
           error: { code: "ECANCELLED" },
           status: null,
@@ -306,6 +318,7 @@ function runProcess(store, config, inputs, runner, invocation) {
             timeoutMs: runner.timeoutMs,
             cancelFile: invocation.cancelFile,
             pidFile: invocation.pidFile ?? null,
+            leaseFile: invocation.leaseFile ?? null,
             pidMeta: invocation.pidMeta ?? null,
             coordinatorKey: inputs.coordinatorKey ?? null,
           }),
@@ -350,6 +363,7 @@ function runProcess(store, config, inputs, runner, invocation) {
     }
     if (child.error || child.status !== 0) {
       const code = child.error?.code === "ECANCELLED" ? "INTERRUPTED_OPERATION" :
+        child.error?.code === "PID_TRACKING_FAILED" ? "PID_TRACKING_FAILED" :
         child.error?.code === "ETIMEDOUT" ? "EVALUATOR_TIMEOUT" :
         child.error?.code === "ENOBUFS" ? "EVALUATOR_OUTPUT_LIMIT" : "EVALUATOR_PROCESS_FAILURE";
       if (config.version === 2 && purpose !== "hidden") {
@@ -467,6 +481,7 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
           ...(tx.cancelFile ? {
             cancelFile: tx.cancelFile,
             pidFile: tx.pidFileFor ? tx.pidFileFor(id) : (tx.pidFile ?? null),
+            leaseFile: tx.leaseFile ?? null,
             pidMeta: tx.pidMetaFor ? tx.pidMetaFor(id) : null,
           } : {}),
         });
@@ -492,7 +507,7 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
       } else if (recovered) {
         emitPerf(receipt, true, "recovered", 0, 0);
       } else {
-        emitPerf(receipt, false, "fresh", processMs, 1);
+        emitPerf(receipt, false, "fresh", processMs, actualEvalCalls);
       }
       return observation;
     },
