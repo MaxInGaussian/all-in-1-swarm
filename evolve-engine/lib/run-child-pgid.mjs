@@ -1,10 +1,12 @@
 import fs from "node:fs";
+import { createHmac } from "node:crypto";
 import { spawn } from "node:child_process";
+import { canonical } from "./canonical.mjs";
 import { processStart } from "./store.mjs";
 
 const spec = JSON.parse(fs.readFileSync(0, "utf8"));
 const {
-  executable, argv, cwd, env, input, maxBuffer, timeoutMs, cancelFile, pidFile,
+  executable, argv, cwd, env, input, maxBuffer, timeoutMs, cancelFile, pidFile, pidMeta, coordinatorKey,
 } = spec;
 
 let stdoutBufs = [];
@@ -25,15 +27,25 @@ let originalLeaderStart = null;
 function writePidRecord(extra = {}) {
   if (!pidFile || !child.pid) return;
   try {
-    const tmp = `${pidFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify({
+    const body = {
       pid: child.pid,
       pgid: child.pid,
       start: originalLeaderStart,
       createdAtMs,
       maxEndAtMs,
+      ...(pidMeta ?? {}),
       ...extra,
-    }), { mode: 0o600 });
+    };
+    const record = coordinatorKey
+      ? {
+          ...body,
+          mac: createHmac("sha256", Buffer.from(coordinatorKey, "hex"))
+            .update(canonical(["job-pid-v1", body]))
+            .digest("hex"),
+        }
+      : body;
+    const tmp = `${pidFile}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, canonical(record), { mode: 0o600 });
     fs.renameSync(tmp, pidFile);
   } catch {
     // best-effort pid tracking
@@ -53,7 +65,7 @@ const child = spawn(executable, argv, {
   stdio: ["pipe", "pipe", "pipe"],
 });
 
-// Capture original leader start identity ONCE at spawn so post-exit record updates never overwrite it (M1).
+// Capture original leader start identity ONCE at spawn so post-exit record updates never overwrite it.
 originalLeaderStart = child.pid ? processStart(child.pid) : null;
 writePidRecord();
 

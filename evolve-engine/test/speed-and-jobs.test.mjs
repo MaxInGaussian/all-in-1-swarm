@@ -13,9 +13,9 @@ import {
 import { candidateLabel, shortCandidateTag } from "../lib/logger.mjs";
 import { chooseOperators } from "../lib/bandit.mjs";
 import {
-  JobExecutor, assertActiveLease, createJobRecord, evaluatePgidMembers, jobDir, jobPidsDir,
-  listJobOperations, readJobPlan, readRequestPointer, requestPointerPath,
-  terminateJobChild, writeJobLease,
+  JobExecutor, assertActiveLease, checkInFlightRequestReservation, claimExistingJob, createJobRecord,
+  evaluatePgidMembers, jobDir, jobPidsDir, listJobOperations, readJobPlan, readRequestPointer,
+  requestPointerPath, terminateJobChild, writeJobLease,
 } from "../lib/evaluation-jobs.mjs";
 import { wrapperMaxBuffer } from "../lib/evaluate.mjs";
 import { fixture, proposer, reviewer, temp, veto } from "./fixtures.mjs";
@@ -1236,9 +1236,16 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   });
   assert.equal(divChoice.arm.family, "anthropic", "roleCadence=false must preserve in-flight family diversity");
 
-  // M1: surviving grandchild after normal leader exit retains per-invocation pid file and is reaped by terminateJobChild!
+  // Pass-5/8 M1: surviving grandchild after normal leader exit retains HMAC-authenticated per-invocation pid file;
+  // cross-job PID substitution MUST refuse to signal, while authentic job reaps the surviving grandchild!
   const tmpDir = temp(t);
-  const pidFile = path.join(tmpDir, "grandchild.pid");
+  const fakeRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0 } });
+  const fakeJobId = "a".repeat(64);
+  const otherJobId = "9".repeat(64);
+  const fakeOpKey = "b".repeat(64);
+  const fakeInvId = "c".repeat(64);
+  const fakeCoordKey = fakeRun.store.inputs().coordinatorKey;
+  const pidFile = path.join(tmpDir, `${fakeOpKey}.pid`);
   const gcPidOut = path.join(tmpDir, "gc.pid");
   const leaderScript = `
     const fs = require("node:fs");
@@ -1259,6 +1266,8 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
       timeoutMs: 5000,
       cancelFile: null,
       pidFile,
+      pidMeta: { jobId: fakeJobId, opKey: fakeOpKey, invocationId: fakeInvId, leaseGeneration: 1, leaseNonce: "1".repeat(32) },
+      coordinatorKey: fakeCoordKey,
     }),
     maxBuffer: 262144,
     timeout: 10000,
@@ -1270,16 +1279,62 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   let gcAliveBefore = true;
   try { process.kill(gcPid, 0); } catch { gcAliveBefore = false; }
   assert.equal(gcAliveBefore, true);
-  // Place retained pidFile inside a job's pids/ dir and verify terminateJobChild reaps the surviving grandchild!
-  const fakeRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0 } });
-  const fakeJobId = "a".repeat(64);
+
+  // Pass-8 M1: substituting Job A's authentic pid file into Job B MUST NOT signal Job A's grandchild and must retain evidence!
+  fs.mkdirSync(jobPidsDir(fakeRun.store, otherJobId), { recursive: true });
+  const substitutedPidPath = path.join(jobPidsDir(fakeRun.store, otherJobId), `${fakeOpKey}.pid`);
+  fs.copyFileSync(pidFile, substitutedPidPath);
+  assert.equal(terminateJobChild(fakeRun.store, otherJobId), false, "cross-job PID substitution must fail closed");
+  let gcStillAlive = true;
+  try { process.kill(gcPid, 0); } catch { gcStillAlive = false; }
+  assert.equal(gcStillAlive, true, "cross-job substituted PID must NEVER signal another job's process group");
+  assert.equal(fs.existsSync(substitutedPidPath), true, "tampered/substituted PID record must be preserved");
+  fs.rmSync(jobDir(fakeRun.store, otherJobId), { recursive: true, force: true });
+
+  // Authentic Job A cleanly reaps its own surviving grandchild!
   fs.mkdirSync(jobPidsDir(fakeRun.store, fakeJobId), { recursive: true });
-  fs.copyFileSync(pidFile, path.join(jobPidsDir(fakeRun.store, fakeJobId), `${"b".repeat(64)}.pid`));
+  fs.copyFileSync(pidFile, path.join(jobPidsDir(fakeRun.store, fakeJobId), `${fakeOpKey}.pid`));
   const reaped = terminateJobChild(fakeRun.store, fakeJobId);
-  assert.equal(reaped, true, "terminateJobChild must reap surviving grandchild in -pgid");
+  assert.equal(reaped, true, "terminateJobChild must reap authentic surviving grandchild in -pgid");
   let gcAliveAfter = true;
   try { process.kill(gcPid, 0); } catch { gcAliveAfter = false; }
   assert.equal(gcAliveAfter, false, "surviving grandchild must be dead after terminateJobChild");
+
+  // Pass-8 M2: cross-request substitution against an authenticated unowned residual job MUST fail closed and preserve job dir!
+  const resJobId = "7".repeat(64);
+  const reqA = "req-residual-A";
+  const reqB = "req-residual-B";
+  const inHashA = hash("request", ["submit", reqA]);
+  const inHashB = hash("request", ["submit", reqB]);
+  const resPlan = {
+    version: 1, id: resJobId, kind: "submit", requestId: reqA,
+    inputHash: inHashA, contractHash: fakeRun.store.config().contractHash,
+    ticketId: "t-unowned", fencingToken: "8".repeat(64),
+  };
+  createJobRecord(fakeRun.store, resPlan, reqA, inHashA, fakeCoordKey);
+  // Forge a pointer for reqB pointing to reqA's authenticated residual job!
+  fs.writeFileSync(requestPointerPath(fakeRun.store, reqB), canonical({
+    requestId: reqB, inputHash: inHashB, jobId: resJobId, kind: "submit",
+  }));
+  assert.throws(
+    () => claimExistingJob(fakeRun.store, fakeRun.store.state(), reqB, inHashB, fakeCoordKey),
+    { code: "CORRUPT_JOB_RECORD" }
+  );
+  assert.equal(fs.existsSync(jobDir(fakeRun.store, resJobId)), true, "cross-request substitution in claimExistingJob must preserve job dir");
+  assert.throws(
+    () => checkInFlightRequestReservation(fakeRun.store, fakeRun.store.state(), reqB, inHashB, fakeCoordKey),
+    { code: "CORRUPT_JOB_RECORD" }
+  );
+  assert.equal(fs.existsSync(jobDir(fakeRun.store, resJobId)), true, "cross-request substitution in checkInFlightRequestReservation must preserve job dir");
+  // Also mismatched inputHash on reqA itself throws CONFLICT and preserves job dir!
+  assert.throws(
+    () => claimExistingJob(fakeRun.store, fakeRun.store.state(), reqA, inHashB, fakeCoordKey),
+    { code: "CONFLICT" }
+  );
+  assert.equal(fs.existsSync(jobDir(fakeRun.store, resJobId)), true, "inputHash conflict on residual job must preserve job dir");
+  fs.rmSync(jobDir(fakeRun.store, resJobId), { recursive: true, force: true });
+  fs.rmSync(requestPointerPath(fakeRun.store, reqA), { force: true });
+  fs.rmSync(requestPointerPath(fakeRun.store, reqB), { force: true });
 
   // M5 + m1: run-child-pgid.mjs dual-stream near-maxBuffer using production wrapperMaxBuffer() succeeds without ENOBUFS!
   const limit = 1048576;

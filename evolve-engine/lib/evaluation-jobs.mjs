@@ -239,16 +239,36 @@ function listJobPidFiles(store, jobId) {
   return files;
 }
 
-function terminateOnePidFile(pidFile) {
+function terminateOnePidFile(pidFile, jobId, coordinatorKey) {
   if (!exists(pidFile)) return true;
-  let info;
+  let raw;
   try {
-    info = JSON.parse(fs.readFileSync(pidFile, "utf8"));
+    raw = read(pidFile);
   } catch {
     return false;
   }
+  // Authenticate PID record via HMAC-SHA256 bound to jobId, opKey filename, invocationId, and lease (M1).
+  let info;
+  try {
+    info = verifyJobRecord(coordinatorKey, "job-pid-v1", raw);
+  } catch {
+    // Unauthenticated or tampered PID record: NEVER signal process group; retain evidence and block recovery!
+    return false;
+  }
+  const base = path.basename(pidFile);
+  const opMatch = /^([a-f0-9]{64})\.pid$/.exec(base);
+  if (
+    info.jobId !== jobId ||
+    !isHash(info.invocationId) ||
+    !Number.isSafeInteger(info.leaseGeneration) || info.leaseGeneration < 1 ||
+    typeof info.leaseNonce !== "string" || info.leaseNonce.length < 16 ||
+    (opMatch && info.opKey !== opMatch[1])
+  ) {
+    // Cross-job or cross-op substituted PID record: NEVER signal process group; retain evidence!
+    return false;
+  }
   const pgid = info?.pgid;
-  if (!Number.isSafeInteger(pgid) || pgid <= 0) return true;
+  if (!Number.isSafeInteger(pgid) || pgid <= 0) return false;
   if (!pgidAlive(pgid)) {
     fs.rmSync(pidFile, { force: true });
     return true;
@@ -280,10 +300,11 @@ function terminateOnePidFile(pidFile) {
   return gone;
 }
 
-export function terminateJobChild(store, jobId) {
+export function terminateJobChild(store, jobId, coordinatorKey = null) {
+  const key = coordinatorKey ?? store.inputs().coordinatorKey;
   let allGone = true;
   for (const pidFile of listJobPidFiles(store, jobId)) {
-    if (!terminateOnePidFile(pidFile)) allGone = false;
+    if (!terminateOnePidFile(pidFile, jobId, key)) allGone = false;
   }
   return allGone;
 }
@@ -447,20 +468,31 @@ export function claimExistingJob(store, state, requestId, inputHash, coordinator
   requireThat(ptr.requestId === requestId, "CORRUPT_JOB_RECORD", "Request pointer requestId mismatch", 3);
   const dir = assertSafeJobId(store, ptr.jobId);
   const planFile = path.join(dir, "plan.json");
+  const expectedContractHash = store.config().contractHash;
   if (!exists(planFile)) {
-    // Never delete if state references this jobId or partial execution artifacts exist — preserve corruption evidence!
+    // Never delete if state references this jobId, partial artifacts exist, or inputHash conflicts — preserve evidence!
     requireThat(
       !stateReferencesJobId(state, ptr.jobId) && !hasJobArtifacts(store, ptr.jobId),
       "CORRUPT_JOB_RECORD",
       "Missing plan.json for referenced or populated job directory",
       3
     );
+    requireThat(ptr.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
     cleanupJob(store, ptr.jobId, requestId, []);
     return null;
   }
-  // Never swallow MAC/parse failures: preserve corrupted job evidence and fail closed!
+  // Never swallow MAC/parse failures and ALWAYS verify strict requestId/inputHash/contractHash binding BEFORE cleanup (M2)!
   const plan = readJobPlan(store, ptr.jobId, coordinatorKey);
-  requireThat(plan.id === ptr.jobId, "CORRUPT_JOB_RECORD", "Job plan id does not match pointer jobId", 3);
+  requireThat(
+    plan.id === ptr.jobId &&
+    plan.requestId === requestId &&
+    plan.contractHash === expectedContractHash &&
+    plan.inputHash === ptr.inputHash,
+    "CORRUPT_JOB_RECORD",
+    "Job plan does not match pointer jobId, requestId, inputHash, or contractHash",
+    3
+  );
+  requireThat(plan.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
   if (!stateOwnsJob(state, plan)) {
     requireThat(
       !stateReferencesJobId(state, ptr.jobId),
@@ -471,12 +503,6 @@ export function claimExistingJob(store, state, requestId, inputHash, coordinator
     cleanupJob(store, ptr.jobId, requestId, []);
     return null;
   }
-  requireThat(
-    ptr.inputHash === inputHash && plan.requestId === requestId && plan.inputHash === inputHash,
-    "CONFLICT",
-    "Request ID reused with different input",
-    3
-  );
   const nextLease = recoverOwnedJobLease(store, ptr.jobId);
   return { plan, lease: nextLease, recovered: true };
 }
@@ -487,6 +513,7 @@ export function checkInFlightRequestReservation(store, state, requestId, inputHa
   requireThat(ptr.requestId === requestId, "CORRUPT_JOB_RECORD", "Request pointer requestId mismatch", 3);
   const dir = assertSafeJobId(store, ptr.jobId);
   const planFile = path.join(dir, "plan.json");
+  const expectedContractHash = store.config().contractHash;
   if (!exists(planFile)) {
     requireThat(
       !stateReferencesJobId(state, ptr.jobId) && !hasJobArtifacts(store, ptr.jobId),
@@ -494,11 +521,26 @@ export function checkInFlightRequestReservation(store, state, requestId, inputHa
       "Missing plan.json for referenced or populated job directory",
       3
     );
+    requireThat(ptr.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
     cleanupJob(store, ptr.jobId, requestId, []);
     return;
   }
   const plan = readJobPlan(store, ptr.jobId, coordinatorKey);
-  requireThat(plan.id === ptr.jobId, "CORRUPT_JOB_RECORD", "Job plan id does not match pointer jobId", 3);
+  requireThat(
+    plan.id === ptr.jobId &&
+    plan.requestId === requestId &&
+    plan.contractHash === expectedContractHash &&
+    plan.inputHash === ptr.inputHash,
+    "CORRUPT_JOB_RECORD",
+    "Job plan does not match pointer jobId, requestId, inputHash, or contractHash",
+    3
+  );
+  requireThat(
+    plan.inputHash === inputHash,
+    "CONFLICT",
+    "Request ID is already reserved by an in-flight or residual job with different input",
+    3
+  );
   if (!stateOwnsJob(state, plan)) {
     requireThat(
       !stateReferencesJobId(state, ptr.jobId),
@@ -509,12 +551,6 @@ export function checkInFlightRequestReservation(store, state, requestId, inputHa
     cleanupJob(store, ptr.jobId, requestId, []);
     return;
   }
-  requireThat(
-    ptr.inputHash === inputHash && plan.requestId === requestId && plan.inputHash === inputHash,
-    "CONFLICT",
-    "Request ID is already reserved by an in-flight job with different input",
-    3
-  );
   throw new EngineError("BUSY", "Request ID is currently reserved by an in-flight evaluation job", 3);
 }
 
@@ -667,6 +703,17 @@ export class JobExecutor {
   pidFileFor(invocationId) {
     const opKey = hash("job-operation", [this.plan.contractHash, this.plan.id, invocationId]);
     return path.join(this.pidsDir, `${opKey}.pid`);
+  }
+
+  pidMetaFor(invocationId) {
+    const opKey = hash("job-operation", [this.plan.contractHash, this.plan.id, invocationId]);
+    return {
+      jobId: this.plan.id,
+      opKey,
+      invocationId,
+      leaseGeneration: this.lease?.generation ?? 1,
+      leaseNonce: this.lease?.nonce ?? null,
+    };
   }
 
   operationManifest() {

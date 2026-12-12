@@ -1144,13 +1144,15 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
     };
     writeJobCompleted(store, plan.id, completed, coordinatorKey, lease);
   }
-  const waitStart = performance.now();
+  const ordinalWaitStart = performance.now();
+  let ordinalWaitMs = 0;
   const ordinalDeadline = Date.now() + Math.max(30000, config.evaluation.runner.timeoutMs);
   const selectedDeadline = Date.now() + Math.min(2000, Math.max(500, config.evaluation.runner.timeoutMs));
   while (true) {
+    const lockWaitStart = performance.now();
     const outcome = withLock(store.file("transactions", "writer.lock"), () => {
       const lockAcquired = performance.now();
-      const lockWaitMs = Math.max(0, Math.ceil(lockAcquired - waitStart));
+      const lockWaitMs = Math.max(0, Math.ceil(lockAcquired - lockWaitStart));
       const freshConfig = store.config();
       const state = store.state();
       store.verifyState(freshConfig, state);
@@ -1233,27 +1235,31 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
         job: plan.id,
         stage: "commit",
         lockWaitMs,
+        ordinalWaitMs,
         lockHeldMs: Math.max(0, Math.ceil(performance.now() - lockAcquired)),
       });
       return { retry: false, response };
     }, { waitMs: 3000 });
     if (!outcome.retry) return outcome.response;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    ordinalWaitMs = Math.max(0, Math.ceil(performance.now() - ordinalWaitStart));
   }
 }
 
 function submitFenced(store, input) {
   const reqId = requestId(input);
   const inputHash = hash("request", ["submit", input]);
-  const waitStart = performance.now();
+  const ordinalWaitStart = performance.now();
+  let ordinalWaitMs = 0;
   const initCfg = store.config();
   const preEvalOrdinalDeadline = Date.now() + Math.max(30000, initCfg.evaluation.runner.timeoutMs);
   const preEvalSelectedDeadline = Date.now() + Math.min(2000, Math.max(500, initCfg.evaluation.runner.timeoutMs));
   let prepared;
   while (true) {
+    const lockWaitStart = performance.now();
     prepared = withLock(store.file("transactions", "writer.lock"), () => {
       const lockAcquired = performance.now();
-      const lockWaitMs = Math.max(0, Math.ceil(lockAcquired - waitStart));
+      const lockWaitMs = Math.max(0, Math.ceil(lockAcquired - lockWaitStart));
       const config = store.config();
       const inputs = store.inputs();
       const state = store.state();
@@ -1448,12 +1454,14 @@ function submitFenced(store, input) {
         job: jobId,
         stage: "prepare",
         lockWaitMs,
+        ordinalWaitMs,
         lockHeldMs: Math.max(0, Math.ceil(performance.now() - lockAcquired)),
       });
       return { done: false, plan, lease, config, inputs };
     }, { waitMs: 3000 });
     if (!prepared.retryOrdinalWait) break;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    ordinalWaitMs = Math.max(0, Math.ceil(performance.now() - ordinalWaitStart));
   }
   if (prepared.done) return prepared.response;
   return runFencedEvaluationJob(store, reqId, inputHash, prepared);
