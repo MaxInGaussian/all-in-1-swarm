@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   EngineError, canonical, hash, isHash, isRecord, parseJSON, requireThat, sorted,
@@ -12,6 +13,7 @@ const exists = file => fs.existsSync(file);
 const read = file => parseJSON(fs.readFileSync(file));
 const mkdir = directory => fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 const nonce = () => randomBytes(16).toString("hex");
+const sleepMs = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 export function signJobRecord(coordinatorKey, tag, body) {
   return createHmac("sha256", Buffer.from(coordinatorKey, "hex"))
@@ -33,11 +35,19 @@ export function verifyJobRecord(coordinatorKey, tag, recordObj, code = "CORRUPT_
 }
 
 export function jobsRoot(store) {
-  return store.file("transactions", "jobs");
+  return path.resolve(store.file("transactions", "jobs"));
+}
+
+export function assertSafeJobId(store, jobId) {
+  requireThat(isHash(jobId), "CORRUPT_JOB_RECORD", "Invalid jobId format", 3);
+  const root = jobsRoot(store);
+  const dir = path.resolve(root, jobId);
+  requireThat(path.dirname(dir) === root, "CORRUPT_JOB_RECORD", "Job path escapes jobs root", 3);
+  return dir;
 }
 
 export function jobDir(store, jobId) {
-  return path.join(jobsRoot(store), jobId);
+  return assertSafeJobId(store, jobId);
 }
 
 export function requestPointerPath(store, requestId) {
@@ -52,25 +62,48 @@ export function jobChildPidPath(store, jobId) {
   return path.join(jobDir(store, jobId), "child.pid");
 }
 
-export function makeLease() {
+export function planRefHash(plan) {
+  return hash("job-plan-ref-v1", plan);
+}
+
+export function makeLease(generation = 1) {
   return {
     host: os.hostname(),
     pid: process.pid,
     start: processStart(process.pid),
     nonce: nonce(),
+    generation,
     startedAtMs: Date.now(),
   };
 }
 
 export function readRequestPointer(store, requestId) {
   const file = requestPointerPath(store, requestId);
-  return exists(file) ? read(file) : null;
+  if (!exists(file)) return null;
+  let ptr;
+  try {
+    ptr = read(file);
+  } catch {
+    throw new EngineError("CORRUPT_JOB_RECORD", "Malformed job request pointer", 3);
+  }
+  requireThat(
+    isRecord(ptr) && isHash(ptr.jobId) && typeof ptr.requestId === "string" && isHash(ptr.inputHash),
+    "CORRUPT_JOB_RECORD",
+    "Invalid job request pointer fields",
+    3
+  );
+  return ptr;
 }
 
 export function readJobPlan(store, jobId, coordinatorKey = null) {
   const file = path.join(jobDir(store, jobId), "plan.json");
   if (!exists(file)) return null;
-  const raw = read(file);
+  let raw;
+  try {
+    raw = read(file);
+  } catch {
+    throw new EngineError("CORRUPT_JOB_RECORD", "Malformed job plan JSON", 3);
+  }
   if (coordinatorKey) return verifyJobRecord(coordinatorKey, "job-plan-v1", raw);
   const { mac: _mac, ...body } = raw;
   return body;
@@ -78,33 +111,115 @@ export function readJobPlan(store, jobId, coordinatorKey = null) {
 
 export function readJobLease(store, jobId) {
   const file = path.join(jobDir(store, jobId), "lease.json");
-  return exists(file) ? read(file) : null;
+  if (!exists(file)) return null;
+  try {
+    return read(file);
+  } catch {
+    throw new EngineError("CORRUPT_JOB_RECORD", "Malformed job lease JSON", 3);
+  }
 }
 
-export function writeJobLease(store, jobId, lease = makeLease()) {
+export function writeJobLease(store, jobId, lease = null) {
   const dir = jobDir(store, jobId);
   mkdir(dir);
-  writeJSON(path.join(dir, "lease.json"), lease);
-  return lease;
+  let nextGen = 1;
+  try {
+    const prev = readJobLease(store, jobId);
+    if (prev && Number.isSafeInteger(prev.generation)) nextGen = prev.generation + 1;
+  } catch {
+    nextGen = 1;
+  }
+  const next = lease ?? makeLease(nextGen);
+  writeJSON(path.join(dir, "lease.json"), next);
+  return next;
+}
+
+export function assertActiveLease(store, jobId, expectedLease) {
+  if (!expectedLease?.nonce) return;
+  const current = readJobLease(store, jobId);
+  requireThat(
+    current && current.nonce === expectedLease.nonce && current.generation === expectedLease.generation,
+    "STALE_LEASE",
+    "Evaluation job lease was superseded by recovery",
+    3
+  );
 }
 
 export function isJobCancelled(store, jobId) {
   return exists(jobCancelPath(store, jobId));
 }
 
+function pgidAlive(pgid) {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function pgidMembersMatch(info) {
+  if (!Number.isSafeInteger(info?.pgid) || info.pgid <= 0) return false;
+  if (Number.isSafeInteger(info.pid) && info.start) {
+    const cur = processStart(info.pid);
+    if (cur !== null) return cur === info.start;
+  }
+  // Leader may have exited while descendants remain in -pgid; verify group members started at/after marker creation.
+  try {
+    const out = execFileSync("ps", ["-o", "pid=,lstart=", "-g", String(info.pgid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!out) return false;
+    if (!Number.isSafeInteger(info.createdAtMs)) return true;
+    const minTs = info.createdAtMs - 5000;
+    for (const line of out.split("\n")) {
+      const m = /^\s*\d+\s+(.+)$/.exec(line);
+      if (!m) continue;
+      const ts = Date.parse(m[1].trim());
+      if (Number.isFinite(ts) && ts < minTs) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function terminateJobChild(store, jobId) {
   const pidFile = jobChildPidPath(store, jobId);
-  if (!exists(pidFile)) return;
+  if (!exists(pidFile)) return true;
+  let info;
   try {
-    const info = JSON.parse(fs.readFileSync(pidFile, "utf8"));
-    const pgid = info?.pgid;
-    if (Number.isSafeInteger(pgid) && pgid > 0) {
-      try { process.kill(-pgid, "SIGTERM"); } catch { /* ignore */ }
-      try { process.kill(-pgid, "SIGKILL"); } catch { /* ignore */ }
-    }
+    info = JSON.parse(fs.readFileSync(pidFile, "utf8"));
   } catch {
-    // ignore unreadable pid marker
+    return false;
   }
+  const pgid = info?.pgid;
+  if (!Number.isSafeInteger(pgid) || pgid <= 0) return true;
+  if (!pgidAlive(pgid)) {
+    fs.rmSync(pidFile, { force: true });
+    return true;
+  }
+  if (!pgidMembersMatch(info)) {
+    // Process identity no longer matches original child; do not signal an unrelated process group.
+    fs.rmSync(pidFile, { force: true });
+    return true;
+  }
+  try { process.kill(-pgid, "SIGTERM"); } catch { /* ignore */ }
+  const deadline = Date.now() + 200;
+  while (Date.now() < deadline && pgidAlive(pgid)) {
+    sleepMs(20);
+  }
+  if (pgidAlive(pgid)) {
+    try { process.kill(-pgid, "SIGKILL"); } catch { /* ignore */ }
+    const killDeadline = Date.now() + 300;
+    while (Date.now() < killDeadline && pgidAlive(pgid)) {
+      sleepMs(20);
+    }
+  }
+  const gone = !pgidAlive(pgid);
+  if (gone) fs.rmSync(pidFile, { force: true });
+  return gone;
 }
 
 export function markJobCancelled(store, jobId, reason = "USER_STOP") {
@@ -122,7 +237,12 @@ export function markJobCancelled(store, jobId, reason = "USER_STOP") {
 export function readJobCompleted(store, jobId, coordinatorKey = null, expectedPlan = null) {
   const file = path.join(jobDir(store, jobId), "completed.json");
   if (!exists(file)) return null;
-  const raw = read(file);
+  let raw;
+  try {
+    raw = read(file);
+  } catch {
+    throw new EngineError("CORRUPT_JOB_RECORD", "Malformed completed job JSON", 3);
+  }
   const body = coordinatorKey ? verifyJobRecord(coordinatorKey, "job-completed-v1", raw) : raw;
   if (expectedPlan) {
     requireThat(
@@ -130,7 +250,8 @@ export function readJobCompleted(store, jobId, coordinatorKey = null, expectedPl
       body.kind === expectedPlan.kind &&
       body.fencingToken === expectedPlan.fencingToken &&
       body.requestId === expectedPlan.requestId &&
-      body.inputHash === expectedPlan.inputHash,
+      body.inputHash === expectedPlan.inputHash &&
+      body.planHash === planRefHash(expectedPlan),
       "CORRUPT_JOB_RECORD",
       "Completed job record does not match authenticated job plan",
       3
@@ -139,7 +260,8 @@ export function readJobCompleted(store, jobId, coordinatorKey = null, expectedPl
   return body;
 }
 
-export function writeJobCompleted(store, jobId, data, coordinatorKey) {
+export function writeJobCompleted(store, jobId, data, coordinatorKey, expectedLease = null) {
+  assertActiveLease(store, jobId, expectedLease);
   const dir = jobDir(store, jobId);
   mkdir(dir);
   const mac = signJobRecord(coordinatorKey, "job-completed-v1", data);
@@ -150,6 +272,7 @@ export function stateOwnsJob(state, plan) {
   if (!state || !plan) return false;
   if (plan.kind === "release") {
     return state.phase === "FINALIZING" &&
+      state.finalist === plan.finalist &&
       state.releaseJob?.jobId === plan.id &&
       state.releaseJob?.fencingToken === plan.fencingToken;
   }
@@ -158,6 +281,8 @@ export function stateOwnsJob(state, plan) {
   if (plan.kind === "replay") {
     const entry = ticket.replayJobs?.[String(plan.seat)];
     return ticket.status === "VERIFYING" &&
+      ticket.bundle === plan.bundle &&
+      ticket.planEpoch === plan.ticketEpoch &&
       entry?.jobId === plan.id &&
       entry?.fencingToken === plan.fencingToken;
   }
@@ -171,7 +296,7 @@ export function createJobRecord(store, plan, requestId, inputHash, coordinatorKe
   mkdir(path.join(dir, "results"));
   const mac = signJobRecord(coordinatorKey, "job-plan-v1", plan);
   writeJSON(path.join(dir, "plan.json"), { ...plan, mac });
-  const lease = writeJobLease(store, plan.id);
+  const lease = writeJobLease(store, plan.id, makeLease(1));
   writeJSON(requestPointerPath(store, requestId), {
     requestId,
     inputHash,
@@ -181,43 +306,64 @@ export function createJobRecord(store, plan, requestId, inputHash, coordinatorKe
   return { plan, lease };
 }
 
+export function recoverOwnedJobLease(store, jobId) {
+  const lease = readJobLease(store, jobId);
+  if (lease && !ownerHasExited(lease)) {
+    throw new EngineError("BUSY", "Evaluation job is already running", 3);
+  }
+  const childStopped = terminateJobChild(store, jobId);
+  requireThat(childStopped, "BUSY", "Prior evaluation child process is still exiting", 3);
+  return writeJobLease(store, jobId);
+}
+
 export function claimExistingJob(store, state, requestId, inputHash, coordinatorKey) {
   const ptr = readRequestPointer(store, requestId);
   if (!ptr) return null;
-  let plan = null;
-  try {
-    plan = readJobPlan(store, ptr.jobId, coordinatorKey);
-  } catch {
-    plan = null;
-  }
-  if (!plan || !stateOwnsJob(state, plan)) {
-    // Uncommitted orphan job created before state.json committed — clean up safely.
+  requireThat(ptr.requestId === requestId, "CORRUPT_JOB_RECORD", "Request pointer requestId mismatch", 3);
+  const planFile = path.join(jobDir(store, ptr.jobId), "plan.json");
+  if (!exists(planFile)) {
+    // Crash occurred before plan.json was published — positively an uncommitted orphan.
     cleanupJob(store, ptr.jobId, requestId, []);
     return null;
   }
-  requireThat(ptr.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-  const lease = readJobLease(store, ptr.jobId);
-  if (lease && !ownerHasExited(lease)) {
-    throw new EngineError("BUSY", "Evaluation job is already running for this request", 3);
+  // Never swallow MAC/parse failures: preserve corrupted job evidence and fail closed!
+  const plan = readJobPlan(store, ptr.jobId, coordinatorKey);
+  if (!stateOwnsJob(state, plan)) {
+    // Authentic plan never committed to state.json (or already superseded) — clean up orphan safely.
+    cleanupJob(store, ptr.jobId, requestId, []);
+    return null;
   }
-  const nextLease = writeJobLease(store, ptr.jobId);
+  requireThat(
+    ptr.inputHash === inputHash && plan.requestId === requestId && plan.inputHash === inputHash,
+    "CONFLICT",
+    "Request ID reused with different input",
+    3
+  );
+  const nextLease = recoverOwnedJobLease(store, ptr.jobId);
   return { plan, lease: nextLease, recovered: true };
 }
 
-export function checkInFlightRequestReservation(store, state, requestId, inputHash, coordinatorKey = null) {
+export function checkInFlightRequestReservation(store, state, requestId, inputHash, coordinatorKey) {
   const ptr = readRequestPointer(store, requestId);
   if (!ptr) return;
-  let plan = null;
-  try {
-    plan = readJobPlan(store, ptr.jobId, coordinatorKey);
-  } catch {
-    plan = null;
-  }
-  if (!plan || !stateOwnsJob(state, plan)) {
+  requireThat(ptr.requestId === requestId, "CORRUPT_JOB_RECORD", "Request pointer requestId mismatch", 3);
+  const planFile = path.join(jobDir(store, ptr.jobId), "plan.json");
+  if (!exists(planFile)) {
     cleanupJob(store, ptr.jobId, requestId, []);
     return;
   }
-  requireThat(ptr.inputHash === inputHash, "CONFLICT", "Request ID is already reserved by an in-flight job with different input", 3);
+  // Verify MAC & fencing ownership; never delete corrupted evidence.
+  const plan = readJobPlan(store, ptr.jobId, coordinatorKey);
+  if (!stateOwnsJob(state, plan)) {
+    cleanupJob(store, ptr.jobId, requestId, []);
+    return;
+  }
+  requireThat(
+    ptr.inputHash === inputHash && plan.requestId === requestId && plan.inputHash === inputHash,
+    "CONFLICT",
+    "Request ID is already reserved by an in-flight job with different input",
+    3
+  );
   throw new EngineError("BUSY", "Request ID is currently reserved by an in-flight evaluation job", 3);
 }
 
@@ -225,13 +371,37 @@ export function listJobOperations(store, jobId, coordinatorKey = null, expectedP
   const resultsDir = path.join(jobDir(store, jobId), "results");
   if (!exists(resultsDir)) return [];
   const files = sorted(fs.readdirSync(resultsDir).filter(name => /^[a-f0-9]{64}\.json$/.test(name)));
+  const expectedPlanHash = expectedPlan ? planRefHash(expectedPlan) : null;
+  const seenInvocations = new Set();
   return files.map(name => {
+    const fileKey = name.slice(0, 64);
     const file = path.join(resultsDir, name);
-    const raw = read(file);
+    let raw;
+    try {
+      raw = read(file);
+    } catch {
+      throw new EngineError("CORRUPT_JOB_RECORD", "Malformed job operation JSON", 3);
+    }
     const operation = coordinatorKey ? verifyJobRecord(coordinatorKey, "job-op-v1", raw) : raw;
+    requireThat(
+      operation.opKey === fileKey && isHash(operation.invocationId),
+      "CORRUPT_JOB_RECORD",
+      "Job operation filename or invocationId mismatch",
+      3
+    );
+    requireThat(
+      !seenInvocations.has(operation.invocationId),
+      "CORRUPT_JOB_RECORD",
+      "Duplicate job operation invocationId detected",
+      3
+    );
+    seenInvocations.add(operation.invocationId);
     if (expectedPlan) {
+      const expectedOpKey = hash("job-operation", [expectedPlan.contractHash, expectedPlan.id, operation.invocationId]);
       requireThat(
+        operation.opKey === expectedOpKey &&
         operation.jobId === expectedPlan.id &&
+        operation.planHash === expectedPlanHash &&
         operation.request === expectedPlan.requestId &&
         operation.inputHash === expectedPlan.inputHash,
         "CORRUPT_JOB_RECORD",
@@ -277,10 +447,10 @@ export function validateCacheEntries(store, config, cacheEntries, validateReceip
 }
 
 export function cleanupJob(store, jobId, requestId = null, cacheEntries = []) {
+  const dir = assertSafeJobId(store, jobId);
   for (const [file, receipt] of cacheEntries) {
     writeJSON(file, receipt);
   }
-  const dir = jobDir(store, jobId);
   if (exists(dir)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -296,13 +466,16 @@ export function cleanupJob(store, jobId, requestId = null, cacheEntries = []) {
 /**
  * Job-scoped transaction adapter executed OUTSIDE writer.lock.
  * Writes authenticated per-invocation operation markers under transactions/jobs/<jobId>/results/
- * so crashes never double-charge or rerun completed invocations.
+ * bound to invocationId, opKey, planHash, and active lease so crashes or displaced workers
+ * never double-charge, substitute records, or corrupt recovery.
  */
 export class JobExecutor {
-  constructor(store, plan, coordinatorKey) {
+  constructor(store, plan, coordinatorKey, lease = null) {
     this.store = store;
     this.plan = plan;
+    this.planHash = planRefHash(plan);
     this.coordinatorKey = coordinatorKey;
+    this.lease = lease;
     this.resultsDir = path.join(jobDir(store, plan.id), "results");
     mkdir(this.resultsDir);
     this.cache = new Map();
@@ -312,21 +485,27 @@ export class JobExecutor {
   }
 
   run(id, need, ticket, isPrivate, execute) {
+    assertActiveLease(this.store, this.plan.id, this.lease);
     if (isJobCancelled(this.store, this.plan.id)) {
       const result = { error: "INTERRUPTED_OPERATION" };
       const receipt = this.store.receipt(result, isPrivate);
-      return { result, receipt };
+      return { result, receipt, recovered: false };
     }
-    const key = hash("job-operation", [this.plan.contractHash, this.plan.id, id]);
-    const file = path.join(this.resultsDir, `${key}.json`);
+    const opKey = hash("job-operation", [this.plan.contractHash, this.plan.id, id]);
+    const file = path.join(this.resultsDir, `${opKey}.json`);
     const writeSigned = body => {
+      assertActiveLease(this.store, this.plan.id, this.lease);
       const mac = signJobRecord(this.coordinatorKey, "job-op-v1", body);
       writeJSON(file, { ...body, mac });
     };
     const initial = {
+      opKey,
+      invocationId: id,
+      planHash: this.planHash,
       jobId: this.plan.id,
       request: this.plan.requestId,
       inputHash: this.plan.inputHash,
+      leaseNonce: this.lease?.nonce ?? null,
       ticket,
       private: isPrivate,
       need,
@@ -335,16 +514,22 @@ export class JobExecutor {
       started: Date.now(),
     };
     let operation;
+    let recovered = false;
     if (exists(file)) {
       operation = verifyJobRecord(this.coordinatorKey, "job-op-v1", read(file));
       requireThat(
+        operation.opKey === opKey &&
+        operation.invocationId === id &&
         operation.jobId === this.plan.id &&
+        operation.planHash === this.planHash &&
+        operation.request === this.plan.requestId &&
         operation.inputHash === this.plan.inputHash &&
         canonical(operation.need) === canonical(need),
-        "CONFLICT",
-        undefined,
+        "CORRUPT_JOB_RECORD",
+        "Existing job operation record does not match authenticated plan",
         3
       );
+      recovered = true;
       if (!operation.receipt) {
         const result = { error: "INTERRUPTED_OPERATION" };
         operation.actual = need;
@@ -362,10 +547,11 @@ export class JobExecutor {
       };
       writeSigned(operation);
     }
-    this.operations.push(key);
+    this.operations.push(opKey);
     return {
       result: this.store.readReceipt(operation.receipt, isPrivate),
       receipt: operation.receipt,
+      recovered,
     };
   }
 }
@@ -392,5 +578,6 @@ export function fencingTokenFor(jobId, generation, rev) {
 export function writeJobHeartbeat(store, jobId, lease) {
   const file = path.join(jobDir(store, jobId), "lease.json");
   if (!exists(file)) return;
+  assertActiveLease(store, jobId, lease);
   atomicWrite(file, canonical({ ...lease, heartbeatAtMs: Date.now() }));
 }

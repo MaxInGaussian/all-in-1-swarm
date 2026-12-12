@@ -11,7 +11,11 @@ import {
   selectTicket, status, stop, submit, verifyEval, vote,
 } from "../lib/machine.mjs";
 import { candidateLabel, shortCandidateTag } from "../lib/logger.mjs";
-import { jobDir, readRequestPointer, writeJobLease } from "../lib/evaluation-jobs.mjs";
+import { chooseOperators } from "../lib/bandit.mjs";
+import {
+  JobExecutor, assertActiveLease, jobDir, listJobOperations, readJobPlan,
+  readRequestPointer, requestPointerPath, writeJobLease,
+} from "../lib/evaluation-jobs.mjs";
 import { fixture, proposer, reviewer, temp, veto } from "./fixtures.mjs";
 
 const ENGINE_CLI = fileURLToPath(new URL("../bin/all-in-1-swarm-evolve.mjs", import.meta.url));
@@ -403,15 +407,16 @@ test("crash recovery after prepare, mid-Phase B, and after completed.json never 
         const ptr = readRequestPointer(run.store, sub.requestId);
         if (ptr) {
           const resultsDir = path.join(jobDir(run.store, ptr.jobId), "results");
-          if (fs.existsSync(resultsDir) && fs.readdirSync(resultsDir).length >= 3) {
+          const pidFile = path.join(jobDir(run.store, ptr.jobId), "child.pid");
+          if (fs.existsSync(resultsDir) && fs.readdirSync(resultsDir).length >= 3 && fs.existsSync(pidFile)) {
             clearInterval(timer);
             try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
             child.on("close", () => {
               try {
-                // Remove sleep so recovery completes immediately.
-                run.setEvalSleep(null);
+                // Keep sleep active so recovery deterministically kills the orphaned detached child pgid before it can log!
                 const callsBeforeRecovery = run.calls().length;
                 const recovered = submit(openRun(run.options), sub);
+                run.setEvalSleep(null);
                 // Validation was interrupted mid-flight -> marked INTERRUPTED_OPERATION, charged conservatively once!
                 assert.equal(recovered.status, "INCOMPLETE");
                 assert.equal(recovered.reason, "INTERRUPTED_OPERATION");
@@ -757,4 +762,234 @@ test("M8+m1+m3: sustained stagnation preserves rolling 3-ticket fairness, resume
   const usageAfter = run.store.state().usage;
   assert.equal(usageAfter.dispatches - usageBefore.dispatches, 2, "stop during pending on-demand research must charge both proposer and researcher");
   assertBudgetInvariant(run.store);
+});
+
+test("Pass-2 C1+C2+M1+M2+M4: single release job per finalist, traversal/MAC corruption preserves evidence, op filename binding, and stale lease rejection", async t => {
+  // C1: concurrent close-round + resume with different requestIds during FINALIZING must NOT spawn two release evaluations!
+  const run = fixture(t, {
+    evaluationPolicy: POLICY,
+    limits: { rounds: 1 },
+    profile: { slots: 1, batch: 0, islands: 1, minRounds: 1, patience: 1 },
+  });
+  const sel = run.select();
+  run.edit(sel, "score 80\nnote single-release\n");
+  passPanel(run, run.submit(sel));
+  run.setEvalSleep({ purpose: "hidden", ms: 2000 });
+  const cliArgs = ["close-round", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"];
+  const closeReq1 = { ...run.request() };
+  const closeP1 = new Promise(resolve => {
+    const child = spawn(process.execPath, [ENGINE_CLI, ...cliArgs], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.on("data", d => { out += d; });
+    child.on("close", code => resolve({ code, out }));
+    child.stdin.write(JSON.stringify(closeReq1));
+    child.stdin.end();
+  });
+  for (let i = 0; i < 60; i++) {
+    if (run.store.state().phase === "FINALIZING" && run.store.state().releaseJob) break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.equal(run.store.state().phase, "FINALIZING");
+  assert.ok(run.store.state().releaseJob?.jobId);
+  // Concurrent resume with a DIFFERENT requestId must return BUSY instead of spawning a second hidden release!
+  assert.throws(
+    () => resume(openRun(run.options), { ...run.request(), preflight: run.preflight }),
+    { code: "BUSY" }
+  );
+  const done1 = await closeP1;
+  assert.equal(done1.code, 0, done1.out);
+  // A single deterministic release runs 1 hidden call for finalist + 1 for baseline = 2 calls total (not 4).
+  const hiddenCalls = run.calls().filter(c => c.purpose === "hidden");
+  assert.equal(hiddenCalls.length, 2, "strictly one sealed holdout release evaluation (candidate + baseline) must run");
+  assertBudgetInvariant(run.store);
+
+  // C2 + M1 + M2 + M4: pointer traversal, tampered plan MAC preserves evidence, op filename substitution fails, stale lease fails!
+  const run2 = fixture(t, {
+    evaluationPolicy: POLICY,
+    profile: { slots: 1, batch: 0, islands: 1, minRounds: 6, patience: 6 },
+  });
+  // C2: malicious traversal jobId in request pointer fails closed and NEVER deletes outside files.
+  const sentinel = run2.store.file("transactions", "sentinel.txt");
+  fs.writeFileSync(sentinel, "keep-me");
+  const badReqId = "req-traversal-test";
+  fs.mkdirSync(run2.store.file("transactions", "jobs"), { recursive: true });
+  fs.writeFileSync(requestPointerPath(run2.store, badReqId), canonical({
+    requestId: badReqId, inputHash: "a".repeat(64), jobId: "../sentinel.txt", kind: "submit",
+  }));
+  assert.throws(() => stop(run2.store, { requestId: badReqId }), { code: "CORRUPT_JOB_RECORD" });
+  assert.equal(fs.existsSync(sentinel), true, "traversal pointer must never delete files outside jobs/");
+  fs.rmSync(requestPointerPath(run2.store, badReqId), { force: true });
+
+  // M1 + M2 + M4: pause mid-Phase B, then test stale lease, op filename substitution, and tampered plan MAC preservation.
+  const s2 = run2.select();
+  run2.edit(s2, "score 74\nnote audit-pass2\n");
+  run2.setEvalSleep({ purpose: "validation", ms: 3000 });
+  const sub2 = run2.submission(s2, "Audit pass2 job");
+  const child2 = spawn(process.execPath, [ENGINE_CLI, "submit", "--repo", run2.repo, "--state-dir", run2.options.stateDir, "--run", run2.options.run, "--input", "-", "--json"],
+    { stdio: ["pipe", "pipe", "pipe"], detached: true });
+  child2.stdin.write(JSON.stringify(sub2));
+  child2.stdin.end();
+  for (let i = 0; i < 60; i++) {
+    const opsDir = run2.store.state().tickets[s2.ticket.id]?.activeJob
+      ? path.join(jobDir(run2.store, run2.store.state().tickets[s2.ticket.id].activeJob), "results")
+      : null;
+    if (opsDir && fs.existsSync(opsDir) && fs.readdirSync(opsDir).some(f => f.endsWith(".json"))) break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  try { process.kill(-child2.pid, "SIGKILL"); } catch { child2.kill("SIGKILL"); }
+  await new Promise(r => child2.on("close", r));
+  run2.setEvalSleep(null);
+
+  const jobId = run2.store.state().tickets[s2.ticket.id].activeJob;
+  const coordKey = run2.store.inputs().coordinatorKey;
+  const plan = readJobPlan(run2.store, jobId, coordKey);
+  assert.ok(plan);
+
+  // M4: stale lease rejected by JobExecutor.run()
+  const oldLease = { nonce: "0".repeat(32), generation: 0 };
+  const execStale = new JobExecutor(run2.store, plan, coordKey, oldLease);
+  assert.throws(
+    () => execStale.run("1".repeat(64), { evalCalls: 1, activeMs: 1000 }, s2.ticket.id, false, () => ({ result: {}, actual: {} })),
+    { code: "STALE_LEASE" }
+  );
+
+  // M1: copying a valid signed op file to a different <hex64>.json filename fails closed with CORRUPT_JOB_RECORD!
+  const resultsDir = path.join(jobDir(run2.store, jobId), "results");
+  const origOpFile = fs.readdirSync(resultsDir).find(f => f.endsWith(".json"));
+  assert.ok(origOpFile);
+  const fakeOpFile = path.join(resultsDir, `${"f".repeat(64)}.json`);
+  fs.copyFileSync(path.join(resultsDir, origOpFile), fakeOpFile);
+  assert.throws(() => listJobOperations(run2.store, jobId, coordKey, plan), { code: "CORRUPT_JOB_RECORD" });
+  fs.rmSync(fakeOpFile);
+
+  // M2 + C2: tampering plan.json MAC causes Store.mutate() to fail closed AND preserve plan.json!
+  const planFile = path.join(jobDir(run2.store, jobId), "plan.json");
+  const origPlanRaw = fs.readFileSync(planFile, "utf8");
+  const tamperedPlan = { ...JSON.parse(origPlanRaw), mac: "0".repeat(64) };
+  fs.writeFileSync(planFile, canonical(tamperedPlan));
+  assert.throws(() => stop(run2.store, { requestId: sub2.requestId }), { code: "CORRUPT_JOB_RECORD" });
+  assert.equal(fs.existsSync(planFile), true, "corrupted plan.json evidence must be preserved, not deleted");
+  fs.writeFileSync(planFile, origPlanRaw);
+
+  // Recovery completes cleanly (interrupted op -> INCOMPLETE), logs cacheSource="recovered" (m2), and writes live_progress.json (m3)!
+  const recoveredRes = submit(openRun(run2.options), sub2);
+  assert.ok(["INCOMPLETE", "VERIFYING"].includes(recoveredRes.status), `unexpected status ${recoveredRes.status}`);
+  const perfLines = fs.readFileSync(run2.store.file("performance.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  assert.ok(perfLines.some(e => e.cacheSource === "recovered" && e.chargedEvalCalls === 0), "recovered op must log cacheSource=recovered");
+  assert.equal(fs.existsSync(run2.store.file("live_progress.json")), true, "fenced job must write live_progress.json");
+});
+
+test("Pass-2 M5+M7+m1+M3: EVALUATING panel reconciled on resume, legacy failing reflection cache misses cleanly, bandit role cadence survives family filtering, and archive.admitted is ordinal-ordered", async t => {
+  // m1: cross-family pool filtering must NEVER allow 3 consecutive exploits when exploratory arm exists!
+  const arms = [
+    { id: "exp1", role: "reflective_diff", family: "openai", principal: "a", model: "m1", transport: "t", estimateMs: 1000, estimateMoney: 100, maxMs: 5000, maxMoney: 500 },
+    { id: "exp2", role: "reflective_diff", family: "anthropic", principal: "b", model: "m2", transport: "t", estimateMs: 1000, estimateMoney: 100, maxMs: 5000, maxMoney: 500 },
+    { id: "str1", role: "structural_rewrite", family: "openai", principal: "c", model: "m3", transport: "t", estimateMs: 1000, estimateMoney: 100, maxMs: 5000, maxMoney: 500 },
+  ];
+  const dispatches = [
+    { ticket: "T0001", arm: "exp1", ordinal: 1, status: "ok", reward: 100000, ms: 1000, money: 100 },
+    { ticket: "T0002", arm: "exp1", ordinal: 2, status: "ok", reward: 100000, ms: 1000, money: 100 },
+  ];
+  const chosen = chooseOperators({
+    arms,
+    historicalArms: arms,
+    dispatches,
+    tickets: { T0001: { round: 0 }, T0002: { round: 1 } },
+    rounds: [{ material: false }, { material: false }],
+    ordinal: 3,
+    round: 2,
+    profile: { discount: 900000, ucb: 1000000, latencyPenalty: 0, costPenalty: 0, latencyScaleMs: 60000, moneyScale: 100000,
+      rolePriors: { reflective_diff: 500000, structural_rewrite: 500000, pareto_explore: 500000, combine: 500000, research: 500000 },
+      research: false, combineCooldown: 99 },
+    pair: null,
+    affordable: () => true,
+    version: 2,
+    roleCadence: true,
+  });
+  assert.equal(chosen.arm.role, "structural_rewrite", "roleCadence must select exploratory arm even when family filter narrowed to exploit-only family");
+
+  // M5: resume() advancing readyEpoch while ticket is EVALUATING reconciles stale panel before VERIFYING!
+  const run = fixture(t, {
+    evaluationPolicy: POLICY,
+    arms: [proposer("reflective_diff", "openai")],
+    reviewers: [
+      reviewer("anthropic", 10, false, "rev-old"),
+      reviewer("google", 10, false, "rev-new"),
+    ],
+    profile: { slots: 1, batch: 0, islands: 1, minRounds: 6, patience: 6 },
+  });
+  const sel = run.select();
+  run.edit(sel, "score 78\nnote resume-reconcile\n");
+  run.setEvalSleep({ purpose: "validation", ms: 2000 });
+  const sub = run.submission(sel, "Resume panel reconcile test");
+  const child = spawn(process.execPath, [ENGINE_CLI, "submit", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"],
+    { stdio: ["pipe", "pipe", "pipe"] });
+  let out = "";
+  child.stdout.on("data", d => { out += d; });
+  child.stdin.write(JSON.stringify(sub));
+  child.stdin.end();
+  for (let i = 0; i < 60; i++) {
+    if (run.store.state().tickets[sel.ticket.id]?.status === "EVALUATING") break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  // Advance readyEpoch replacing rev-old with rev-fresh (2 distinct external families -> Tier B)!
+  const newPreflight = {
+    ...run.preflight,
+    reviewers: [
+      reviewer("google", 10, false, "rev-new"),
+      reviewer("mistral", 10, false, "rev-fresh"),
+    ],
+  };
+  resume(openRun(run.options), { ...run.request(), preflight: newPreflight });
+  const code = await new Promise(r => child.on("close", r));
+  assert.equal(code, 0, out);
+  const finalTicket = run.store.state().tickets[sel.ticket.id];
+  assert.equal(finalTicket.status, "VERIFYING");
+  assert.equal(finalTicket.planEpoch, run.store.state().readyEpoch, "EVALUATING ticket must reconcile panel to latest readyEpoch");
+  assert.deepEqual(finalTicket.panel, ["rev-fresh", "rev-new"]);
+
+  // M7: historical cache file pointing to authentic matching-plan correct=false receipt is treated as cache miss!
+  const runM7 = fixture(t, {
+    evaluationPolicy: POLICY,
+    profile: { slots: 1, batch: 0, islands: 1, minRounds: 4, patience: 4 },
+  });
+  const sM7 = runM7.select();
+  runM7.edit(sM7, "score 70\nnote m7-test\n");
+  const rM7 = runM7.submit(sM7);
+  assert.equal(rM7.status, "VERIFYING");
+  // Find the reflection cache file and overwrite its pointer with an authentic matching-plan correct=false receipt!
+  const txDir = runM7.store.file("transactions");
+  const cacheFile = fs.readdirSync(txDir).find(f => /^cache-[a-f0-9]{64}\.json$/.test(f));
+  assert.ok(cacheFile);
+  const planKey = cacheFile.slice(6, 70);
+  const failingReceipt = runM7.store.receipt({
+    plan: planKey,
+    results: [{ correct: false, checks: { ok: false }, vector: {} }],
+  });
+  fs.writeFileSync(path.join(txDir, cacheFile), canonical(failingReceipt));
+  // Next round reusing same plan key must treat authentic failing cache entry as a miss (NOT throw REFLECTION_RECEIPT_MISMATCH)!
+  passPanel(runM7, rM7);
+  runM7.close();
+  const sM7b = runM7.select();
+  runM7.edit(sM7b, "score 76\nnote m7-test-2\n");
+  const rM7b = runM7.submit(sM7b);
+  assert.equal(rM7b.status, "VERIFYING");
+
+  // M3: archive.admitted stays in deterministic ticket-ordinal order even if ticket 2 votes PASS before ticket 1!
+  const runM3 = fixture(t, {
+    evaluationPolicy: POLICY,
+    profile: { slots: 2, batch: 0, islands: 1, minRounds: 4, patience: 4 },
+  });
+  const batch = selectBatch(runM3.store, { ...runM3.request(), maxSlots: 2 });
+  assert.equal(batch.selected.length, 2);
+  runM3.edit(batch.selected[0], "score 73\nnote ord-1\n");
+  runM3.edit(batch.selected[1], "score 79\nnote ord-2\n");
+  const subA = runM3.submit(batch.selected[0]);
+  const subB = runM3.submit(batch.selected[1]);
+  // Vote PASS on ticket 2 FIRST, then ticket 1!
+  passPanel(runM3, subB);
+  passPanel(runM3, subA);
+  const stM3 = runM3.store.state();
+  const admittedNonBase = stM3.archive.admitted.filter(id => id !== stM3.archive.baseline);
+  assert.deepEqual(admittedNonBase, [subA.artifact, subB.artifact], "archive.admitted must preserve ticket ordinal order");
 });

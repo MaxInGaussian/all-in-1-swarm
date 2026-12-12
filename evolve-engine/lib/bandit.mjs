@@ -93,10 +93,21 @@ export function chooseOperators({ arms, historicalArms, dispatches, tickets, rou
     const isExploit = role => role === "reflective_diff";
     if (recentTwo.every(isExploit)) {
       const exploratory = allowed.filter(arm => isExplore(arm.role));
-      if (exploratory.length) ordinaryPool = exploratory;
+      if (exploratory.length) {
+        ordinaryPool = exploratory;
+      } else {
+        // Never allow family-diversity filtering to force a 3rd consecutive exploit when exploratory arms exist.
+        const anyExploratory = ordinary.filter(arm => isExplore(arm.role));
+        if (anyExploratory.length) ordinaryPool = anyExploratory;
+      }
     } else if (recentTwo.every(isExplore)) {
       const reflective = allowed.filter(arm => isExploit(arm.role));
-      if (reflective.length) ordinaryPool = reflective;
+      if (reflective.length) {
+        ordinaryPool = reflective;
+      } else {
+        const anyReflective = ordinary.filter(arm => isExploit(arm.role));
+        if (anyReflective.length) ordinaryPool = anyReflective;
+      }
     }
   }
   const lastMerge = dispatches.findLast(d => armMap.get(d.arm)?.role === "combine");

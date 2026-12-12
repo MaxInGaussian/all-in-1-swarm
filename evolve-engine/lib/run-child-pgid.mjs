@@ -1,5 +1,16 @@
 import fs from "node:fs";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+
+function processStart(pid) {
+  try {
+    return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 const spec = JSON.parse(fs.readFileSync(0, "utf8"));
 const {
@@ -14,6 +25,7 @@ let overBuffer = false;
 let timedOut = false;
 let cancelled = false;
 let killing = false;
+let hardTimer = null;
 
 const child = spawn(executable, argv, {
   cwd,
@@ -24,7 +36,15 @@ const child = spawn(executable, argv, {
 
 if (pidFile && child.pid) {
   try {
-    fs.writeFileSync(pidFile, JSON.stringify({ pid: child.pid, pgid: child.pid }), { mode: 0o600 });
+    const start = processStart(child.pid);
+    const tmp = `${pidFile}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({
+      pid: child.pid,
+      pgid: child.pid,
+      start,
+      createdAtMs: Date.now(),
+    }), { mode: 0o600 });
+    fs.renameSync(tmp, pidFile);
   } catch {
     // best-effort pid tracking
   }
@@ -38,14 +58,14 @@ function killTree() {
   } catch {
     try { child.kill("SIGTERM"); } catch { /* ignore */ }
   }
-  const hard = setTimeout(() => {
+  // Keep SIGKILL timer ref'd until child closes so surviving grandchildren cannot escape if pipes close early.
+  hardTimer = setTimeout(() => {
     try {
       process.kill(-child.pid, "SIGKILL");
     } catch {
       try { child.kill("SIGKILL"); } catch { /* ignore */ }
     }
   }, 150);
-  hard.unref();
 }
 
 child.stdout.on("data", chunk => {
@@ -85,9 +105,17 @@ const poller = cancelFile ? setInterval(() => {
 }, 50) : null;
 if (poller) poller.unref();
 
-child.on("error", err => {
+function cleanupTimers() {
   clearTimeout(timer);
+  if (hardTimer) {
+    clearTimeout(hardTimer);
+    hardTimer = null;
+  }
   if (poller) clearInterval(poller);
+}
+
+child.on("error", err => {
+  cleanupTimers();
   if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
   process.stdout.write(JSON.stringify({
     errorCode: err.code || "SPAWN_ERROR",
@@ -100,8 +128,11 @@ child.on("error", err => {
 });
 
 child.on("close", (status, signal) => {
-  clearTimeout(timer);
-  if (poller) clearInterval(poller);
+  cleanupTimers();
+  if (killing && child.pid) {
+    // Reap any surviving descendants still in the detached process group.
+    try { process.kill(-child.pid, "SIGKILL"); } catch { /* ignore */ }
+  }
   if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
   const errorCode = cancelled ? "ECANCELLED" : timedOut ? "ETIMEDOUT" : overBuffer ? "ENOBUFS" : null;
   process.stdout.write(JSON.stringify({

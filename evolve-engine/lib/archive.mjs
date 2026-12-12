@@ -113,6 +113,15 @@ export function admit(archive, history, config, candidate) {
   requireThat(isAdmittable(candidate, config), "NON_ADMITTABLE_CANDIDATE", undefined, 3);
   if (!archive.admitted.includes(candidate.artifact)) {
     archive.admitted.push(candidate.artifact);
+    // Keep non-baseline admissions in deterministic ticket-ordinal order regardless of verifier completion order.
+    const rest = archive.admitted.filter(id => id !== archive.baseline).sort((a, b) => {
+      const ca = history[a];
+      const cb = history[b];
+      return (ca?.round ?? 0) - (cb?.round ?? 0) ||
+        compare(ca?.ticket ?? "", cb?.ticket ?? "") ||
+        compare(a, b);
+    });
+    archive.admitted = [archive.baseline, ...rest];
     archive.islands[candidate.island].residents.push(candidate.artifact);
   }
   return rebuild(archive, history, config);

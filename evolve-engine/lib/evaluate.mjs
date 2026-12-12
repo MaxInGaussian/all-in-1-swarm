@@ -74,14 +74,22 @@ export function isCacheableReflection(config, receipt) {
   return true;
 }
 
-export function readReflectionReceipt(store, config, key, receiptId) {
+export function readReflectionReceipt(store, config, key, receiptId, { allowMissOnUncacheable = false } = {}) {
   const receipt = store.readReceipt(receiptId);
   requireThat(
-    receipt.plan === key && isCacheableReflection(config, receipt),
+    receipt.plan === key,
     "REFLECTION_RECEIPT_MISMATCH",
-    "Reflection receipt does not match requested evaluation plan or failed schema/invariant validation",
+    "Reflection receipt does not match requested evaluation plan",
     4
   );
+  if (!isCacheableReflection(config, receipt)) {
+    if (allowMissOnUncacheable) return null;
+    throw new EngineError(
+      "REFLECTION_RECEIPT_MISMATCH",
+      "Reflection receipt failed schema/invariant validation",
+      4
+    );
+  }
   return { ...receipt, receipt: receiptId };
 }
 
@@ -402,10 +410,12 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
       }
       if (reusable && fs.existsSync(cache)) {
         const id = parseJSON(fs.readFileSync(cache));
-        const verified = readReflectionReceipt(store, config, key, id);
-        privateCache.set(key, verified);
-        emitPerf(id, true, "cache_file", 0, 0);
-        return verified;
+        const verified = readReflectionReceipt(store, config, key, id, { allowMissOnUncacheable: true });
+        if (verified) {
+          privateCache.set(key, verified);
+          emitPerf(id, true, "cache_file", 0, 0);
+          return verified;
+        }
       }
       if (reusable && reuseFromEval) {
         const prior = findParentReflectionReceipt(store, config, key, reuseFromEval);
@@ -420,7 +430,7 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
       if (privateCache.has(id)) return privateCache.get(id);
       const need = { evalCalls: 1, activeMs: runner.timeoutMs };
       let processMs = 0;
-      const { result, receipt } = tx.run(id, need, ticket, isPrivate, () => {
+      const { result, receipt, recovered = false } = tx.run(id, need, ticket, isPrivate, () => {
         const start = performance.now();
         const output = runProcess(store, config, inputs, runner, {
           ...descriptor,
@@ -437,7 +447,11 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
       const observation = { ...result, receipt };
       if (cacheable) privateCache.set(key, observation);
       privateCache.set(id, observation);
-      emitPerf(receipt, false, "fresh", processMs, 1);
+      if (recovered) {
+        emitPerf(receipt, true, "recovered", 0, 0);
+      } else {
+        emitPerf(receipt, false, "fresh", processMs, 1);
+      }
       return observation;
     },
   };
