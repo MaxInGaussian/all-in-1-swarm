@@ -232,9 +232,14 @@ function evaluationPolicy(value, evaluationConfig) {
     promotion: member(["coord-gain", "gain-or-rescue"]),
     publicGeneration: member(["independent-v1", "shared-prefix-v1"]),
   }, "INVALID_EVALUATION_POLICY");
-  if (value.reflectionSeed === "case-set" || value.publicGeneration === "shared-prefix-v1") {
+  if (
+    value.reflectionSeed === "case-set" ||
+    value.parentReuse === "exact-plan" ||
+    value.promotion === "gain-or-rescue" ||
+    value.publicGeneration === "shared-prefix-v1"
+  ) {
     requireThat(evaluationConfig.tier === "deterministic", "INVALID_EVALUATION_POLICY",
-      "Stable case-set seeds and shared-prefix generation require deterministic tier");
+      "Opt-in case-set seeds, exact-plan parent reuse, rescue promotion, and shared-prefix generation require deterministic tier");
   }
 }
 

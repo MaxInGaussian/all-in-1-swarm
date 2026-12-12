@@ -328,12 +328,12 @@ test("three concurrent slow evaluator jobs overlap outside writer.lock (< 3.5s v
   }
   assert.ok(elapsed < 4500, `Expected 3×2s overlapping jobs to finish well under 6s serial floor, took ${elapsed}ms`);
 
-  // Verify writer.lock never holds the 2000ms evaluation subprocess (P95 << 2000ms; < 500ms even under heavy parallel load).
+  // Verify writer.lock never holds the 2000ms evaluation subprocess (P95 << 2000ms).
   const perfLines = fs.readFileSync(run.store.file("performance.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
   const lockHolds = perfLines.filter(e => Number.isSafeInteger(e.lockHeldMs)).map(e => e.lockHeldMs).sort((a, b) => a - b);
   assert.ok(lockHolds.length >= 6);
   const p95 = lockHolds[Math.min(lockHolds.length - 1, Math.floor(lockHolds.length * 0.95))];
-  assert.ok(p95 < 500, `writer.lock P95 was ${p95}ms, expected < 500ms`);
+  assert.ok(p95 < 250, `writer.lock P95 was ${p95}ms, expected < 250ms`);
 
   // Verify immutable displaySeq labels did not shift across out-of-order submissions.
   const committedState = run.store.state();
@@ -544,4 +544,217 @@ test("single-proposer slots=1 role cadence and researchMode=on-demand work witho
   // In the first 3 ordinary tickets, cadence guarantees at least one exploration AND at least one reflective_diff!
   assert.ok(pickedRoles.slice(0, 3).some(r => r === "structural_rewrite" || r === "pareto_explore"));
   assert.ok(pickedRoles.slice(0, 3).includes("reflective_diff"), `expected reflective_diff in first 3 roles, got ${pickedRoles}`);
+});
+
+test("C1+M5: small edit with preNovelty close matches serializes cleanly and failing reflection never poisons cache", t => {
+  const run = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, structMin: 999999 } });
+  // Small 1-line edit: preNovelty produces non-empty close[] with BigInt distance + Set shingles -> MUST NOT crash with INVALID_CANONICAL_VALUE!
+  const s0 = run.select();
+  run.edit(s0, "score 35\nnote stable\n");
+  const r0 = run.submit(s0);
+  assert.equal(r0.status, "VERIFYING");
+  passPanel(run, r0);
+  run.close();
+
+  // Failing reflection (correct: false) MUST NOT be published to reflection cache and MUST NOT cause REFLECTION_RECEIPT_MISMATCH!
+  const s1 = run.select();
+  run.edit(s1, "score 40\nminibatch-fail\n");
+  const r1 = run.submit(s1);
+  assert.equal(r1.status, "REJECTED");
+  assert.equal(r1.reason, "MINIBATCH_INCORRECT");
+  run.close();
+
+  // Next submission still succeeds cleanly without cache poisoning.
+  const s2 = run.select();
+  run.edit(s2, "score 55\nnote clean\n");
+  const r2 = run.submit(s2);
+  assert.equal(r2.status, "VERIFYING");
+  assertBudgetInvariant(run.store);
+});
+
+test("C2+M7: stop() terminates running child subprocess tree promptly and repeated stop/resume during in-flight replay preserves budget invariants", async t => {
+  const run = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0 } });
+  // Test M7: stop() kills a 8000ms sleeping child subprocess tree within < 1.5s!
+  const s0 = run.select();
+  run.edit(s0, "score 62\nnote kill-tree\n");
+  run.setEvalSleep({ purpose: "validation", ms: 8000 });
+  const sub = run.submission(s0, "Long validation");
+  const cliSubmit = ["submit", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"];
+  const proc = runCliAsync(cliSubmit, sub);
+  for (let i = 0; i < 60; i++) {
+    if (run.store.state().tickets[s0.ticket.id]?.status === "EVALUATING") break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  const stopStart = Date.now();
+  stop(run.store, run.request());
+  const res = await proc;
+  const killElapsed = Date.now() - stopStart;
+  assert.notEqual(res.code, 0);
+  assert.ok(killElapsed < 2500, `Expected stop() to terminate running evaluator subprocess promptly, took ${killElapsed}ms`);
+  assertBudgetInvariant(run.store);
+
+  // Resume, advance to VERIFYING, then stop+resume during an in-flight replay (C2)!
+  run.setEvalSleep(null);
+  resume(run.store, { ...run.request(), preflight: run.preflight });
+  run.close();
+
+  const s1 = run.select();
+  run.edit(s1, "score 66\nnote replay-stop\n");
+  const tk = run.submit(s1);
+  assert.equal(tk.status, "VERIFYING");
+
+  run.setEvalSleep({ purpose: "replay", ms: 5000 });
+  const cliReplay = ["verify-eval", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"];
+  const req0 = { ...run.request(), ticket: tk.ticket, bundle: tk.bundle, planEpoch: tk.planEpoch, seat: 0 };
+  const repProc = runCliAsync(cliReplay, req0);
+  for (let i = 0; i < 60; i++) {
+    if (run.store.state().tickets[tk.ticket]?.replayJobs?.["0"]) break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  stop(run.store, run.request());
+  assertBudgetInvariant(run.store);
+  await repProc;
+  resume(run.store, { ...run.request(), preflight: run.preflight });
+  assertBudgetInvariant(run.store);
+});
+
+test("C3+M6: shared-prefix-v1 requires valid evidence_digest and non-deterministic tiers reject opt-in policy flags", t => {
+  for (const field of [
+    { reflectionSeed: "case-set", parentReuse: "cache-only", promotion: "coord-gain", publicGeneration: "independent-v1" },
+    { reflectionSeed: "round", parentReuse: "exact-plan", promotion: "coord-gain", publicGeneration: "independent-v1" },
+    { reflectionSeed: "round", parentReuse: "cache-only", promotion: "gain-or-rescue", publicGeneration: "independent-v1" },
+    { reflectionSeed: "round", parentReuse: "cache-only", promotion: "coord-gain", publicGeneration: "shared-prefix-v1" },
+  ]) {
+    const noisy = fixture(t, { tier: "noisy-statistical", evaluationPolicy: { version: 1, ...field }, start: false });
+    assert.throws(() => init(noisy.options, noisy.input), { code: "INVALID_EVALUATION_POLICY" });
+  }
+
+  // Missing evidence_digest on validation under shared-prefix-v1 MUST fail closed with INVALID_EVALUATOR_OUTPUT!
+  const root = temp(t);
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(repo);
+  fs.writeFileSync(path.join(repo, "alpha.txt"), "score 20\n");
+  fs.writeFileSync(path.join(repo, "beta.txt"), "quality 20\n");
+  const script = path.join(root, "no_digest.mjs");
+  const launcher = path.join(root, "runner");
+  fs.writeFileSync(script, `
+import fs from "node:fs";
+const req = JSON.parse(fs.readFileSync(0, "utf8"));
+process.stdout.write(JSON.stringify({ boundary: req.boundary, result: {
+  combined_score: 50, correct: true, checks: { schema: true }, metrics: { quality: 50 },
+  instance_scores: Object.fromEntries(req.cases.map(id => [id, 50])), asi_trace: [],
+}}));
+`);
+  fs.writeFileSync(launcher, `#!/bin/sh\nexec '${process.execPath}' "$@"\n`, { mode: 0o700 });
+  const asset = sha256(fs.readFileSync(script));
+  const runner = { argv: [launcher, script], executableHash: sha256(fs.readFileSync(launcher)),
+    assets: [asset], boundary: "isolated:no-digest", timeoutMs: 10000, maxOutputBytes: 65536, maxMemoryBytes: null };
+  const baseFix = fixture(t, { start: false });
+  const cfg = structuredClone(baseFix.input);
+  cfg.config.inventory = ["alpha.txt", "beta.txt"];
+  cfg.config.evaluation.runner = runner;
+  cfg.config.evaluation.verifierRunner = runner;
+  cfg.config.evaluationPolicy = POLICY;
+  cfg.inputs.assets = { [asset]: script };
+  assert.throws(() => init({ repo, stateDir: path.join(root, "state"), run: "no-dig" }, cfg), { code: "INVALID_EVALUATOR_OUTPUT" });
+});
+
+test("M1+M2+M4: orphan job pointer cleans up, in-flight requestId blocks concurrent mutate, and tampered completed.json fails closed", async t => {
+  const run = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0 } });
+  const s0 = run.select();
+  run.edit(s0, "score 65\nnote m2-test\n");
+  run.setEvalSleep({ purpose: "validation", ms: 2000 });
+  const sub = run.submission(s0, "In-flight request reservation test");
+  const cliArgs = ["submit", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"];
+  const proc = runCliAsync(cliArgs, sub);
+  for (let i = 0; i < 60; i++) {
+    if (run.store.state().tickets[s0.ticket.id]?.status === "EVALUATING") break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  // M2: reusing the in-flight submit's requestId on a DIFFERENT mutation (stop) MUST fail with CONFLICT!
+  assert.throws(() => stop(run.store, { requestId: sub.requestId }), { code: "CONFLICT" });
+  const res = await proc;
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.json.status, "VERIFYING");
+
+  // M4: tampered completed.json fails closed with CORRUPT_JOB_RECORD!
+  passPanel(run, res.json);
+  run.close();
+  const s1 = run.select();
+  run.edit(s1, "score 72\nnote tamper-completed\n");
+  run.setEvalSleep({ purpose: "validation", ms: 3000 });
+  const sub1 = run.submission(s1, "Tamper test");
+  const child = spawn(process.execPath, [ENGINE_CLI, ...cliArgs], { stdio: ["pipe", "pipe", "pipe"], detached: true });
+  child.stdin.write(JSON.stringify(sub1));
+  child.stdin.end();
+  for (let i = 0; i < 60; i++) {
+    if (run.store.state().tickets[s1.ticket.id]?.status === "EVALUATING") break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+  await new Promise(r => child.on("close", r));
+  run.setEvalSleep(null);
+  const ptr = readRequestPointer(run.store, sub1.requestId);
+  assert.ok(ptr);
+  fs.writeFileSync(path.join(jobDir(run.store, ptr.jobId), "completed.json"), canonical({
+    version: 1, jobId: ptr.jobId, kind: "submit", mac: "0".repeat(64),
+  }));
+  assert.throws(() => submit(openRun(run.options), sub1), { code: "CORRUPT_JOB_RECORD" });
+});
+
+test("M8+m1+m3: sustained stagnation preserves rolling 3-ticket fairness, resumed labels never shift, and on-demand research stop charges proposer", t => {
+  const roles = ["reflective_diff", "structural_rewrite", "pareto_explore"];
+  const arms = [
+    ...roles.map(role => proposer(role, "openai", { principal: "codex-worker", model: "gpt-6.3-astra", transport: "codex-bridge" })),
+    proposer("research", "antigravity", { principal: "web-researcher", model: "gemini-4-hydrogen-medium", transport: "native" }),
+  ];
+  const run = fixture(t, {
+    arms,
+    evaluationPolicy: POLICY,
+    profile: { slots: 1, batch: 0, islands: 1, minRounds: 10, patience: 10, stagnationExploitRounds: 2, research: true, researchMode: "on-demand" },
+  });
+  // R0: material gain -> incumbent at 75.
+  const r0 = run.select();
+  run.edit(r0, "score 75\nnote r0\n");
+  passPanel(run, run.submit(r0));
+  run.close();
+
+  // R1..R5: 5 nonmaterial rounds (guard-fail). Under sustained stagnation, MUST NOT emit 3 consecutive reflective_diff exploits!
+  const stagnatedRoles = [];
+  for (let i = 1; i <= 5; i++) {
+    const sel = run.select();
+    stagnatedRoles.push(sel.brief.arm.role);
+    run.edit(sel, `score ${40 + i}\nguard-fail\n`);
+    run.submit(sel);
+    run.close();
+  }
+  for (let i = 0; i + 2 < stagnatedRoles.length; i++) {
+    const window = stagnatedRoles.slice(i, i + 3);
+    assert.ok(window.some(r => r !== "reflective_diff"), `Sustained stagnation starved exploration in window ${window}`);
+  }
+
+  // m1: historical candidates without displaySeq retain their labels C1, C2 after a new candidate gets displaySeq!
+  const st = run.store.state();
+  const baseId = st.archive.baseline;
+  const nonBase = Object.values(st.history).filter(h => h.artifact !== baseId);
+  assert.ok(nonBase.length >= 2);
+  const legacyState = structuredClone(st);
+  delete legacyState.nextCandidateSeq;
+  for (const rec of Object.values(legacyState.history)) delete rec.displaySeq;
+  const origTag0 = shortCandidateTag(legacyState, nonBase[0].artifact);
+  const origTag1 = shortCandidateTag(legacyState, nonBase[1].artifact);
+  // Add a newly imported candidate with displaySeq allocated past existing indices.
+  legacyState.history["e".repeat(64)] = { artifact: "e".repeat(64), displaySeq: nonBase.length + 1 };
+  assert.equal(shortCandidateTag(legacyState, nonBase[0].artifact), origTag0);
+  assert.equal(shortCandidateTag(legacyState, nonBase[1].artifact), origTag1);
+  assert.equal(shortCandidateTag(legacyState, "e".repeat(64)), `C${nonBase.length + 1}`);
+
+  // m3: stop() during pending ON-DEMAND research charges BOTH proposer and on-demand research!
+  const selOnDemand = run.select();
+  const usageBefore = run.store.state().usage;
+  requestResearch(run.store, { ...run.request(), ticket: selOnDemand.ticket.id, query: "mid-task lookup" });
+  stop(run.store, run.request());
+  const usageAfter = run.store.state().usage;
+  assert.equal(usageAfter.dispatches - usageBefore.dispatches, 2, "stop during pending on-demand research must charge both proposer and researcher");
+  assertBudgetInvariant(run.store);
 });

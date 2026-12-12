@@ -58,22 +58,27 @@ export function candidateIndices(state) {
   const map = new Map();
   const baseline = state?.archive?.baseline;
   if (baseline) map.set(baseline, 0);
-  let maxSeq = 0;
+  const used = new Set([0]);
   for (const [id, rec] of Object.entries(state?.history ?? {})) {
     if (Number.isSafeInteger(rec?.displaySeq) && rec.displaySeq > 0) {
       map.set(id, rec.displaySeq);
-      if (rec.displaySeq > maxSeq) maxSeq = rec.displaySeq;
+      used.add(rec.displaySeq);
     }
   }
   const ordered = Object.values(state?.tickets ?? {}).sort((a, b) => a.ordinal - b.ordinal);
-  let next = maxSeq + 1;
+  let next = 1;
+  const alloc = () => {
+    while (used.has(next)) next++;
+    used.add(next);
+    return next++;
+  };
   for (const ticket of ordered) {
     if (ticket.artifact && !map.has(ticket.artifact)) {
-      map.set(ticket.artifact, next++);
+      map.set(ticket.artifact, alloc());
     }
   }
   for (const id of Object.keys(state?.history ?? {}).sort(compare)) {
-    if (!map.has(id)) map.set(id, next++);
+    if (!map.has(id)) map.set(id, alloc());
   }
   return map;
 }

@@ -2,9 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 import {
-  Decimal, EngineError, canonical, compare, divide, hash, isHash, isId, isRecord, normalize, owns,
+  Decimal, EngineError, MILLION, canonical, compare, divide, hash, isHash, isId, isRecord, normalize, owns,
   parseJSON, record, requireThat, sha256, shape,
 } from "./canonical.mjs";
 import { assertRunnerBoundary, combinedId, publicGenerationFamily, statistical } from "./contract.mjs";
@@ -12,6 +13,8 @@ import { anchorVector, postNovelty } from "./novelty.mjs";
 import { artifactHash, capture, entriesByPath, localPath, materialize, snapshotHash } from "./snapshot.mjs";
 import { optionalFiles } from "./scope.mjs";
 import { logPerformance } from "./logger.mjs";
+
+const CHILD_PGID_WRAPPER = fileURLToPath(new URL("./run-child-pgid.mjs", import.meta.url));
 
 export function signTest(differences, minimum, alpha) {
   const count = differences.length;
@@ -50,40 +53,46 @@ export function reflectionPlan(config, round, cases) {
   return { cases, seed };
 }
 
+export function isCacheableReflection(config, receipt) {
+  if (!isRecord(receipt) || receipt.error || !Array.isArray(receipt.results) || receipt.results.length !== 1) {
+    return false;
+  }
+  const observation = receipt.results[0];
+  if (!isRecord(observation) || observation.correct !== true) return false;
+  const rules = config.evaluation.invariants;
+  if (!isRecord(observation.checks) || Object.keys(observation.checks).length !== rules.length ||
+      !rules.every(({ id }) => observation.checks[id] === true)) {
+    return false;
+  }
+  if (!isRecord(observation.vector)) return false;
+  const cId = combinedId(config);
+  if (!Number.isSafeInteger(observation.vector[cId])) return false;
+  const validIds = new Set(config.evaluation.coords.map(c => c.id));
+  for (const [k, v] of Object.entries(observation.vector)) {
+    if (!validIds.has(k) || !Number.isSafeInteger(v) || v < 0 || v > MILLION) return false;
+  }
+  return true;
+}
+
 export function readReflectionReceipt(store, config, key, receiptId) {
   const receipt = store.readReceipt(receiptId);
   requireThat(
-    receipt.plan === key &&
-    !receipt.error &&
-    Array.isArray(receipt.results) &&
-    receipt.results.length === 1,
+    receipt.plan === key && isCacheableReflection(config, receipt),
     "REFLECTION_RECEIPT_MISMATCH",
-    "Reflection receipt does not match requested evaluation plan",
-    4
-  );
-  const observation = receipt.results[0];
-  const cId = combinedId(config);
-  const checksOk = isRecord(observation?.checks) &&
-    config.evaluation.invariants.every(({ id }) => observation.checks[id] === true);
-  requireThat(
-    isRecord(observation) &&
-    observation.correct === true &&
-    checksOk &&
-    isRecord(observation.vector) &&
-    Number.isSafeInteger(observation.vector[cId]),
-    "REFLECTION_RECEIPT_MISMATCH",
-    "Reflection receipt observation failed schema or invariant validation",
+    "Reflection receipt does not match requested evaluation plan or failed schema/invariant validation",
     4
   );
   return { ...receipt, receipt: receiptId };
 }
 
 function findParentReflectionReceipt(store, config, key, parentEval) {
-  if (!parentEval || config.evaluationPolicy?.parentReuse !== "exact-plan") return null;
+  if (!parentEval || config.evaluation.tier !== "deterministic" || config.evaluationPolicy?.parentReuse !== "exact-plan") {
+    return null;
+  }
   const aggregate = store.readReceipt(parentEval);
   for (const rid of aggregate.receipts ?? []) {
     const candidateReceipt = store.readReceipt(rid);
-    if (candidateReceipt.plan === key && !candidateReceipt.error) {
+    if (candidateReceipt.plan === key && isCacheableReflection(config, candidateReceipt)) {
       return readReflectionReceipt(store, config, key, rid);
     }
   }
@@ -187,6 +196,10 @@ export function observations(config, output, purpose, cases) {
   if (owns(output, "evidence_digest") && output.evidence_digest !== null) {
     requireThat(isHash(output.evidence_digest), "INVALID_EVALUATOR_OUTPUT", "Invalid evidence_digest");
   }
+  if (allowEvidenceDigest && (purpose === "validation" || purpose === "replay") && output.correct === true) {
+    requireThat(isHash(output.evidence_digest), "INVALID_EVALUATOR_OUTPUT",
+      "shared-prefix-v1 validation/replay passing output requires a valid 64-hex evidence_digest");
+  }
   rawNumber(output.combined_score);
   const checks = output.checks ?? {};
   const rules = config.evaluation.invariants;
@@ -258,11 +271,50 @@ function runProcess(store, config, inputs, runner, invocation) {
       ...(sharedGen ? { publicGeneration: "shared-prefix-v1", generationFamily: publicGenerationFamily(config) } : {}),
       rubric: panel ? { ...inputs.rubric, judges: config.evaluation.rubric.judges,
         items: config.evaluation.rubric.items, textHash: config.evaluation.rubric.textHash } : null };
-    const child = spawnSync(executable, argv, { cwd: workspaces[0], input: canonical(request),
-      env: { PATH: "/usr/bin:/bin", LANG: "C", TZ: "UTC", TMPDIR: temporary },
-      maxBuffer: runner.maxOutputBytes, timeout: runner.timeoutMs, killSignal: "SIGKILL" });
+    const env = { PATH: "/usr/bin:/bin", LANG: "C", TZ: "UTC", TMPDIR: temporary };
+    let child;
+    if (invocation.cancelFile) {
+      const wrapped = spawnSync(process.execPath, [CHILD_PGID_WRAPPER], {
+        input: JSON.stringify({
+          executable,
+          argv,
+          cwd: workspaces[0],
+          env,
+          input: canonical(request),
+          maxBuffer: runner.maxOutputBytes,
+          timeoutMs: runner.timeoutMs,
+          cancelFile: invocation.cancelFile,
+          pidFile: invocation.pidFile ?? null,
+        }),
+        maxBuffer: Math.max(runner.maxOutputBytes * 2 + 131072, 1024 * 1024),
+        timeout: runner.timeoutMs + 5000,
+        killSignal: "SIGKILL",
+      });
+      if (wrapped.error || wrapped.status !== 0) {
+        child = {
+          error: wrapped.error ?? { code: "SPAWN_WRAPPER_FAILED" },
+          status: wrapped.status,
+          signal: wrapped.signal,
+          stdout: Buffer.alloc(0),
+          stderr: wrapped.stderr ?? Buffer.alloc(0),
+        };
+      } else {
+        const meta = JSON.parse(wrapped.stdout.toString("utf8"));
+        child = {
+          error: meta.errorCode ? { code: meta.errorCode } : null,
+          status: meta.status,
+          signal: meta.signal,
+          stdout: Buffer.from(meta.stdoutB64 || "", "base64"),
+          stderr: Buffer.from(meta.stderrB64 || "", "base64"),
+        };
+      }
+    } else {
+      child = spawnSync(executable, argv, { cwd: workspaces[0], input: canonical(request),
+        env, maxBuffer: runner.maxOutputBytes, timeout: runner.timeoutMs, killSignal: "SIGKILL" });
+    }
     if (child.error || child.status !== 0) {
-      const code = child.error?.code === "ETIMEDOUT" ? "EVALUATOR_TIMEOUT" :
+      const code = child.error?.code === "ECANCELLED" ? "INTERRUPTED_OPERATION" :
+        child.error?.code === "ETIMEDOUT" ? "EVALUATOR_TIMEOUT" :
         child.error?.code === "ENOBUFS" ? "EVALUATOR_OUTPUT_LIMIT" : "EVALUATOR_PROCESS_FAILURE";
       if (config.version === 2 && purpose !== "hidden") {
         const stderrSnippet = redactStderr(child.stderr, 2048);
@@ -370,15 +422,20 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
       let processMs = 0;
       const { result, receipt } = tx.run(id, need, ticket, isPrivate, () => {
         const start = performance.now();
-        const output = runProcess(store, config, inputs, runner, { ...descriptor, invocationId: id });
+        const output = runProcess(store, config, inputs, runner, {
+          ...descriptor,
+          invocationId: id,
+          ...(tx.cancelFile ? { cancelFile: tx.cancelFile, pidFile: tx.pidFile ?? null } : {}),
+        });
         processMs = Math.max(0, Math.ceil(performance.now() - start));
         return { result: { ...output, plan: key }, actual: { evalCalls: 1,
           activeMs: Math.min(runner.timeoutMs, processMs) } };
       });
-      // Publish reusable cache entries only after the request state commits.
-      if (reusable && !result.error) tx.cache?.set(cache, receipt);
+      // Publish reusable cache entries only when reflection succeeded and passed all invariants.
+      const cacheable = reusable && isCacheableReflection(config, result);
+      if (cacheable) tx.cache?.set(cache, receipt);
       const observation = { ...result, receipt };
-      if (reusable && !result.error) privateCache.set(key, observation);
+      if (cacheable) privateCache.set(key, observation);
       privateCache.set(id, observation);
       emitPerf(receipt, false, "fresh", processMs, 1);
       return observation;
@@ -600,7 +657,8 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
   const improved = Object.entries(observation.vector).some(([id, score]) =>
     owns(previous.vector, id) && score - previous.vector[id] >= config.profile.coordGain);
   const probe = small || ticket.ordinal % 4 === 0;
-  const rescue = config.evaluationPolicy?.promotion === "gain-or-rescue" && observation.correct && !improved;
+  const rescue = e.tier === "deterministic" && config.evaluationPolicy?.promotion === "gain-or-rescue" &&
+    observation.correct && !improved;
   stages.minibatch.improved = improved;
   stages.minibatch.rescued = rescue;
   if (!improved && !probe && !rescue) return fail("MINIBATCH_NO_GAIN", fields);
@@ -699,9 +757,7 @@ export function verifyEvaluation(ctx, candidate, bundle, planEpoch, seat) {
     const valReceipt = valReceiptId ? ctx.store.readReceipt(valReceiptId) : null;
     const expectedDigest = valReceipt?.results?.[0]?.evidenceDigest ?? null;
     const observedDigest = observed?.evidenceDigest ?? null;
-    if (expectedDigest !== null || observedDigest !== null) {
-      evidenceOk = expectedDigest !== null && observedDigest === expectedDigest;
-    }
+    evidenceOk = isHash(expectedDigest) && isHash(observedDigest) && observedDigest === expectedDigest;
   }
   const passed = Boolean(observed && floorsPass(observed, config) && evidenceOk && (deterministic
     ? canonical(observed.vector) === canonical(expected.vector) && canonical(observed.checks) === canonical(expected.checks)

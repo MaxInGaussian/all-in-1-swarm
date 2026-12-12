@@ -313,6 +313,28 @@ export class Store {
         requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
         return this.json(cached.resultHash);
       }
+      const reqPtrFile = this.file("transactions", "jobs", `req-${hash("job-request", requestId)}.json`);
+      if (exists(reqPtrFile)) {
+        const ptr = read(reqPtrFile);
+        const planFile = this.file("transactions", "jobs", ptr.jobId, "plan.json");
+        let owned = false;
+        if (exists(planFile)) {
+          const p = read(planFile);
+          if (p.kind === "release") {
+            owned = state.phase === "FINALIZING" && state.releaseJob?.jobId === p.id;
+          } else {
+            const tk = state.tickets?.[p.ticketId];
+            owned = p.kind === "replay"
+              ? tk?.status === "VERIFYING" && tk?.replayJobs?.[String(p.seat)]?.jobId === p.id
+              : tk?.status === "EVALUATING" && tk?.activeJob === p.id;
+          }
+        }
+        if (owned) {
+          requireThat(ptr.inputHash === inputHash, "CONFLICT", "Request ID reused with different input while job is in flight", 3);
+          throw new EngineError("BUSY", "Request ID is currently reserved by an in-flight evaluation job", 3);
+        }
+        fs.rmSync(reqPtrFile, { force: true });
+      }
       const transaction = new Transaction(this, state, requestId, inputHash);
       transaction.reconcile();
       const response = transition(config, state, transaction);
