@@ -975,7 +975,7 @@ test("Pass-2 M5+M7+m1+M3: EVALUATING panel reconciled on resume, legacy failing 
   const rM7b = runM7.submit(sM7b);
   assert.equal(rM7b.status, "VERIFYING");
 
-  // M3: archive.admitted stays in deterministic ticket-ordinal order even if ticket 2 votes PASS before ticket 1!
+  // M3+M2: archive.admitted stays in deterministic numeric ticket-ordinal order even if ticket 2 votes PASS before ticket 1!
   const runM3 = fixture(t, {
     evaluationPolicy: POLICY,
     profile: { slots: 2, batch: 0, islands: 1, minRounds: 4, patience: 4 },
@@ -991,5 +991,122 @@ test("Pass-2 M5+M7+m1+M3: EVALUATING panel reconciled on resume, legacy failing 
   passPanel(runM3, subA);
   const stM3 = runM3.store.state();
   const admittedNonBase = stM3.archive.admitted.filter(id => id !== stM3.archive.baseline);
-  assert.deepEqual(admittedNonBase, [subA.artifact, subB.artifact], "archive.admitted must preserve ticket ordinal order");
+  assert.deepEqual(admittedNonBase, [subA.artifact, subB.artifact], "archive.admitted must preserve numeric ticket ordinal order");
+});
+
+test("Pass-3 C1+M1+M4+M5+m1: missing results fails closed, actual detached child pgid dies on recovery, missing plan preserves evidence, and forceExploit respects cadence", async t => {
+  // m1: forceExploit=true + roleCadence=true after 2 consecutive exploits MUST yield to exploratory arm!
+  const arms = [
+    { id: "exp1", role: "reflective_diff", family: "openai", principal: "a", model: "m1", transport: "t", estimateMs: 1000, estimateMoney: 100, maxMs: 5000, maxMoney: 500 },
+    { id: "exp2", role: "reflective_diff", family: "anthropic", principal: "b", model: "m2", transport: "t", estimateMs: 1000, estimateMoney: 100, maxMs: 5000, maxMoney: 500 },
+    { id: "str1", role: "structural_rewrite", family: "openai", principal: "c", model: "m3", transport: "t", estimateMs: 1000, estimateMoney: 100, maxMs: 5000, maxMoney: 500 },
+  ];
+  const dispatches = [
+    { ticket: "T0001", arm: "exp1", ordinal: 1, status: "ok", reward: 100000, ms: 1000, money: 100 },
+    { ticket: "T0002", arm: "exp1", ordinal: 2, status: "ok", reward: 100000, ms: 1000, money: 100 },
+  ];
+  const cadenceChoice = chooseOperators({
+    arms, historicalArms: arms, dispatches,
+    tickets: { T0001: { round: 0 }, T0002: { round: 1 } },
+    rounds: [{ material: false }, { material: false }],
+    ordinal: 3, round: 2,
+    profile: { discount: 900000, ucb: 1000000, latencyPenalty: 0, costPenalty: 0, latencyScaleMs: 60000, moneyScale: 100000,
+      rolePriors: { reflective_diff: 500000, structural_rewrite: 500000, pareto_explore: 500000, combine: 500000, research: 500000 },
+      research: false, combineCooldown: 99 },
+    pair: null, affordable: () => true, version: 2, forceExploit: true, roleCadence: true,
+  });
+  assert.equal(cadenceChoice.arm.role, "structural_rewrite", "forceExploit must not override roleCadence after 2 consecutive exploits");
+
+  // M1: actual detached child pgid recorded in child.pid MUST be terminated (ESRCH) on stop/recovery!
+  const run = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1 } });
+  const s1 = run.select();
+  run.edit(s1, "score 74\nnote pgid-kill-verify\n");
+  run.setEvalSleep({ purpose: "validation", ms: 8000 });
+  const sub1 = run.submission(s1, "PGID kill check");
+  const child = spawn(process.execPath, [ENGINE_CLI, "submit", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"],
+    { stdio: ["pipe", "pipe", "pipe"], detached: true });
+  child.stdin.write(JSON.stringify(sub1));
+  child.stdin.end();
+  let childPidInfo = null;
+  let jobId1 = null;
+  for (let i = 0; i < 80; i++) {
+    const jid = run.store.state().tickets[s1.ticket.id]?.activeJob;
+    if (jid) {
+      const pidPath = path.join(jobDir(run.store, jid), "child.pid");
+      if (fs.existsSync(pidPath)) {
+        const parsed = JSON.parse(fs.readFileSync(pidPath, "utf8"));
+        // Verify validation op is the active sleeping child (results has >= 3 ops).
+        const rDir = path.join(jobDir(run.store, jid), "results");
+        if (fs.existsSync(rDir) && fs.readdirSync(rDir).length >= 3 && parsed?.pid) {
+          childPidInfo = parsed;
+          jobId1 = jid;
+          break;
+        }
+      }
+    }
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.ok(childPidInfo?.pid, "child.pid must be recorded with detached pid");
+  assert.match(String(childPidInfo.start), /^(?:ps|proc):/, "child.pid must use shared processStart() identity format");
+  // Kill ONLY the CLI wrapper process so the detached evaluator child remains alive as an orphan!
+  try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+  await new Promise(r => child.on("close", r));
+  // Verify the detached evaluator child is STILL alive before recovery!
+  let aliveBefore = true;
+  try { process.kill(childPidInfo.pid, 0); } catch { aliveBefore = false; }
+  assert.equal(aliveBefore, true, "detached evaluator child should still be alive before recovery");
+  // Now recover via submit(): recoverOwnedJobLease MUST kill the orphaned child pgid!
+  const recovered = submit(openRun(run.options), sub1);
+  assert.equal(recovered.status, "INCOMPLETE");
+  let aliveAfter = true;
+  try { process.kill(childPidInfo.pid, 0); } catch { aliveAfter = false; }
+  assert.equal(aliveAfter, false, "recoverOwnedJobLease must actually terminate orphaned child pgid");
+  run.setEvalSleep(null);
+
+  // C1 + M4: deleting results/ on a completed job fails closed (never settles zero charges), and missing plan.json preserves evidence!
+  const run2 = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1 } });
+  const s2 = run2.select();
+  run2.edit(s2, "score 75\nnote missing-results\n");
+  run2.setEvalSleep({ purpose: "validation", ms: 3000 });
+  const sub2 = run2.submission(s2, "Missing results test");
+  const child2 = spawn(process.execPath, [ENGINE_CLI, "submit", "--repo", run2.repo, "--state-dir", run2.options.stateDir, "--run", run2.options.run, "--input", "-", "--json"],
+    { stdio: ["pipe", "pipe", "pipe"], detached: true });
+  child2.stdin.write(JSON.stringify(sub2));
+  child2.stdin.end();
+  for (let i = 0; i < 60; i++) {
+    const jid = run2.store.state().tickets[s2.ticket.id]?.activeJob;
+    if (jid && fs.existsSync(path.join(jobDir(run2.store, jid), "results")) &&
+        fs.readdirSync(path.join(jobDir(run2.store, jid), "results")).length >= 2) break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  try { process.kill(-child2.pid, "SIGKILL"); } catch { child2.kill("SIGKILL"); }
+  await new Promise(r => child2.on("close", r));
+  run2.setEvalSleep(null);
+  const jid2 = run2.store.state().tickets[s2.ticket.id].activeJob;
+  const planFile2 = path.join(jobDir(run2.store, jid2), "plan.json");
+  const origPlan2 = fs.readFileSync(planFile2, "utf8");
+  // M4: removing plan.json for a state-referenced job MUST throw CORRUPT_JOB_RECORD and preserve the job directory!
+  fs.rmSync(planFile2);
+  assert.throws(() => submit(openRun(run2.options), sub2), { code: "CORRUPT_JOB_RECORD" });
+  assert.equal(fs.existsSync(jobDir(run2.store, jid2)), true, "missing plan.json for referenced job must preserve job dir");
+  fs.writeFileSync(planFile2, origPlan2);
+  // C1: synthesize an authentic completed.json with operations manifest, then delete results/ -> commit MUST throw CORRUPT_JOB_RECORD!
+  const coordKey2 = run2.store.inputs().coordinatorKey;
+  const plan2 = readJobPlan(run2.store, jid2, coordKey2);
+  const ops2 = listJobOperations(run2.store, jid2, coordKey2, plan2);
+  assert.ok(ops2.length >= 1);
+  // Write a valid completed.json via a real recovery? Better: test totalJobActuals directly with deleted results/!
+  const resDir2 = path.join(jobDir(run2.store, jid2), "results");
+  const backupOps = fs.readdirSync(resDir2).map(f => [f, fs.readFileSync(path.join(resDir2, f))]);
+  fs.rmSync(resDir2, { recursive: true, force: true });
+  const { totalJobActuals } = await import("../lib/evaluation-jobs.mjs");
+  assert.throws(
+    () => totalJobActuals(run2.store, jid2, coordKey2, plan2, {
+      operations: ops2.map(o => o.operation.opKey),
+      actualTotal: { evalCalls: ops2.length, dispatches: 0, activeMs: 1, money: 0 },
+    }),
+    { code: "CORRUPT_JOB_RECORD" }
+  );
+  fs.mkdirSync(resDir2, { recursive: true });
+  for (const [f, buf] of backupOps) fs.writeFileSync(path.join(resDir2, f), buf);
 });

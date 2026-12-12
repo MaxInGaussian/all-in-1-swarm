@@ -1,16 +1,6 @@
 import fs from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
-
-function processStart(pid) {
-  try {
-    return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim() || null;
-  } catch {
-    return null;
-  }
-}
+import { spawn } from "node:child_process";
+import { processStart } from "./store.mjs";
 
 const spec = JSON.parse(fs.readFileSync(0, "utf8"));
 const {

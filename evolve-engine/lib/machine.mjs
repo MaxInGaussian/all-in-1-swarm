@@ -906,14 +906,23 @@ function ensureRoundSnapshot(config, state) {
   return state.roundSnapshot;
 }
 
-function hasLiveEarlierOrdinalJob(store, state, plan) {
-  if (plan.kind !== "submit" && plan.kind !== "retry-eval") return false;
-  return Object.values(state.tickets).some(t => {
-    if (t.round !== plan.round || t.ordinal >= plan.ticketOrdinal) return false;
-    if (t.status !== "EVALUATING" || !t.activeJob) return false;
-    const lease = readJobLease(store, t.activeJob);
-    return Boolean(lease && !ownerHasExited(lease));
-  });
+function earlierPendingOrdinalState(store, state, plan) {
+  if (plan.kind !== "submit" && plan.kind !== "retry-eval") return { blocked: false, live: false };
+  let blocked = false;
+  let live = false;
+  for (const t of Object.values(state.tickets)) {
+    if (t.round !== plan.round || t.ordinal >= plan.ticketOrdinal) continue;
+    if (t.status === "SELECTED") {
+      blocked = true;
+    } else if (t.status === "EVALUATING") {
+      blocked = true;
+      if (t.activeJob) {
+        const lease = readJobLease(store, t.activeJob);
+        if (lease && !ownerHasExited(lease)) live = true;
+      }
+    }
+  }
+  return { blocked, live };
 }
 
 function candidateGuard(store, config, state, ticket, workspace) {
@@ -1073,6 +1082,7 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
       plan.retrySlot ?? "",
       onEvalProgress
     );
+    const manifest = executor.operationManifest();
     completed = {
       version: 1,
       jobId: plan.id,
@@ -1081,6 +1091,8 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
       requestId: plan.requestId,
       inputHash: plan.inputHash,
       planHash: planRefHash(plan),
+      operations: manifest.operations,
+      actualTotal: manifest.total,
       evaluation,
       asi,
       stages,
@@ -1112,17 +1124,24 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
         "Evaluation job fencing token is stale or cancelled",
         3
       );
-      if (freshConfig.profile.slots > 1 && hasLiveEarlierOrdinalJob(store, state, plan) && Date.now() < ordinalDeadline) {
-        return { retry: true };
+      if (freshConfig.profile.slots > 1) {
+        const pending = earlierPendingOrdinalState(store, state, plan);
+        if (pending.blocked) {
+          if (pending.live && Date.now() < ordinalDeadline) {
+            return { retry: true };
+          }
+          // Never silently commit out of order if an earlier ticket is still pending/crashed!
+          throw new EngineError("ORDINAL_WAIT_TIMEOUT", "Earlier-ordinal ticket in round has not finished evaluation", 3);
+        }
       }
-      const verifiedCompleted = readJobCompleted(store, plan.id, coordinatorKey, plan);
+      const verifiedCompleted = readJobCompleted(store, plan.id, coordinatorKey, plan, lease);
       requireThat(verifiedCompleted !== null, "CORRUPT_JOB_RECORD", "Missing completed job record at commit", 3);
       const verifiedCacheEntries = validateCacheEntries(
         store, freshConfig, verifiedCompleted.cacheEntries ?? [], readReflectionReceipt
       );
       const tx = new Transaction(store, state, reqId, inputHash);
       tx.reconcile();
-      const actuals = totalJobActuals(store, plan.id, coordinatorKey, plan);
+      const actuals = totalJobActuals(store, plan.id, coordinatorKey, plan, verifiedCompleted);
       tx.charge(actuals.total);
       if (actuals.observedUtcMs > 0) {
         state.clock.observedUtcMs = Math.max(state.clock.observedUtcMs, actuals.observedUtcMs);
@@ -1130,6 +1149,20 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
       release(tx, ticket, publicNeed(freshConfig));
       ticket.activeJob = null;
       ticket.fencingToken = null;
+      // Deterministic ordinal duplicate arbitration: if an earlier-ordinal ticket claimed this artifact while we ran, reject as EXACT_DUPLICATE.
+      if (ticket.duplicateSupersededBy || candidate.ticket !== ticket.id) {
+        delete ticket.duplicateSupersededBy;
+        const dupOut = finish(freshConfig, state, tx, ticket, "REJECTED", "EXACT_DUPLICATE", null);
+        logEvent(store, freshConfig, state, {
+          event: "candidate_evaluated", ticketObj: ticket, artifact: candidate.artifact, status: dupOut.status, reason: dupOut.reason,
+        });
+        state.requests[reqId] = { inputHash, resultHash: store.putJSON(dupOut) };
+        state.rev++;
+        writeJSON(store.file("state.json"), state);
+        tx.clean();
+        cleanupJob(store, plan.id, reqId, []);
+        return { retry: false, response: dupOut };
+      }
       const parent = primaryOf(state, ticket);
       const inspection = store.json(plan.inspectionHash);
       const extraOut = plan.kind === "retry-eval" ? { evalRetries: ticket.evalRetries } : {};
@@ -1229,7 +1262,23 @@ function submitFenced(store, input) {
     }
     const { candidate, inspection, start, units, reason } = guarded;
     const prior = state.history[candidate.artifact];
-    if (reason || prior) {
+    const priorTicket = prior ? state.tickets[prior.ticket] : null;
+    // Deterministic ordinal duplicate ownership: if a higher-ordinal ticket in the same round entered EVALUATING first,
+    // transfer ownership to this earlier-ordinal ticket and mark the higher-ordinal ticket superseded.
+    const supersedeHigherOrdinal = Boolean(
+      !reason && prior && priorTicket &&
+      priorTicket.round === ticket.round &&
+      priorTicket.ordinal > ticket.ordinal &&
+      priorTicket.status === "EVALUATING"
+    );
+    if (supersedeHigherOrdinal) {
+      if (priorTicket.activeJob) {
+        markJobCancelled(store, priorTicket.activeJob, "ORDINAL_DUPLICATE_SUPERSEDED");
+      }
+      priorTicket.duplicateSupersededBy = ticket.id;
+      candidate.displaySeq = prior.displaySeq;
+    }
+    if (reason || (prior && !supersedeHigherOrdinal)) {
       if (!prior) {
         assignDisplaySeq(config, state, candidate);
         state.history[candidate.artifact] = candidate;
@@ -1702,6 +1751,7 @@ function verifyEvalFenced(store, input) {
     const executor = new JobExecutor(store, plan, coordinatorKey, lease);
     const context = evaluationContext(store, config, inputs, executor, plan.ticketId, { jobId: plan.id, seat: plan.seat });
     const response = verifyEvaluation(context, plan.candidate, plan.bundle, plan.ticketEpoch, plan.seat);
+    const manifest = executor.operationManifest();
     completed = {
       version: 1,
       jobId: plan.id,
@@ -1710,6 +1760,8 @@ function verifyEvalFenced(store, input) {
       requestId: plan.requestId,
       inputHash: plan.inputHash,
       planHash: planRefHash(plan),
+      operations: manifest.operations,
+      actualTotal: manifest.total,
       response,
     };
     writeJobCompleted(store, plan.id, completed, coordinatorKey, lease);
@@ -1737,11 +1789,11 @@ function verifyEvalFenced(store, input) {
       "Replay job fencing token is stale, vetoed, or cancelled",
       3
     );
-    const verifiedCompleted = readJobCompleted(store, plan.id, coordinatorKey, plan);
+    const verifiedCompleted = readJobCompleted(store, plan.id, coordinatorKey, plan, lease);
     requireThat(verifiedCompleted !== null, "CORRUPT_JOB_RECORD", "Missing completed replay record", 3);
     const tx = new Transaction(store, state, reqId, inputHash);
     tx.reconcile();
-    const actuals = totalJobActuals(store, plan.id, coordinatorKey, plan);
+    const actuals = totalJobActuals(store, plan.id, coordinatorKey, plan, verifiedCompleted);
     tx.charge(actuals.total);
     if (actuals.observedUtcMs > 0) {
       state.clock.observedUtcMs = Math.max(state.clock.observedUtcMs, actuals.observedUtcMs);
@@ -1981,7 +2033,7 @@ export function vote(store, input) {
     }
     const prevFront = [...state.archive.front];
     const prevProg = progress(state.archive, state.history, config);
-    admit(state.archive, state.history, config, candidate);
+    admit(state.archive, state.history, config, candidate, state.tickets);
     const parent = primaryOf(state, ticket);
     const scoreSummary = buildScoreSummary(config, state, candidate, parent);
     const pareto = paretoSnapshot(config, state, prevFront, prevProg.hv);
@@ -2152,6 +2204,7 @@ function completeReleaseFenced(store, originalId) {
     const executor = new JobExecutor(store, plan, coordinatorKey, lease);
     const context = evaluationContext(store, config, inputs, executor, plan.candidate.ticket, { jobId: plan.id });
     const result = evaluateRelease(context, plan.candidate, plan.baseline);
+    const manifest = executor.operationManifest();
     completed = {
       version: 1,
       jobId: plan.id,
@@ -2160,6 +2213,8 @@ function completeReleaseFenced(store, originalId) {
       requestId: plan.requestId,
       inputHash: plan.inputHash,
       planHash: planRefHash(plan),
+      operations: manifest.operations,
+      actualTotal: manifest.total,
       result,
     };
     writeJobCompleted(store, plan.id, completed, coordinatorKey, lease);
@@ -2181,11 +2236,11 @@ function completeReleaseFenced(store, originalId) {
       "Release job fencing token is stale",
       3
     );
-    const verifiedCompleted = readJobCompleted(store, plan.id, coordinatorKey, plan);
+    const verifiedCompleted = readJobCompleted(store, plan.id, coordinatorKey, plan, lease);
     requireThat(verifiedCompleted !== null, "CORRUPT_JOB_RECORD", "Missing completed release record", 3);
     const tx = new Transaction(store, state, reqId, inputHash);
     tx.reconcile();
-    const actuals = totalJobActuals(store, plan.id, coordinatorKey, plan);
+    const actuals = totalJobActuals(store, plan.id, coordinatorKey, plan, verifiedCompleted);
     tx.charge(actuals.total);
     if (actuals.observedUtcMs > 0) {
       state.clock.observedUtcMs = Math.max(state.clock.observedUtcMs, actuals.observedUtcMs);

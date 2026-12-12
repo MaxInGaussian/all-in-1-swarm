@@ -7,7 +7,7 @@ import {
   EngineError, canonical, hash, isHash, isRecord, parseJSON, requireThat, sorted,
 } from "./canonical.mjs";
 import { budgetAdd, zeroBudget } from "./contract.mjs";
-import { atomicWrite, ownerHasExited, processStart, syncDir, writeJSON } from "./store.mjs";
+import { atomicWrite, ownerHasExited, processStart, syncDir, withLock, writeJSON } from "./store.mjs";
 
 const exists = file => fs.existsSync(file);
 const read = file => parseJSON(fs.readFileSync(file));
@@ -60,6 +60,10 @@ export function jobCancelPath(store, jobId) {
 
 export function jobChildPidPath(store, jobId) {
   return path.join(jobDir(store, jobId), "child.pid");
+}
+
+export function jobLeaseLockPath(store, jobId) {
+  return path.join(jobDir(store, jobId), "lease.lock");
 }
 
 export function planRefHash(plan) {
@@ -119,19 +123,25 @@ export function readJobLease(store, jobId) {
   }
 }
 
-export function writeJobLease(store, jobId, lease = null) {
+function withJobLeaseLock(store, jobId, fn) {
   const dir = jobDir(store, jobId);
   mkdir(dir);
-  let nextGen = 1;
-  try {
-    const prev = readJobLease(store, jobId);
-    if (prev && Number.isSafeInteger(prev.generation)) nextGen = prev.generation + 1;
-  } catch {
-    nextGen = 1;
-  }
-  const next = lease ?? makeLease(nextGen);
-  writeJSON(path.join(dir, "lease.json"), next);
-  return next;
+  return withLock(jobLeaseLockPath(store, jobId), fn, { waitMs: 3000 });
+}
+
+export function writeJobLease(store, jobId, lease = null) {
+  return withJobLeaseLock(store, jobId, () => {
+    let nextGen = 1;
+    try {
+      const prev = readJobLease(store, jobId);
+      if (prev && Number.isSafeInteger(prev.generation)) nextGen = prev.generation + 1;
+    } catch {
+      nextGen = 1;
+    }
+    const next = lease ?? makeLease(nextGen);
+    writeJSON(path.join(jobDir(store, jobId), "lease.json"), next);
+    return next;
+  });
 }
 
 export function assertActiveLease(store, jobId, expectedLease) {
@@ -161,6 +171,7 @@ function pgidAlive(pgid) {
 function pgidMembersMatch(info) {
   if (!Number.isSafeInteger(info?.pgid) || info.pgid <= 0) return false;
   if (Number.isSafeInteger(info.pid) && info.start) {
+    // Both run-child-pgid.mjs and store.mjs use the identical processStart() identity helper.
     const cur = processStart(info.pid);
     if (cur !== null) return cur === info.start;
   }
@@ -234,7 +245,7 @@ export function markJobCancelled(store, jobId, reason = "USER_STOP") {
   return true;
 }
 
-export function readJobCompleted(store, jobId, coordinatorKey = null, expectedPlan = null) {
+export function readJobCompleted(store, jobId, coordinatorKey = null, expectedPlan = null, expectedLease = null) {
   const file = path.join(jobDir(store, jobId), "completed.json");
   if (!exists(file)) return null;
   let raw;
@@ -251,9 +262,25 @@ export function readJobCompleted(store, jobId, coordinatorKey = null, expectedPl
       body.fencingToken === expectedPlan.fencingToken &&
       body.requestId === expectedPlan.requestId &&
       body.inputHash === expectedPlan.inputHash &&
-      body.planHash === planRefHash(expectedPlan),
+      body.planHash === planRefHash(expectedPlan) &&
+      Array.isArray(body.operations) &&
+      body.operations.every(isHash) &&
+      isRecord(body.actualTotal) &&
+      Number.isSafeInteger(body.leaseGeneration) &&
+      body.leaseGeneration >= 1 &&
+      typeof body.leaseNonce === "string" &&
+      body.leaseNonce.length >= 16,
       "CORRUPT_JOB_RECORD",
-      "Completed job record does not match authenticated job plan",
+      "Completed job record does not match authenticated job plan or op manifest",
+      3
+    );
+  }
+  if (expectedLease) {
+    requireThat(
+      body.leaseGeneration <= expectedLease.generation &&
+      (body.leaseGeneration < expectedLease.generation || body.leaseNonce === expectedLease.nonce),
+      "STALE_LEASE",
+      "Completed job record belongs to an invalid or future lease",
       3
     );
   }
@@ -261,11 +288,29 @@ export function readJobCompleted(store, jobId, coordinatorKey = null, expectedPl
 }
 
 export function writeJobCompleted(store, jobId, data, coordinatorKey, expectedLease = null) {
-  assertActiveLease(store, jobId, expectedLease);
-  const dir = jobDir(store, jobId);
-  mkdir(dir);
-  const mac = signJobRecord(coordinatorKey, "job-completed-v1", data);
-  writeJSON(path.join(dir, "completed.json"), { ...data, mac });
+  return withJobLeaseLock(store, jobId, () => {
+    assertActiveLease(store, jobId, expectedLease);
+    const payload = {
+      ...data,
+      leaseGeneration: expectedLease?.generation ?? 1,
+      leaseNonce: expectedLease?.nonce ?? nonce(),
+    };
+    const mac = signJobRecord(coordinatorKey, "job-completed-v1", payload);
+    writeJSON(path.join(jobDir(store, jobId), "completed.json"), { ...payload, mac });
+    return payload;
+  });
+}
+
+export function stateReferencesJobId(state, jobId) {
+  if (!state || !isHash(jobId)) return false;
+  if (state.releaseJob?.jobId === jobId) return true;
+  for (const ticket of Object.values(state.tickets ?? {})) {
+    if (ticket?.activeJob === jobId) return true;
+    for (const entry of Object.values(ticket?.replayJobs ?? {})) {
+      if (entry?.jobId === jobId) return true;
+    }
+  }
+  return false;
 }
 
 export function stateOwnsJob(state, plan) {
@@ -307,29 +352,55 @@ export function createJobRecord(store, plan, requestId, inputHash, coordinatorKe
 }
 
 export function recoverOwnedJobLease(store, jobId) {
-  const lease = readJobLease(store, jobId);
-  if (lease && !ownerHasExited(lease)) {
-    throw new EngineError("BUSY", "Evaluation job is already running", 3);
-  }
-  const childStopped = terminateJobChild(store, jobId);
-  requireThat(childStopped, "BUSY", "Prior evaluation child process is still exiting", 3);
-  return writeJobLease(store, jobId);
+  return withJobLeaseLock(store, jobId, () => {
+    const lease = readJobLease(store, jobId);
+    if (lease && !ownerHasExited(lease)) {
+      throw new EngineError("BUSY", "Evaluation job is already running", 3);
+    }
+    const childStopped = terminateJobChild(store, jobId);
+    requireThat(childStopped, "BUSY", "Prior evaluation child process is still exiting", 3);
+    const nextGen = (lease && Number.isSafeInteger(lease.generation)) ? lease.generation + 1 : 1;
+    const next = makeLease(nextGen);
+    writeJSON(path.join(jobDir(store, jobId), "lease.json"), next);
+    return next;
+  });
+}
+
+function hasJobArtifacts(store, jobId) {
+  const dir = jobDir(store, jobId);
+  if (exists(path.join(dir, "completed.json"))) return true;
+  const resultsDir = path.join(dir, "results");
+  if (exists(resultsDir) && fs.readdirSync(resultsDir).some(name => name.endsWith(".json"))) return true;
+  return false;
 }
 
 export function claimExistingJob(store, state, requestId, inputHash, coordinatorKey) {
   const ptr = readRequestPointer(store, requestId);
   if (!ptr) return null;
   requireThat(ptr.requestId === requestId, "CORRUPT_JOB_RECORD", "Request pointer requestId mismatch", 3);
-  const planFile = path.join(jobDir(store, ptr.jobId), "plan.json");
+  const dir = assertSafeJobId(store, ptr.jobId);
+  const planFile = path.join(dir, "plan.json");
   if (!exists(planFile)) {
-    // Crash occurred before plan.json was published — positively an uncommitted orphan.
+    // Never delete if state references this jobId or partial execution artifacts exist — preserve corruption evidence!
+    requireThat(
+      !stateReferencesJobId(state, ptr.jobId) && !hasJobArtifacts(store, ptr.jobId),
+      "CORRUPT_JOB_RECORD",
+      "Missing plan.json for referenced or populated job directory",
+      3
+    );
     cleanupJob(store, ptr.jobId, requestId, []);
     return null;
   }
   // Never swallow MAC/parse failures: preserve corrupted job evidence and fail closed!
   const plan = readJobPlan(store, ptr.jobId, coordinatorKey);
+  requireThat(plan.id === ptr.jobId, "CORRUPT_JOB_RECORD", "Job plan id does not match pointer jobId", 3);
   if (!stateOwnsJob(state, plan)) {
-    // Authentic plan never committed to state.json (or already superseded) — clean up orphan safely.
+    requireThat(
+      !stateReferencesJobId(state, ptr.jobId),
+      "CORRUPT_JOB_RECORD",
+      "State references jobId whose authenticated plan does not match ownership",
+      3
+    );
     cleanupJob(store, ptr.jobId, requestId, []);
     return null;
   }
@@ -347,14 +418,27 @@ export function checkInFlightRequestReservation(store, state, requestId, inputHa
   const ptr = readRequestPointer(store, requestId);
   if (!ptr) return;
   requireThat(ptr.requestId === requestId, "CORRUPT_JOB_RECORD", "Request pointer requestId mismatch", 3);
-  const planFile = path.join(jobDir(store, ptr.jobId), "plan.json");
+  const dir = assertSafeJobId(store, ptr.jobId);
+  const planFile = path.join(dir, "plan.json");
   if (!exists(planFile)) {
+    requireThat(
+      !stateReferencesJobId(state, ptr.jobId) && !hasJobArtifacts(store, ptr.jobId),
+      "CORRUPT_JOB_RECORD",
+      "Missing plan.json for referenced or populated job directory",
+      3
+    );
     cleanupJob(store, ptr.jobId, requestId, []);
     return;
   }
-  // Verify MAC & fencing ownership; never delete corrupted evidence.
   const plan = readJobPlan(store, ptr.jobId, coordinatorKey);
+  requireThat(plan.id === ptr.jobId, "CORRUPT_JOB_RECORD", "Job plan id does not match pointer jobId", 3);
   if (!stateOwnsJob(state, plan)) {
+    requireThat(
+      !stateReferencesJobId(state, ptr.jobId),
+      "CORRUPT_JOB_RECORD",
+      "State references jobId whose authenticated plan does not match ownership",
+      3
+    );
     cleanupJob(store, ptr.jobId, requestId, []);
     return;
   }
@@ -416,15 +500,34 @@ export function listJobOperations(store, jobId, coordinatorKey = null, expectedP
   });
 }
 
-export function totalJobActuals(store, jobId, coordinatorKey = null, expectedPlan = null) {
+export function totalJobActuals(store, jobId, coordinatorKey = null, expectedPlan = null, expectedCompleted = null) {
+  const ops = listJobOperations(store, jobId, coordinatorKey, expectedPlan);
+  if (expectedCompleted) {
+    const actualKeys = sorted(ops.map(item => item.operation.opKey));
+    const expectedKeys = sorted(expectedCompleted.operations ?? []);
+    requireThat(
+      canonical(actualKeys) === canonical(expectedKeys),
+      "CORRUPT_JOB_RECORD",
+      "Job operation directory does not match authenticated completed op manifest",
+      3
+    );
+  }
   let total = zeroBudget();
   let observedUtcMs = 0;
-  for (const { operation } of listJobOperations(store, jobId, coordinatorKey, expectedPlan)) {
+  for (const { operation } of ops) {
     const amount = operation.actual ?? operation.need ?? zeroBudget();
     total = budgetAdd(total, amount);
     if (Number.isSafeInteger(operation.started)) {
       observedUtcMs = Math.max(observedUtcMs, operation.started);
     }
+  }
+  if (expectedCompleted?.actualTotal) {
+    requireThat(
+      canonical(total) === canonical(expectedCompleted.actualTotal),
+      "CORRUPT_JOB_RECORD",
+      "Job operation totals do not match authenticated completed totals",
+      3
+    );
   }
   return { total, observedUtcMs };
 }
@@ -466,8 +569,7 @@ export function cleanupJob(store, jobId, requestId = null, cacheEntries = []) {
 /**
  * Job-scoped transaction adapter executed OUTSIDE writer.lock.
  * Writes authenticated per-invocation operation markers under transactions/jobs/<jobId>/results/
- * bound to invocationId, opKey, planHash, and active lease so crashes or displaced workers
- * never double-charge, substitute records, or corrupt recovery.
+ * atomically fenced by lease.lock + invocationId + opKey + planHash + active lease.
  */
 export class JobExecutor {
   constructor(store, plan, coordinatorKey, lease = null) {
@@ -480,8 +582,20 @@ export class JobExecutor {
     mkdir(this.resultsDir);
     this.cache = new Map();
     this.operations = [];
+    this.operationAmounts = new Map();
     this.cancelFile = jobCancelPath(store, plan.id);
     this.pidFile = jobChildPidPath(store, plan.id);
+  }
+
+  operationManifest() {
+    // Reconcile against all authentic ops on disk so even ops from a prior crashed attempt are included in the manifest.
+    const onDisk = listJobOperations(this.store, this.plan.id, this.coordinatorKey, this.plan);
+    const keys = sorted(new Set([...this.operations, ...onDisk.map(x => x.operation.opKey)]));
+    let total = zeroBudget();
+    for (const { operation } of onDisk) {
+      total = budgetAdd(total, operation.actual ?? operation.need ?? zeroBudget());
+    }
+    return { operations: keys, total };
   }
 
   run(id, need, ticket, isPrivate, execute) {
@@ -493,11 +607,11 @@ export class JobExecutor {
     }
     const opKey = hash("job-operation", [this.plan.contractHash, this.plan.id, id]);
     const file = path.join(this.resultsDir, `${opKey}.json`);
-    const writeSigned = body => {
+    const writeSignedAtomic = body => withJobLeaseLock(this.store, this.plan.id, () => {
       assertActiveLease(this.store, this.plan.id, this.lease);
       const mac = signJobRecord(this.coordinatorKey, "job-op-v1", body);
       writeJSON(file, { ...body, mac });
-    };
+    });
     const initial = {
       opKey,
       invocationId: id,
@@ -505,6 +619,7 @@ export class JobExecutor {
       jobId: this.plan.id,
       request: this.plan.requestId,
       inputHash: this.plan.inputHash,
+      leaseGeneration: this.lease?.generation ?? 1,
       leaseNonce: this.lease?.nonce ?? null,
       ticket,
       private: isPrivate,
@@ -534,10 +649,12 @@ export class JobExecutor {
         const result = { error: "INTERRUPTED_OPERATION" };
         operation.actual = need;
         operation.receipt = this.store.receipt(result, isPrivate);
-        writeSigned(operation);
+        operation.leaseGeneration = this.lease?.generation ?? operation.leaseGeneration ?? 1;
+        operation.leaseNonce = this.lease?.nonce ?? operation.leaseNonce ?? null;
+        writeSignedAtomic(operation);
       }
     } else {
-      writeSigned(initial);
+      writeSignedAtomic(initial);
       const { result, actual } = execute();
       operation = {
         ...initial,
@@ -545,9 +662,10 @@ export class JobExecutor {
         receipt: this.store.receipt(result, isPrivate),
         finished: Date.now(),
       };
-      writeSigned(operation);
+      writeSignedAtomic(operation);
     }
     this.operations.push(opKey);
+    this.operationAmounts.set(opKey, operation.actual ?? operation.need ?? zeroBudget());
     return {
       result: this.store.readReceipt(operation.receipt, isPrivate),
       receipt: operation.receipt,
@@ -576,8 +694,10 @@ export function fencingTokenFor(jobId, generation, rev) {
 }
 
 export function writeJobHeartbeat(store, jobId, lease) {
-  const file = path.join(jobDir(store, jobId), "lease.json");
-  if (!exists(file)) return;
-  assertActiveLease(store, jobId, lease);
-  atomicWrite(file, canonical({ ...lease, heartbeatAtMs: Date.now() }));
+  return withJobLeaseLock(store, jobId, () => {
+    const file = path.join(jobDir(store, jobId), "lease.json");
+    if (!exists(file)) return;
+    assertActiveLease(store, jobId, lease);
+    atomicWrite(file, canonical({ ...lease, heartbeatAtMs: Date.now() }));
+  });
 }

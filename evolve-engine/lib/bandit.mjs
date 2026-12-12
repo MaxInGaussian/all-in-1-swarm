@@ -80,35 +80,36 @@ export function chooseOperators({ arms, historicalArms, dispatches, tickets, rou
     const scores = indices(pool, dispatches, ordinal, profile);
     return { scores, best: choices => [...choices].sort((a, b) => scores[b.id] - scores[a.id] || compare(a.id, b.id))[0] };
   };
-  if (version === 2 && forceExploit) {
-    const reflective = allowed.filter(arm => arm.role === "reflective_diff");
-    const exploitPool = reflective.length ? reflective : allowed;
-    const chosen = scorer(exploitPool).best(exploitPool);
-    return { arm: chosen, research: null, pair: null };
-  }
+  const isExplore = role => role === "structural_rewrite" || role === "pareto_explore";
+  const isExploit = role => role === "reflective_diff";
+  let cadenceForced = null;
   let ordinaryPool = allowed;
   if (version === 2 && roleCadence && previous.length >= 2) {
     const recentTwo = previous.slice(-2).map(d => armMap.get(d.arm)?.role);
-    const isExplore = role => role === "structural_rewrite" || role === "pareto_explore";
-    const isExploit = role => role === "reflective_diff";
     if (recentTwo.every(isExploit)) {
       const exploratory = allowed.filter(arm => isExplore(arm.role));
-      if (exploratory.length) {
-        ordinaryPool = exploratory;
-      } else {
-        // Never allow family-diversity filtering to force a 3rd consecutive exploit when exploratory arms exist.
-        const anyExploratory = ordinary.filter(arm => isExplore(arm.role));
-        if (anyExploratory.length) ordinaryPool = anyExploratory;
+      const pool = exploratory.length ? exploratory : ordinary.filter(arm => isExplore(arm.role));
+      if (pool.length) {
+        ordinaryPool = pool;
+        cadenceForced = "explore";
       }
     } else if (recentTwo.every(isExplore)) {
       const reflective = allowed.filter(arm => isExploit(arm.role));
-      if (reflective.length) {
-        ordinaryPool = reflective;
-      } else {
-        const anyReflective = ordinary.filter(arm => isExploit(arm.role));
-        if (anyReflective.length) ordinaryPool = anyReflective;
+      const pool = reflective.length ? reflective : ordinary.filter(arm => isExploit(arm.role));
+      if (pool.length) {
+        ordinaryPool = pool;
+        cadenceForced = "exploit";
       }
     }
+  }
+  if (version === 2 && forceExploit && cadenceForced !== "explore") {
+    const reflective = allowed.filter(arm => isExploit(arm.role));
+    const exploitPool = reflective.length
+      ? reflective
+      : ordinary.filter(arm => isExploit(arm.role));
+    const finalPool = exploitPool.length ? exploitPool : ordinaryPool;
+    const chosen = scorer(finalPool).best(finalPool);
+    return { arm: chosen, research: null, pair: null };
   }
   const lastMerge = dispatches.findLast(d => armMap.get(d.arm)?.role === "combine");
   const sinceMerge = previous.filter(d => !lastMerge || d.ordinal > lastMerge.ordinal).length;
