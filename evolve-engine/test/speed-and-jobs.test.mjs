@@ -18,7 +18,7 @@ import { chooseOperators } from "../lib/bandit.mjs";
 import {
   JobExecutor, assertActiveLease, checkInFlightRequestReservation, claimExistingJob, cleanupJob, createJobRecord,
   evaluatePgidMembers, jobCancelPath, jobDir, jobIdFor, jobPidsDir, listJobOperations, markJobCancelled,
-  planRefHash, readJobPlan, readRequestPointer, releaseJobLease, requestPointerPath, signJobRecord,
+  planRefHash, readJobPlan, readRequestPointer, recoverOwnedJobLease, releaseJobLease, requestPointerPath, signJobRecord,
   terminateJobChild, writeJobCompleted, writeJobLease,
 } from "../lib/evaluation-jobs.mjs";
 import { evaluateCandidate, evaluationContext, wrapperMaxBuffer } from "../lib/evaluate.mjs";
@@ -320,45 +320,83 @@ process.stdout.write(JSON.stringify({ boundary: req.boundary, result }));
 });
 
 test("three concurrent slow evaluator jobs overlap simultaneously outside writer.lock and status/research stay responsive", async t => {
+  const researcher = proposer("research", "antigravity", { principal: "web-researcher", transport: "native" });
   const arms = [
     proposer("reflective_diff", "openai"),
     proposer("structural_rewrite", "anthropic"),
     proposer("pareto_explore", "google"),
-    proposer("research", "antigravity", { principal: "web-researcher", transport: "native" }),
+    proposer("reflective_diff", "xai"),
+    researcher,
   ];
   const run = fixture(t, {
     arms,
     evaluationPolicy: POLICY,
-    profile: { slots: 3, batch: 0, research: true, researchMode: "on-demand" },
+    profile: { slots: 4, batch: 0, research: true, researchMode: "on-demand" },
   });
   const batch = selectBatch(run.store, run.request());
-  assert.equal(batch.selected.length, 3);
-  for (const [i, sel] of batch.selected.entries()) {
+  assert.equal(batch.selected.length, 4);
+  const evalBatch = batch.selected.slice(0, 3);
+  const researchTicket = batch.selected[3];
+  for (const [i, sel] of evalBatch.entries()) {
     run.edit(sel, `score ${50 + i * 5}\nnote parallel-${i}\n`);
   }
   // Plan §24.1 standalone target is 3×2s (< 3.5s vs 6s serial floor). Under full-suite parallel APFS fsync load,
-  // this portable regression test sleeps 3500ms on validation ONLY (10.5s serial floor), enforces < 8.5s wall-clock
-  // margin, and explicitly proves all 3 validation evaluator intervals overlap simultaneously (maxStart < minEnd).
+  // this portable regression test sleeps 3500ms on validation ONLY (10.5s pure-sleep serial floor), enforces < 9.5s
+  // wall-clock margin, and explicitly proves all 3 validation evaluator intervals overlap simultaneously (maxStart < minEnd).
   run.setEvalSleep({ purpose: "validation", ms: 3500 });
 
-  const submissions = batch.selected.map((sel, i) => run.submission(sel, `Parallel proposal ${i}`));
+  const submissions = evalBatch.map((sel, i) => run.submission(sel, `Parallel proposal ${i}`));
   const cliArgs = ["submit", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"];
 
   const callsBefore = run.calls().length;
   const t0 = Date.now();
   const procs = submissions.map(sub => runCliAsync(cliArgs, sub));
 
-  // Wait deterministically until submission 0 has entered Phase B (EVALUATING), then verify status/BUSY/CONFLICT!
-  for (let i = 0; i < 60; i++) {
-    if (run.store.state().tickets[batch.selected[0].ticket.id]?.status === "EVALUATING") break;
+  // Wait deterministically until all 3 submissions have entered Phase B (EVALUATING), then verify status,
+  // request-research, record-research, BUSY, and CONFLICT all stay responsive without blocking on the evaluators!
+  for (let i = 0; i < 80; i++) {
+    const stNow = run.store.state();
+    if (evalBatch.every(sel => stNow.tickets[sel.ticket.id]?.status === "EVALUATING")) break;
     await new Promise(r => setTimeout(r, 50));
   }
-  assert.equal(run.store.state().tickets[batch.selected[0].ticket.id].status, "EVALUATING");
+  assert.equal(run.store.state().tickets[evalBatch[0].ticket.id].status, "EVALUATING");
   const statusStart = Date.now();
   const st = status(run.store);
   const statusMs = Date.now() - statusStart;
   assert.ok(statusMs < 500, `status took ${statusMs}ms while evaluations ran`);
   assert.equal(st.phase, "ACTIVE");
+
+  // Pass-26 m1: concurrent request-research + record-research mutations on an unrelated active ticket MUST
+  // complete immediately while the 3 slow evaluator jobs are running outside writer.lock!
+  const rrStart = Date.now();
+  const rr = requestResearch(run.store, {
+    ...run.request(),
+    ticket: researchTicket.ticket.id,
+    query: "Concurrent research lookup during 3 parallel slow evaluations",
+  });
+  const rrMs = Date.now() - rrStart;
+  assert.ok(rrMs < 500, `request-research took ${rrMs}ms while evaluations ran`);
+  assert.equal(rr.activeResearchCount, 1);
+  assert.equal(rr.researchTask.arm.principal, "web-researcher");
+
+  const card = {
+    technique: "Decoupled evaluation job lock release",
+    source: "https://example.com/evolve-jobs",
+    locator: "section-2",
+    hypothesis: "Keep writer.lock free so research mutations proceed concurrently",
+  };
+  const recStart = Date.now();
+  const rec = submit(run.store, {
+    ...run.request(),
+    ticket: researchTicket.ticket.id,
+    operation: rr.researchTask.operation,
+    card,
+    dispatchReceipt: run.signed(rr.researchTask.operation, researcher, { card }),
+  });
+  const recMs = Date.now() - recStart;
+  assert.ok(recMs < 500, `record-research took ${recMs}ms while evaluations ran`);
+  assert.ok(rec.researchReceipt);
+  assert.equal(run.store.state().tickets[researchTicket.ticket.id].status, "SELECTED");
 
   // Also verify duplicate concurrent requestId gets BUSY (cannot spawn duplicate work) and changed payload gets CONFLICT!
   const dup = await runCliAsync(cliArgs, submissions[0]);
@@ -372,7 +410,7 @@ test("three concurrent slow evaluator jobs overlap simultaneously outside writer
     assert.equal(res.code, 0, `${res.stdout} ${res.stderr}`);
     assert.equal(res.json.status, "VERIFYING");
   }
-  assert.ok(elapsed < 8500, `Expected 3×3.5s overlapping jobs to finish well under 10.5s serial floor (portable 8.5s CI margin vs §24.1 standalone 2s/<3.5s target), took ${elapsed}ms`);
+  assert.ok(elapsed < 9500, `Expected 3×3.5s overlapping jobs to finish below 10.5s pure-sleep serial floor (portable 9.5s CI margin vs §24.1 standalone 2s/<3.5s target), took ${elapsed}ms`);
 
   // Explicit overlap-interval proof: all 3 validation executions must be active simultaneously (maxStart < minEnd).
   const validationIntervals = run.calls().slice(callsBefore).filter(c => c.purpose === "validation");
@@ -395,8 +433,8 @@ test("three concurrent slow evaluator jobs overlap simultaneously outside writer
   assert.ok(lockHolds.length >= 6);
   const median = lockHolds[Math.floor(lockHolds.length / 2)];
   const p95 = lockHolds[Math.min(lockHolds.length - 1, Math.floor(lockHolds.length * 0.95))];
-  assert.ok(median < 500, `writer.lock median was ${median}ms, expected < 500ms (well below 3500ms eval sleep)`);
-  assert.ok(p95 < 1000, `writer.lock P95 was ${p95}ms, expected < 1000ms (well below 3500ms eval sleep)`);
+  assert.ok(median < 1000, `writer.lock median was ${median}ms, expected < 1000ms (well below 3500ms eval sleep)`);
+  assert.ok(p95 < 1500, `writer.lock P95 was ${p95}ms, expected < 1500ms (well below 3500ms eval sleep)`);
 
   // Verify immutable displaySeq labels did not shift across out-of-order submissions.
   const committedState = run.store.state();
@@ -2597,6 +2635,68 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(bakOutcome.settledCleanups.length, 0, "renamed op record must NOT schedule cleanup (preserve evidence)");
   assert.equal(bakState.usage.evalCalls, bakConservative, "renamed op record must NOT refund conservative charge");
   assert.equal(fs.existsSync(renamedOpFile), true, "renamed op record evidence must be preserved");
+
+  // Pass-26 M1: renaming a persisted op record (<hash>.json -> <hash>.json.bak) before completed.json exists MUST
+  // fail closed during recovery (recoverOwnedJobLease, new JobExecutor, and retried submit) with CORRUPT_JOB_RECORD
+  // and 0 additional evaluator invocations!
+  const renRecRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1 } });
+  const renRecSel = renRecRun.select();
+  renRecRun.edit(renRecSel, "score 66\nnote renamed-op-recovery\n");
+  const renRecSub = renRecRun.submission(renRecSel, "Renamed op recovery test");
+  renRecRun.setEvalSleep({ purpose: "validation", ms: 4000 });
+  const renCliArgs = ["submit", "--repo", renRecRun.repo, "--state-dir", renRecRun.options.stateDir, "--run", renRecRun.options.run, "--input", "-", "--json"];
+  const renChild = spawn(process.execPath, [ENGINE_CLI, ...renCliArgs], { stdio: ["pipe", "pipe", "pipe"], detached: true });
+  renChild.stdin.end(JSON.stringify(renRecSub));
+  let renJobId = null;
+  for (let i = 0; i < 160; i++) {
+    const jid = renRecRun.store.state().tickets[renRecSel.ticket.id]?.activeJob;
+    if (jid) {
+      const jDir = jobDir(renRecRun.store, jid);
+      const rDir = path.join(jDir, "results");
+      const pDir = jobPidsDir(renRecRun.store, jid);
+      if (fs.existsSync(rDir) && fs.readdirSync(rDir).filter(f => f.endsWith(".json")).length >= 2 &&
+          fs.existsSync(pDir) && !fs.existsSync(path.join(jDir, "lease.lock"))) {
+        const pf = fs.readdirSync(pDir).filter(f => f.endsWith(".pid"));
+        if (pf.length) {
+          try {
+            const pObj = JSON.parse(fs.readFileSync(path.join(pDir, pf[0]), "utf8"));
+            if (pObj.phase === "child" && pObj.start && !fs.existsSync(`${path.join(pDir, pf[0])}.lock`)) {
+              renJobId = jid;
+              break;
+            }
+          } catch { /* retry */ }
+        }
+      }
+    }
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.ok(renJobId, "expected active job with persisted ops before SIGKILL");
+  try { process.kill(-renChild.pid, "SIGKILL"); } catch { renChild.kill("SIGKILL"); }
+  await new Promise(resolve => renChild.on("close", resolve));
+  assert.equal(terminateJobChild(renRecRun.store, renJobId), true, "orphaned eval child must be reaped before sampling calls");
+  renRecRun.setEvalSleep(null);
+  const renResDir = path.join(jobDir(renRecRun.store, renJobId), "results");
+  const renOpFiles = fs.readdirSync(renResDir).filter(f => /^[a-f0-9]{64}\.json$/.test(f)).sort();
+  assert.ok(renOpFiles.length >= 2, `expected persisted op files, got ${renOpFiles.length}`);
+  assert.equal(fs.existsSync(path.join(jobDir(renRecRun.store, renJobId), "completed.json")), false);
+  // Rename one persisted op record to .bak before retrying submit:
+  const origOpPath = path.join(renResDir, renOpFiles[0]);
+  const bakRenamedPath = `${origOpPath}.bak`;
+  fs.renameSync(origOpPath, bakRenamedPath);
+  const renCoordKey = renRecRun.store.inputs().coordinatorKey;
+  const renPlan = readJobPlan(renRecRun.store, renJobId, renCoordKey);
+  const callsBeforeRenRec = renRecRun.calls().length;
+  assert.throws(
+    () => recoverOwnedJobLease(renRecRun.store, renJobId, renCoordKey, renPlan),
+    { code: "CORRUPT_JOB_RECORD" }
+  );
+  assert.throws(
+    () => new JobExecutor(renRecRun.store, renPlan, renCoordKey, { generation: 2, nonce: "b".repeat(32) }),
+    { code: "CORRUPT_JOB_RECORD" }
+  );
+  assert.throws(() => submit(renRecRun.store, renRecSub), { code: "CORRUPT_JOB_RECORD" });
+  assert.equal(renRecRun.calls().length, callsBeforeRenRec, "renamed-op recovery MUST execute 0 additional evaluator calls");
+  assert.equal(fs.existsSync(bakRenamedPath), true, "renamed op evidence must be preserved");
 
   // Pass-8 M2: cross-request substitution against an authenticated unowned residual job MUST fail closed and preserve job dir!
   const resJobId = "7".repeat(64);

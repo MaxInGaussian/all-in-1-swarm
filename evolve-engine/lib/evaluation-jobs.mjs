@@ -557,16 +557,19 @@ export function releaseJobLease(store, jobId, expectedLease) {
   });
 }
 
-export function recoverOwnedJobLease(store, jobId) {
+export function recoverOwnedJobLease(store, jobId, coordinatorKey = null, expectedPlan = null) {
   return withJobLeaseLock(store, jobId, () => {
     const lease = readJobLease(store, jobId);
     if (lease && !lease.released && !ownerHasExited(lease)) {
       throw new EngineError("BUSY", "Evaluation job is already running", 3);
     }
-    // Pass-22/24 M1: createJobRecord() always creates real results/ dir; missing or symlinked results/ fails closed!
-    assertResultsDirExists(path.join(jobDir(store, jobId), "results"));
-    const childStopped = terminateJobChild(store, jobId, null, lease);
+    const childStopped = terminateJobChild(store, jobId, coordinatorKey, lease);
     requireThat(childStopped, "BUSY", "Prior evaluation child process is still exiting", 3);
+    // Pass-22/24/26 M1: createJobRecord() always creates real results/ dir; after stopping any orphaned child,
+    // validate real results/ dir AND existing operation entries (rejecting missing/symlinked results/ or
+    // renamed/tampered op files like .bak) before issuing a new lease!
+    assertResultsDirExists(path.join(jobDir(store, jobId), "results"));
+    listJobOperations(store, jobId, coordinatorKey, expectedPlan);
     const nextGen = (lease && Number.isSafeInteger(lease.generation)) ? lease.generation + 1 : 1;
     const next = makeLease(nextGen);
     writeJSON(path.join(jobDir(store, jobId), "lease.json"), next);
@@ -651,8 +654,7 @@ export function claimExistingJob(store, state, requestId, inputHash, coordinator
     );
     return null;
   }
-  assertResultsDirExists(path.join(dir, "results"));
-  const nextLease = recoverOwnedJobLease(store, ptr.jobId);
+  const nextLease = recoverOwnedJobLease(store, ptr.jobId, coordinatorKey, plan);
   return { plan, lease: nextLease, recovered: true };
 }
 
@@ -933,13 +935,15 @@ export class JobExecutor {
     this.lease = lease;
     this.resultsDir = path.join(jobDir(store, plan.id), "results");
     this.pidsDir = jobPidsDir(store, plan.id);
-    // Pass-22 M1: never silently recreate a missing results/ directory on a recovered job (lease.generation > 1)!
+    // Pass-22/26 M1: never silently recreate a missing results/ directory on a recovered job (lease.generation > 1),
+    // and validate all existing operation records in results/ BEFORE any recovered execution begins!
     if (lease && Number.isSafeInteger(lease.generation) && lease.generation > 1) {
       assertResultsDirExists(this.resultsDir);
     } else {
       mkdir(this.resultsDir);
       assertResultsDirExists(this.resultsDir);
     }
+    listJobOperations(this.store, this.plan.id, this.coordinatorKey, this.plan);
     mkdir(this.pidsDir);
     this.cache = new Map();
     this.operations = [];
@@ -984,8 +988,9 @@ export class JobExecutor {
       const receipt = this.store.receipt(result, isPrivate);
       return { result, receipt, recovered: false, interrupted: true };
     }
-    // Pass-23 M1: validate results/ exists at op access before reading/executing, and write without mkdirSync!
+    // Pass-23/26 M1: validate results/ dir AND existing operation entries at op access before reading/executing!
     assertResultsDirExists(this.resultsDir);
+    listJobOperations(this.store, this.plan.id, this.coordinatorKey, this.plan);
     const opKey = hash("job-operation", [this.plan.contractHash, this.plan.id, id]);
     const file = path.join(this.resultsDir, `${opKey}.json`);
     const writeSignedAtomic = body => withJobLeaseLock(this.store, this.plan.id, () => {

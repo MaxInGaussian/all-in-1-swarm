@@ -2484,7 +2484,7 @@ function completeReleaseFenced(store, originalId) {
     if (state.phase === "FINALIZING" && state.releaseJob?.jobId) {
       const existingPlan = readJobPlan(store, state.releaseJob.jobId, inputs.coordinatorKey);
       requireThat(existingPlan && stateOwnsJob(state, existingPlan), "CORRUPT_JOB_RECORD", "Release job metadata drift", 3);
-      const recoveredLease = recoverOwnedJobLease(store, existingPlan.id);
+      const recoveredLease = recoverOwnedJobLease(store, existingPlan.id, inputs.coordinatorKey, existingPlan);
       return { done: false, plan: existingPlan, lease: recoveredLease, config, inputs };
     }
     const existing = claimExistingJob(store, state, reqId, inputHash, inputs.coordinatorKey);
