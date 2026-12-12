@@ -47,11 +47,11 @@ test("fixed-point math quantizes signed half ties and normalizes exact decimal b
 test("PRNG draw is domain-separated, deterministic, and independent of weight insertion order", () => {
   const weights = { z: fromQ(700000), a: fromQ(300000), zero: 0n };
   const seed = "b".repeat(64);
-  const picks = Array.from({ length: 8 }, (_, n) => weightedDraw(weights, seed, `ticket-${n}`, "parent"));
+  const picks = Array.from({ length: 8 }, (_, n) => weightedDraw(weights, seed, `ticket-${n}`, "parent", 2));
   assert.deepEqual(picks, ["z", "z", "a", "z", "z", "z", "a", "a"]);
   assert.deepEqual(picks, Array.from({ length: 8 }, (_, n) =>
-    weightedDraw({ zero: 0n, a: weights.a, z: weights.z }, seed, `ticket-${n}`, "parent")));
-  assert.notDeepEqual(picks, Array.from({ length: 8 }, (_, n) => weightedDraw(weights, seed, `ticket-${n}`, "other")));
+    weightedDraw({ zero: 0n, a: weights.a, z: weights.z }, seed, `ticket-${n}`, "parent", 2)));
+  assert.notDeepEqual(picks, Array.from({ length: 8 }, (_, n) => weightedDraw(weights, seed, `ticket-${n}`, "other", 2)));
   assert.throws(() => weightedDraw({ zero: 0n }, seed, "ticket", "parent"), { code: "INVALID_WEIGHTS" });
 });
 

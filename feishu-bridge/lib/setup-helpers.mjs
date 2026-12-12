@@ -341,13 +341,14 @@ export function writeEnvFileAtomic(envPath, updates, { templatePath = "" } = {})
  */
 export function mergeAgyHeadlessSettings(
   existingObj = {},
-  { mcpAllowRules = HEADLESS_MCP_ALLOW_RULES } = {}
+  { allowGlobal = false, mcpAllowRules = HEADLESS_MCP_ALLOW_RULES } = {}
 ) {
   const base = existingObj === null || existingObj === undefined ? {} : existingObj;
   if (!isPlainObject(base)) {
     throw new Error("Expected agy settings.json root to be a JSON object.");
   }
 
+  if (!allowGlobal) return {...base};
   const rawPerms = base.permissions;
   if (rawPerms !== undefined && !isPlainObject(rawPerms)) {
     throw new Error("Expected agy settings.json `permissions` field to be a JSON object.");
@@ -493,7 +494,7 @@ export function inspectAgyHeadlessSettings(
  */
 export function writeAgyHeadlessSettingsAtomic(
   settingsPath,
-  { mcpAllowRules = HEADLESS_MCP_ALLOW_RULES } = {}
+  { allowGlobal = false, mcpAllowRules = HEADLESS_MCP_ALLOW_RULES } = {}
 ) {
   const resolved = resolve(settingsPath);
   const parentDir = dirname(resolved);
@@ -525,7 +526,8 @@ export function writeAgyHeadlessSettingsAtomic(
     }
   }
 
-  const nextSettings = mergeAgyHeadlessSettings(existing, { mcpAllowRules });
+  if (!allowGlobal) return {ok:false,configured:false};
+  const nextSettings = mergeAgyHeadlessSettings(existing, { allowGlobal, mcpAllowRules });
   const nextContent = JSON.stringify(nextSettings, null, 2) + "\n";
   const tmpPath = `${resolved}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
 
@@ -640,7 +642,8 @@ function runCli(argv) {
     if (!settingsPath) {
       throw new Error("Usage: setup-helpers.mjs configure-agy-settings <settingsPath>");
     }
-    const result = writeAgyHeadlessSettingsAtomic(settingsPath);
+    if (!process.argv.includes("--allow-global")) throw new Error("Explicit --allow-global opt-in required");
+    const result = writeAgyHeadlessSettingsAtomic(settingsPath,{allowGlobal:true});
     process.stdout.write(JSON.stringify(result) + "\n");
     return;
   }

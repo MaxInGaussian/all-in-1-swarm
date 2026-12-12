@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   canonical, compare, hash, isHash, isId, isNatural, isRecord, requireThat, shape,
@@ -15,6 +17,9 @@ const related = (reviewer, author) => reviewer.family === "unknown" || author.fa
   reviewer.family === author.family;
 
 export function selectPanel(reviewers, author, affordable = () => true) {
+  const excluded = new Set([author.principal, author.critic, author.integrator, ...(author.contributors ?? [])]
+    .map(x => x?.principal ?? x));
+  reviewers = reviewers.filter(x => !excluded.has(x.principal));
   const external = reviewers.filter(item => !item.native && item.family !== "unknown");
   const native = reviewers.filter(item => item.native && item.principal !== author.principal);
   const families = new Set(external.map(item => item.family)).size;
@@ -54,7 +59,7 @@ export function reviewBrief(bundle, seat, receipt) {
   const prompt = [
     `Review bundle ${bundle} with your own fresh session.`,
     briefs[Math.min(seat, briefs.length - 1)],
-    "Read manifest.json, diff.patch, eval.json, asi/ and files/ in the supplied read-only evidence directory.",
+    "Use verifierCwd in read-only mode. Inspect bundle/manifest.json, diff.patch, eval.json, asi/ and files/ under bundle/ and the sibling replay.json. Never open a proposer workspace.",
     `A shell worker executed Stage 0. Its separate replay receipt is ${receipt}.`,
     "Return a JSON verdict PASS, VETO, or INCOMPLETE and findings with kind, rule, unit, evidence, statement, and remedy.",
     "Use hard findings for frozen rules with reproducible evidence. Use advisory findings for style or speculative risk.",
@@ -71,8 +76,8 @@ export function currentVotes(state, ticket) {
 
 export function expectedSeat(state, ticket) {
   const votes = currentVotes(state, ticket);
-  if (votes.some(vote => vote.verdict === "VETO")) return null;
-  const seat = ticket.panel.findIndex((_, index) => !votes.some(vote => vote.seat === index && vote.verdict === "PASS"));
+  if (!ticket.blindPanel && votes.some(vote => vote.verdict === "VETO")) return null;
+  const seat = ticket.panel.findIndex((_, index) => !votes.some(vote => vote.seat === index && (vote.verdict === "PASS" || ticket.blindPanel && vote.verdict==="VETO")));
   return seat < 0 ? null : seat;
 }
 
@@ -90,7 +95,7 @@ export function splitRound(ledger, tickets) {
 }
 
 const builtInRules = ["correctness", "scope", "evidence-integrity", "regression", "resource"];
-export function validateVote(verdict, findings, config, replay) {
+export function validateVote(verdict, findings, config, replay, bundle) {
   requireThat(["PASS", "VETO", "INCOMPLETE"].includes(verdict) && Array.isArray(findings), "INVALID_VOTE");
   const rules = new Set([...builtInRules, ...config.evaluation.invariants.map(x => x.id)]);
   const unitIds = new Set(config.scope.map(x => x.id));
@@ -103,8 +108,15 @@ export function validateVote(verdict, findings, config, replay) {
     return finding;
   });
   const hard = checked.filter(item => item.kind === "hard");
-  const evidencePinned = item => item.evidence.some(ref =>
-    ref === replay || /^\S+:[1-9]\d*(?:-[1-9]\d*)?$/.test(ref) || /^counterexample:\s*\S/.test(ref));
+  const evidencePinned = item => item.evidence.length > 0 && item.evidence.every(ref => {
+    if (ref === replay || /^counterexample:\s*\S/.test(ref)) return true;
+    const m = /^(.+):([1-9]\d*)(?:-([1-9]\d*))?$/.exec(ref);
+    if (!m || !bundle?.manifest.members.some(x => x.path === m[1])) return false;
+    const contents = fs.readFileSync(path.join(bundle.directory, m[1]), "utf8");
+    if (!contents.length) return false;
+    const lines = contents.replace(/\n$/, "").split("\n");
+    return +m[2] <= +(m[3] ?? m[2]) && +(m[3] ?? m[2]) <= lines.length;
+  });
   const blocking = hard.every(item => rules.has(item.rule) && item.statement.trim() && evidencePinned(item));
   if (verdict === "VETO" && (!hard.length || !blocking) ||
       verdict === "PASS" && (hard.length || checked.some(item => item.kind === "missing"))) {
@@ -136,6 +148,16 @@ export function authenticateDispatch(key, envelope, expectation) {
 
 export const verifierOperation = (ticket, seat, retry) =>
   hash("verifier-dispatch", [ticket.id, ticket.bundle, ticket.planEpoch, seat, retry]);
+
+// A successful replay is the handoff boundary. Reserve against the
+// original readiness epoch even when a later preflight changes prices.
+export function issueReview(state,replay,retry,worker) {
+  const {ticket,bundle,planEpoch,seat,evaluation:receipt}=replay;
+  const id=verifierOperation({id:ticket,bundle,planEpoch},seat,retry);
+  const operations=state.reviewOperations ??= {};
+  return operations[id] ??= {id,ticket,bundle,planEpoch,seat,retry,receipt,principal:worker.principal,
+    reserved:{money:worker.maxMoney,activeMs:worker.maxMs,dispatches:1},status:"pending"};
+}
 
 export function researchCard(card) {
   if (!isRecord(card) || Object.keys(card).length !== 4 ||

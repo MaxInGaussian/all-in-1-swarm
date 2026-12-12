@@ -66,7 +66,7 @@ function validateScalar(token, media) {
     return;
   }
   if (/^(?:true|false|[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(token)) return;
-  if (media === "toml") supported(/^(?:[+-]?(?:inf|nan)|0[xob][0-9a-fA-F_]+|\d{4}-\d\d-\d\d(?:[Tt ][\d:.+-]+[Zz]?)?)$/.test(token));
+  if (media === "toml") supported(/^(?:[+-]?(?:inf|nan)|0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*|\d{4}-\d\d-\d\d(?:[Tt ][\d:.+-]+[Zz]?)?)$/.test(token));
   else supported(token === "null" || token === "~" ||
     (/^[A-Za-z0-9_][^\x00-\x1f\[\]{}&*!|>]*$/.test(token) && !/:\s/.test(token)));
 }
@@ -277,7 +277,7 @@ export function unitContents(scope, entries, blob, { baseline = false } = {}) {
   return values;
 }
 
-export function inspectChanges(scope, before, after, blob, { newModes = {}, permitted = null, patch = true } = {}) {
+export function inspectChanges(scope, before, after, blob, { version = 3, newModes = {}, permitted = null, patch = true } = {}) {
   const files = [];
   const patchFiles = [];
   const changed = new Set();
@@ -319,7 +319,7 @@ export function inspectChanges(scope, before, after, blob, { newModes = {}, perm
       } else ids = configChanges(left, right, units);
     }
     boundary(ids.length && (!permitted || ids.every(id => permitted.includes(id))), file);
-    const script = editScript(old ?? empty, next ?? empty);
+    const script = editScript(old ?? empty, next ?? empty, version);
     bytes += changedBytes(script);
     ids.sort(compare).forEach(id => changed.add(id));
     files.push({ path: file, op, before: a?.[3] ?? null, after: b?.[3] ?? null,

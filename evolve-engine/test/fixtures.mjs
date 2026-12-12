@@ -20,17 +20,17 @@ export const unit = (id, file, options = {}) =>
   ({ id, path: file, kind: "file", media: "code", key: null, block: null, operations: ["replace"], ...options });
 
 export function proposer(role = "reflective_diff", family = "openai", options = {}) {
-  const value = { provider: family, model: `${family}-proposer`, family, principal: `${family}-author`, role,
+  const value = { state:"READY", provider: family, model: `${family}-proposer`, family, principal: `${family}-author`, role,
     transport: "native", estimateMs: 10, estimateMoney: 0, maxMs: 100, maxMoney: 0, ...options };
   return { ...value, id: armId(value) };
 }
 
 export function reviewer(family, estimateMs, native = false, principal = `${family}-reviewer`) {
-  return { provider: family, family, model: `${family}-review-model`, principal,
+  return { state:"READY", provider: family, family, model: `${family}-review-model`, principal,
     transport: native ? "native" : "coding-bridge", native, estimateMs, estimateMoney: 0, maxMs: 100, maxMoney: 0 };
 }
 
-const runnerSource = (log, variant, failMarker, sleepMarker) => `
+const runnerSource = (log, variant, failMarker, sleepMarker, reflectionOffset, initialScore) => `
 import fs from "node:fs";
 import path from "node:path";
 const request = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -60,18 +60,25 @@ if (failMarkerPath && fs.existsSync(failMarkerPath)) {
 const rows = workspaces.map(root => {
   const alpha = read(root, "alpha.txt");
   const beta = read(root, "beta.txt");
+  if (purpose==="guard" && alpha.includes("pause-evaluation")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,700);
   let score = Number(alpha.match(/\\d+/)[0]);
+  if (purpose==="validation" && ${initialScore!=null} &&
+      !fs.readFileSync(${JSON.stringify(log)},"utf8").includes('"purpose":"validation"')) score=${initialScore};
   const quality = Number(beta.match(/\\d+/)[0]);
   if (purpose === "validation" && block && score > 20 && ${variant !== null} &&
       Number(block.split("-")[1]) >= ${variant}) score = 21;
+  if (purpose === "reflection") score += ${reflectionOffset};
   if (purpose === "replay" && alpha.includes("replay-drift")) score++;
-  const correct = !(alpha.includes("guard-fail") || purpose === "hidden" && alpha.includes("hidden-fail") ||
+  const correct = !(alpha.includes("bad-union") && quality>50 || alpha.includes("guard-fail") || purpose === "hidden" && alpha.includes("hidden-fail") ||
     purpose === "reflection" && alpha.includes("minibatch-fail"));
   const observation = { combined_score: score, correct, checks: { schema: true },
-    metrics: { quality }, instance_scores: Object.fromEntries(cases.map(id => [id, score])),
+    metrics: purpose==="reflection" && alpha.includes("omit-quality") ? {} : { quality }, instance_scores: Object.fromEntries(cases.map(id => [id, score])),
     ...(request.publicGeneration === "shared-prefix-v1" && (purpose === "validation" || purpose === "replay")
       ? { evidence_digest: "a".repeat(64) } : {}),
     asi_trace: purpose === "reflection" ? [{ unit: "alpha", diagnosticCode: "trace", suggestedAction: "Recheck the public score" }] : [] };
+  if (purpose==="validation" && alpha.includes("partial-instances")) {
+    observation.instance_scores=block==="block-0" ? {"public-one":score} : {"public-two":score+1};
+  }
   return { score, observation };
 });
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({
@@ -88,7 +95,7 @@ process.stdout.write(JSON.stringify({ boundary: request.boundary, result }));
 
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
-export function fixture(t, { mode = "evolve", version, tier = "deterministic", pairedSuccesses = null,
+export function fixture(t, { mode = "evolve", version, tier = "deterministic", pairedSuccesses = null, reflectionOffset=0, initialScore=null,
   arms = [proposer()], reviewers = [reviewer("anthropic", 1), reviewer("xai", 2)], profile = {},
   limits = {}, publicTarget = null, extraFiles = {}, extraUnits = [], evaluationPolicy, start = true } = {}) {
   const root = temp(t);
@@ -105,7 +112,7 @@ export function fixture(t, { mode = "evolve", version, tier = "deterministic", p
   const sleepMarker = path.join(root, "eval-sleep.json");
   const script = path.join(root, "evaluate.mjs");
   const launcher = path.join(root, "runner");
-  fs.writeFileSync(script, runnerSource(log, pairedSuccesses, failMarker, sleepMarker));
+  fs.writeFileSync(script, runnerSource(log, pairedSuccesses, failMarker, sleepMarker, reflectionOffset, initialScore));
   fs.writeFileSync(launcher, `#!/bin/sh\nexec ${quote(process.execPath)} "$@"\n`, { mode: 0o700 });
   const asset = sha256(fs.readFileSync(script));
   const runner = { argv: [launcher, script], executableHash: sha256(fs.readFileSync(launcher)),
@@ -148,7 +155,7 @@ export function fixture(t, { mode = "evolve", version, tier = "deterministic", p
     ...(evaluationPolicy !== undefined ? { evaluationPolicy } : {}),
   } };
   const result = start ? machine.init(options, input) : null;
-  const store = start ? machine.openRun(options) : null;
+  let store = start ? machine.openRun(options) : null;
   let id = 0;
   const request = () => ({ requestId: `test-${++id}` });
   function signed(operation, worker, response, status = "ok") {
@@ -157,7 +164,12 @@ export function fixture(t, { mode = "evolve", version, tier = "deterministic", p
     return { ...body, mac: signDispatch(inputs.coordinatorKey, body) };
   }
   return {
-    root, repo, options, input, preflight, store, result, request, signed, failMarker, sleepMarker,
+    root, repo, options, input, preflight, get store() { return store; }, result, request, signed, failMarker, sleepMarker,
+    startRun(run) {
+      const target={...options,run};
+      machine.init(target,{...input,...request()});
+      store=machine.openRun(target);
+    },
     setEvalFailure(rule) {
       if (rule === null) fs.rmSync(failMarker, { force: true });
       else fs.writeFileSync(failMarker, JSON.stringify(rule));

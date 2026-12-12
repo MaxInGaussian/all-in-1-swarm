@@ -1,3 +1,7 @@
+import { sequential,promote } from "./fidelity.mjs";
+import { behaviorCell,qdBounds,replacement } from "./descriptors.mjs";
+import { gradients,retrieve } from "./evidence.mjs";
+import { validateInputs } from "./contract.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,8 +38,18 @@ export function signTest(differences, minimum, alpha) {
 export function reflectionCases(config, round) {
   const { reflection, anchors } = config.evaluation;
   const ranked = reflection.cases.filter(id => !anchors.includes(id))
-    .map(id => [id, hash("reflection-order", [config.seed, round, id])])
+    .map(id => [id, hash("reflection-order", [(config.experimentKey ?? config.seed), round, id])])
     .sort((a, b) => compare(a[1], b[1]) || compare(a[0], b[0]));
+  if (config.version===3 && config.reflectionGroups) {
+    const counts=new Map();
+    const rows=ranked.map(([id,seed])=>{
+      const group=config.reflectionGroups[id];
+      const count=counts.get(group) ?? 0;
+      counts.set(group,count+1);
+      return {id,seed,count};
+    });
+    return [...anchors,...rows.sort((a,b)=>a.count-b.count || compare(a.seed,b.seed)).slice(0,config.profile.batch).map(x=>x.id)];
+  }
   return [...anchors, ...ranked.slice(0, config.profile.batch).map(([id]) => id)];
 }
 
@@ -49,7 +63,7 @@ export function reflectionPlan(config, round, cases) {
         config.evaluation.reflection.groupsHash,
         cases,
       ])
-    : hash("screen-seed", [config.seed, round]);
+    : hash("screen-seed", [config.experimentKey ?? config.seed, round]);
   return { cases, seed };
 }
 
@@ -178,7 +192,7 @@ function safeASI(value, version = 1) {
   if (value === undefined) return [];
   requireThat(Array.isArray(value), "INVALID_ASI");
   return value.map(item => {
-    if (version === 2) {
+    if (version >= 2) {
       requireThat(isRecord(item), "INVALID_ASI");
       const allowed = new Set(["unit", "diagnosticCode", "suggestedAction", "caseId", "judge"]);
       requireThat(Object.keys(item).every(key => allowed.has(key)) &&
@@ -229,6 +243,13 @@ export function observations(config, output, purpose, cases) {
     if (coord.source === "instance" && cases.includes(coord.field)) instances[coord.field] = vector[coord.id];
   }
   const instanceScale = config.evaluation.coords.filter(coord => coord.source === "instance");
+  if(config.version===3 && !instanceScale.length) {
+    const scale=config.evaluation.coords.find(c=>c.source==="combined");
+    for(const id of cases) if(owns(locations.instance,id)) {
+      try {instances[id]=normalize(locations.instance[id],scale.low,scale.high,scale.direction);}
+      catch(error) { if(error.code!=="OUT_OF_BOUNDS") throw error; }
+    }
+  }
   if (instanceScale.length && instanceScale.every(coord => coord.low === instanceScale[0].low &&
       coord.high === instanceScale[0].high && coord.direction === instanceScale[0].direction)) {
     const { low, high, direction } = instanceScale[0];
@@ -272,7 +293,7 @@ function runProcess(store, config, inputs, runner, invocation) {
       fs.mkdirSync(cwd, { mode: 0o700 });
       const entries = store.snapshot(snapshot);
       materialize(cwd, entries, digest => store.blob(digest));
-      requireThat(capture(cwd, entries.map(([file]) => file), { strict: true }).hash === snapshot &&
+      requireThat(capture(cwd, entries.map(([file]) => file), { strict: true, version:config.version }).hash === snapshot &&
         artifactHash(config.baseline, snapshot) === artifact, "RECONSTRUCTION_MISMATCH", undefined, 3);
       return cwd;
     });
@@ -366,7 +387,7 @@ function runProcess(store, config, inputs, runner, invocation) {
         child.error?.code === "PID_TRACKING_FAILED" ? "PID_TRACKING_FAILED" :
         child.error?.code === "ETIMEDOUT" ? "EVALUATOR_TIMEOUT" :
         child.error?.code === "ENOBUFS" ? "EVALUATOR_OUTPUT_LIMIT" : "EVALUATOR_PROCESS_FAILURE";
-      if (config.version === 2 && purpose !== "hidden") {
+      if (config.version >= 2 && purpose !== "hidden") {
         const stderrSnippet = redactStderr(child.stderr, 2048);
         const failure = {
           stage: purpose,
@@ -386,7 +407,7 @@ function runProcess(store, config, inputs, runner, invocation) {
         output.boundary === runner.boundary && owns(output, "result"), "EVALUATOR_BOUNDARY_UNAVAILABLE", undefined, 4);
       output = output.result;
     }
-    const log = child.stderr.length && purpose !== "hidden" ? store.put(child.stderr) : null;
+    const log = child.stderr.length && purpose !== "hidden" ? store.put(Buffer.from(redactStderr(child.stderr,8192))) : null;
     if (!panel) return { results: [observations(config, output, purpose, cases)], log };
     shape(output, "observations ballots", "INVALID_RUBRIC_BALLOT");
     requireThat(Array.isArray(output.observations) && output.observations.length === candidates.length, "INVALID_RUBRIC_BALLOT");
@@ -415,14 +436,16 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
   const generationFamily = publicGenerationFamily(config);
   return {
     config, inputs, store,
+    ordinal: id => config.version === 3 ? tx.state.tickets[id].ordinal : id,
     invoke(candidates, { purpose, split, cases, seed, block = null, panel = false, runner = evaluation.runner,
       slot = "", fresh = false, reuseFromEval = null, stage = null }) {
       const startTotal = performance.now();
       const isPrivate = purpose === "hidden";
+      if (isPrivate) validateInputs(config,store.inputs());
       const sharedGen = !isPrivate && Boolean(generationFamily);
       const descriptor = { candidates: candidates.map(({ artifact, snapshot }) => ({ artifact, snapshot })),
         purpose, split, cases, seed, block, panel, environment: config.environment, runner,
-        ...(config.version === 2 ? { caseGroups: cases.map(id => inputs.groups?.[split]?.[id] ?? null) } : {}),
+        ...(config.version >= 2 ? { caseGroups: cases.map(id => inputs.groups?.[split]?.[id] ?? null) } : {}),
         ...(sharedGen ? { publicGeneration: "shared-prefix-v1", generationFamily } : {}) };
       const key = hash("evaluation-cache", [config.contractHash, descriptor]);
       const cache = store.file("transactions", `cache-${key}.json`);
@@ -602,11 +625,15 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
   const differences = [];
   let checks = {};
   let gates = true;
+  let stopping=null;
+  const diagnostics=[];
+  const minimum=purpose==="hidden"?Math.max(e.minEffect,config.release.minimumGain):e.minEffect;
+  const alpha=purpose==="hidden"?e.alphaHidden:e.alphaPublic;
   for (let index = 0; index < (paired ? e.trialCount : 1); index++) {
     const block = `block-${index}`;
-    const seed = paired ? hash("trial-seed", [config.seed, purpose, ticket, block]) :
-      hash("public-seed", [config.seed, purpose]);
-    const reversed = paired && (parseInt(hash("trial-order", [config.seed, ticket, block]).at(-1), 16) & 1) === 1;
+    const seed = paired ? hash("trial-seed", [(config.experimentKey ?? config.seed), purpose, ticket, block]) :
+      hash("public-seed", [(config.experimentKey ?? config.seed), purpose]);
+    const reversed = paired && (parseInt(hash("trial-order", config.version===3 ? [config.experimentKey,purpose,ticket,block] : [config.seed,ticket,block]).at(-1), 16) & 1) === 1;
     const plan = options(ctx, purpose, split, split.cases, seed, { block, fresh: paired, ...(slot ? { slot } : {}) });
     const outcome = trial(ctx, candidate, control, plan, reversed, receipts);
     if (outcome.error) {
@@ -629,9 +656,19 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
     gates &&= floorsPass(a, config, hard) && (!b || b.correct);
     trials.push({ block, seed, order: reversed ? "control-first" : "candidate-first",
       candidate: outcome.candidateReceipt, control: outcome.controlReceipt, candidateScore: score, controlScore });
+    if(config.version===3 && purpose!=="hidden") {
+      diagnostics.push(...gradients(candidate.artifact,"candidate",a.asi,config.descriptorGroups));
+      if(b) diagnostics.push(...gradients(control.artifact,"control",b.asi,config.descriptorGroups));
+    }
+    if(config.version===3 && paired) {
+      stopping=sequential(differences.filter(d=>d>minimum).length,index+1,e.trialCount,alpha,config.profile.criterion);
+      if(stopping.futile || stopping.pass) break;
+    }
   }
   const vector = record(Object.keys(observations[0].vector).map(id => [id, median(observations.map(x => x.vector[id]))]));
-  const instanceKeys = observations[0]?.instances ? Object.keys(observations[0].instances) : [];
+  const instanceKeys = config.version>=3
+    ? [...new Set(observations.flatMap(row=>Object.keys(row.instances ?? {})))]
+    : Object.keys(observations[0]?.instances ?? {});
   const instances = instanceKeys.length
     ? record(instanceKeys
       .map(id => [id, observations.map(x => x.instances?.[id]).filter(Number.isSafeInteger)])
@@ -639,15 +676,32 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
       .map(([id, vals]) => [id, median(vals)]))
     : null;
   const effect = differences.length ? median(differences) : null;
-  const significant = paired ? signTest(differences,
+  const significant = stopping ? {passed:stopping.pass,...(trials.length===e.trialCount && config.profile.criterion==="fixed" ? signTest(differences,minimum,alpha) : {})} : paired ? signTest(differences,
     purpose === "hidden" ? Math.max(e.minEffect, config.release.minimumGain) : e.minEffect,
     purpose === "hidden" ? e.alphaHidden : e.alphaPublic) : null;
   const released = purpose !== "hidden" || (effect > 0 && effect >= config.release.minimumGain);
   const decision = !gates ? "PUBLIC_INVARIANT_FAILED" :
     significant && !significant.passed ? "SIGN_TEST_FAILED" : !released ? "RELEASE_GAIN_FAILED" : "PASS";
-  return { vector, instances, effect, pNumerator: significant?.pNumerator ?? null, pDenominator: significant?.pDenominator ?? null,
+  return { ...(config.version===3 ? {gradients:retrieve(diagnostics),futile:stopping?.futile ?? false,
+    criterion:config.profile.criterion,eValue:stopping?.e?.toString() ?? null,
+    firstEndpoint:observations[0].vector[config.release.endpoint],samples:observations.map(x=>x.vector[config.release.endpoint])} : {}),vector, instances, effect, pNumerator: significant?.pNumerator ?? null, pDenominator: significant?.pDenominator ?? null,
     correct: gates, scalar: vector[combinedId(config)], checks, trials, receipts, decision,
     asi: observations.flatMap(item => item.asi) };
+}
+
+// One fixed public validation block shared by O, A, B, U and M. For
+// deterministic contracts this is exactly the normal validation score.
+export function attributionBlock(ctx, candidate) {
+  const e=ctx.config.evaluation;
+  const receipts=[];
+  const plan=options(ctx,"validation",e.validation,e.validation.cases,
+    hash("public-seed",[ctx.config.experimentKey,"validation"]),{block:"block-0",fresh:true,slot:"attribution"});
+  const out=trial(ctx,candidate,null,plan,false,receipts);
+  if (out.error) return {error:out.error,receipts};
+  const row=out.candidate;
+  const correct=floorsPass(row,ctx.config);
+  return {score:correct ? row.vector[combinedId(ctx.config)] : null,correct,
+    checks:row.checks, failures:row.asi, receipts};
 }
 
 export function evaluateBaseline(ctx, candidate, onProgress = null) {
@@ -668,7 +722,8 @@ export function evaluateBaseline(ctx, candidate, onProgress = null) {
   const { asi, instances, ...full } = confirm(ctx, candidate, null, { ticket: "baseline", purpose: "validation",
     split: e.validation, endpoint: combinedId(config), paired: false });
   onProgress?.("baseline_validation_done", { decision: full.decision, scalar: full.scalar, vector: full.vector, cases: e.validation.cases });
-  return resultFor(ctx, candidate, { ...full, anchor: anchorVector(early.results[0], e.anchors, e.coords),
+  return resultFor(ctx, candidate, { ...full, ...(config.version===3 ? {instances:instances ?? {},
+    ...(statistical(e) && full.samples?.length ? {bounds:qdBounds(full.samples,config)} : {})}:{}),anchor: anchorVector(early.results[0], e.anchors, e.coords),
     receipts: [receipt, ...full.receipts] });
 }
 
@@ -684,10 +739,12 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
   const guard = ctx.invoke([candidate], options(ctx, "guard", e.reflection, e.anchors, seed, { ...slotOpt, stage: "guard" }));
   receipts.push(guard.receipt);
   let asi = guard.results?.[0].asi ?? [];
+  let fidelity="F1";
+  const diagnostics=gradients(candidate.artifact,"candidate",asi,config.reflectionGroups);
   stages.guard = { passed: !guard.error && Boolean(guard.results?.[0]?.correct), checks: guard.results?.[0]?.checks ?? {}, error: guard.error ?? null };
   const fail = (decision, fields = {}) => {
     onProgress?.("eval_fail", { decision, stages });
-    return { evaluation: resultFor(ctx, candidate, { decision, receipts, ...fields }), asi, stages };
+    return { evaluation: resultFor(ctx, candidate, { decision, receipts, ...(config.version===3 ? {gradients:retrieve(diagnostics),fidelity}:{}),...fields }), asi, stages };
   };
   if (guard.error || !guard.results[0].correct) {
     return fail(guard.error ?? "GUARD_INVARIANT_FAILED", guard.failure ? { failure: guard.failure } : {});
@@ -699,6 +756,8 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
     ...(parent?.eval ? { reuseFromEval: parent.eval } : {}),
   });
   receipts.push(reference.receipt);
+  fidelity="F2";
+  diagnostics.push(...gradients(parent.artifact,"parent",reference.results?.[0].asi ?? [],config.reflectionGroups));
   if (reference.error || !reference.results[0].correct) {
     return fail(reference.error ?? "PARENT_SCREEN_FAILED", reference.failure ? { failure: reference.failure } : {});
   }
@@ -718,12 +777,14 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
     parentScalar: Number.isSafeInteger(previous.vector?.[cId]) ? previous.vector[cId] : null,
     parentInstances: previous.instances ?? null,
     candidateVector: observation.vector ?? null,
+    ...(config.version===3 ? {candidateEndpoint:observation.vector?.[config.release.endpoint] ?? null} : {}),
     candidateScalar: Number.isSafeInteger(observation.vector?.[cId]) ? observation.vector[cId] : null,
     candidateInstances: observation.instances ?? null,
     improved: false,
     rescued: false,
   };
   asi = [...asi, ...observation.asi];
+  diagnostics.push(...gradients(candidate.artifact,"candidate",observation.asi,config.reflectionGroups));
   if (!observation.correct) return fail("MINIBATCH_INCORRECT");
   const anchorOut = anchor(ctx, candidate, observation, cases, seed, receipts, retrySlot);
   if (anchorOut.error) return fail(anchorOut.error, anchorOut.failure ? { failure: anchorOut.failure } : {});
@@ -737,29 +798,83 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
     observation.correct && !improved;
   stages.minibatch.improved = improved;
   stages.minibatch.rescued = rescue;
-  if (!improved && !probe && !rescue) return fail("MINIBATCH_NO_GAIN", fields);
+  if (config.version===3) {
+    const decision=promote(ticket.calibration ?? [],observation.vector[config.release.endpoint],config,ticket.ordinal);
+    stages.promotion=decision;
+    if(!decision.promote) return fail("F2_PRUNED",fields);
+    fidelity="F3";
+    const expanded=screen(ctx,candidate,e.reflection.cases,seed,slotOpt);
+    receipts.push(expanded.receipt);
+    if(expanded.error || !expanded.results[0].correct) return fail(expanded.error ?? "EXPANDED_INCORRECT",fields);
+    diagnostics.push(...gradients(candidate.artifact,"candidate",expanded.results[0].asi,config.reflectionGroups));
+    if(ctx.critic) return fail("CRITIQUE_REQUESTED",fields);
+    fidelity="F4";
+  } else if (!improved && !probe && !rescue) return fail("MINIBATCH_NO_GAIN", fields);
   onProgress?.("validation_start", { cases: e.validation.cases, minibatch: stages.minibatch });
   const paired = statistical(e);
+  // Freeze the estimand before screening. The arm target steers proposals only.
+  const endpoint = config.version===3 && paired ? config.release.endpoint : ticket.target;
   const { asi: fullASI, instances: fullInstances, ...full } = confirm(ctx, candidate, paired ? control : e.rubric ? parent : null, {
-    ticket: ticket.id, purpose: "validation", split: e.validation, endpoint: ticket.target, paired, slot: retrySlot,
+    ticket: config.version===3 ? ticket.ordinal : ticket.id, purpose: "validation", split: e.validation, endpoint, paired, slot: retrySlot,
   });
+  if(config.version===3) {
+    if (ticket.cross?.union && full.decision==="PASS" && e.tier!=="deterministic") {
+      const measured=attributionBlock(ctx,candidate);
+      full.receipts.push(...measured.receipts);
+      if(measured.error) full.decision=measured.error;
+      else if(!measured.correct) full.decision="ATTRIBUTION_INCORRECT";
+      else full.attributionScore=measured.score;
+    }
+    full.instances=fullInstances ?? {};
+    full.gradients=retrieve([...diagnostics,...(full.gradients ?? [])]);
+    full.fidelity=fidelity;
+    if(paired && full.decision==="PASS") {
+      full.bounds=qdBounds(full.samples,config);
+      full.pairedGain=full.effect;
+      const archive=ctx.archive;
+      const base=ctx.history[archive.baseline];
+      const key=behaviorCell({...candidate,...full},base,config);
+      const incumbent=ctx.history[archive.behavioralArchive[key]?.winner ?? archive.front[0]];
+      if(incumbent?.bounds && (archive.behavioralArchive[key] || full.scalar>=incumbent.scalar)) {
+        const other=[...incumbent.samples];
+        const extraSamples=[];
+        for(let i=0;i<config.profile.resamples && replacement(full.bounds,qdBounds(other,config))==="resample";i++) {
+          const block="qd-"+i;
+          const plan=options(ctx,"validation",e.validation,e.validation.cases,hash("qd",[config.experimentKey,ticket.ordinal,retrySlot,i]),{block,fresh:true});
+          const extra=trial(ctx,candidate,incumbent,plan,i%2===1,full.receipts);
+          if(extra.error || !floorsPass(extra.candidate,config) || !extra.control.correct) {
+            full.decision=extra.error ?? "PUBLIC_INVARIANT_FAILED";
+            break;
+          }
+          full.samples.push(extra.candidate.vector[config.release.endpoint]);
+          other.push(extra.control.vector[config.release.endpoint]);
+          extraSamples.push(other.at(-1));
+          full.bounds=qdBounds(full.samples,config);
+          full.resampled={artifact:incumbent.artifact,samples:extraSamples};
+        }
+      }
+    }
+  }
   stages.validation = {
     cases: e.validation.cases,
     vector: full.vector ?? null,
+    ...(config.version===3 ? {firstEndpoint:full.firstEndpoint ?? null} : {}),
     scalar: Number.isSafeInteger(full.scalar) ? full.scalar : null,
     instances: fullInstances ?? null,
     checks: full.checks ?? {},
     effect: full.effect ?? null,
   };
   onProgress?.("validation_done", { decision: full.decision, stages });
-  return { evaluation: resultFor(ctx, candidate, { ...full, anchor: anchorScores, endpoint: ticket.target,
+  return { evaluation: resultFor(ctx, candidate, { ...full, anchor: anchorScores, endpoint,
     control: (paired ? control : e.rubric ? parent : null)?.artifact ?? null, receipts: [...receipts, ...full.receipts] }),
   asi: [...asi, ...fullASI], stages };
 }
 
 export function evaluateRelease(ctx, candidate, baseline) {
+  validateInputs(ctx.config,ctx.inputs);
+  validateRunners(ctx.config.repo,ctx.config,ctx.inputs);
   const { config } = ctx;
-  const { asi, instances, ...full } = confirm(ctx, candidate, baseline, { ticket: candidate.ticket, purpose: "hidden",
+  const { asi, instances, ...full } = confirm(ctx, candidate, baseline, { ticket: ctx.ordinal(candidate.ticket), purpose: "hidden",
     split: ctx.inputs.hidden.split, endpoint: config.release.endpoint, paired: statistical(config.evaluation),
     releaseFloors: config.release.floors });
   return resultFor(ctx, candidate, { ...full, endpoint: config.release.endpoint, control: baseline.artifact });
@@ -785,7 +900,7 @@ export function verifyBundleSnapshot(store, config, id) {
       entries.delete(delta.path);
     } else {
       const data = fs.readFileSync(localPath(directory, `files/${delta.path}`));
-      requireThat(sha256(data) === delta.after && [0o644, 0o755].includes(delta.modeAfter),
+      requireThat(sha256(data) === delta.after && Number.isSafeInteger(delta.modeAfter) && delta.modeAfter>=0 && delta.modeAfter<=0o777,
         "BUNDLE_FILE_MAP_MISMATCH", delta.path, 3);
       entries.set(delta.path, [delta.path, delta.modeAfter, data.length, delta.after]);
     }
@@ -821,11 +936,18 @@ export function verifyEvaluation(ctx, candidate, bundle, planEpoch, seat) {
   const { expected } = verifyBundleSnapshot(ctx.store, config, bundle);
   const e = config.evaluation;
   const deterministic = e.tier === "deterministic";
-  const seed = deterministic ? hash("public-seed", [config.seed, "validation"]) :
-    hash("replay-seed", [config.seed, candidate.ticket, planEpoch, seat]);
+  const seed = deterministic ? hash("public-seed", [(config.experimentKey ?? config.seed), "validation"]) :
+    hash("replay-seed", [(config.experimentKey ?? config.seed), ctx.ordinal(candidate.ticket), planEpoch, seat]);
   const execution = ctx.invoke([candidate], options(ctx, "replay", e.validation, e.validation.cases, seed, {
     runner: e.verifierRunner, block: deterministic ? "block-0" : `replay-${seat}`, fresh: true, stage: "replay",
   }));
+  const passed=replayPassed(ctx,candidate,expected,execution);
+  return { passed, execution: execution.receipt, error: execution.error ?? (passed ? null : "REPLAY_MISMATCH") };
+}
+
+export function replayPassed(ctx,candidate,expected,execution) {
+  const {config}=ctx;
+  const deterministic=config.evaluation.tier==="deterministic";
   const observed = execution.results?.[0];
   let evidenceOk = true;
   if (deterministic && config.evaluationPolicy?.publicGeneration === "shared-prefix-v1") {
@@ -835,10 +957,9 @@ export function verifyEvaluation(ctx, candidate, bundle, planEpoch, seat) {
     const observedDigest = observed?.evidenceDigest ?? null;
     evidenceOk = isHash(expectedDigest) && isHash(observedDigest) && observedDigest === expectedDigest;
   }
-  const passed = Boolean(observed && floorsPass(observed, config) && evidenceOk && (deterministic
+  return Boolean(!execution.error && observed && floorsPass(observed, config) && evidenceOk && (deterministic
     ? canonical(observed.vector) === canonical(expected.vector) && canonical(observed.checks) === canonical(expected.checks)
     : auditPanels(ctx, candidate, expected)));
-  return { passed, execution: execution.receipt, error: execution.error ?? (passed ? null : "REPLAY_MISMATCH") };
 }
 
 export function validateRunners(repo, config, inputs) {

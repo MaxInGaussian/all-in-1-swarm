@@ -111,6 +111,7 @@ export function parseJSON(input, { decimals = false, spans = false } = {}) {
       if (!token) fail();
       pos += token.length;
       type = token === "null" ? "null" : /^[tf]/.test(token) ? "boolean" : "number";
+      if (type === "number" && !decimals) requireThat(/^(?:0|-?[1-9]\d*)$/.test(token),"UNSAFE_NUMBER");
       value = type !== "number" ? JSON.parse(token) : decimals ? new Decimal(token) : Number(token);
       if (!decimals && type === "number") requireThat(Number.isSafeInteger(value), "UNSAFE_NUMBER");
     }
@@ -224,10 +225,10 @@ export function normalize(raw, low, high, direction = "max") {
   return Number(divide((direction === "min" ? total - offset : offset) * BigInt(MILLION), total));
 }
 
-export function weightedDraw(weights, seed, ticket, purpose) {
+export function weightedDraw(weights, seed, ticket, purpose, version = 3) {
   const entries = Object.entries(weights).filter(([, p]) => p > 0n)
     .sort(([a], [b]) => compare(a, b))
-    .map(([id, p]) => [id, divide(p, 10n ** 6n) || 1n]);
+    .map(([id, p]) => [id, version >= 3 ? p : divide(p, 10n ** 6n) || 1n]);
   const total = entries.reduce((sum, [, weight]) => sum + weight, 0n);
   const size = 1n << 256n;
   requireThat(total > 0n && total <= size, "INVALID_WEIGHTS");
@@ -242,3 +243,6 @@ export function weightedDraw(weights, seed, ticket, purpose) {
     }
   }
 }
+
+export const experimentKey = c => hash("experiment",[c.seed,c.baseline,c.mode,c.profile,c.evaluation,c.release,c.scope,c.initialArms]);
+export const executionKey = (c,requestId) => hash("execution",[c.experimentKey,c.runId,requestId]);

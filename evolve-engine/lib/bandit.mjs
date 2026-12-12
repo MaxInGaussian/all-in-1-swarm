@@ -1,6 +1,13 @@
 import { SCALE, compare, div, exp, fromQ, ln, mul, record, sqrt, toQ } from "./canonical.mjs";
 import { combinedId, coordinateWeights } from "./contract.mjs";
+import { observedGain } from "./objectives.mjs";
 import { envelope } from "./archive.mjs";
+
+export function effectiveReward(dispatch) {
+  if(!dispatch.attributions?.length || dispatch.reward==null) return dispatch.reward;
+  const contribution=dispatch.attributions.reduce((s,x)=>s+x.phi,0)/dispatch.attributions.length;
+  return Math.max(-1e6,Math.min(1e6,Math.round((dispatch.reward+contribution)/2)));
+}
 
 function estimate(arm, history, ordinal, profile) {
   let count = 0n;
@@ -19,7 +26,7 @@ function estimate(arm, history, ordinal, profile) {
     money += weight * BigInt(dispatch.money);
     if (dispatch.reward !== null && Number.isSafeInteger(dispatch.reward)) {
       count += weight;
-      quality += mul(weight, fromQ(dispatch.reward));
+      quality += mul(weight, fromQ(effectiveReward(dispatch)));
     }
   }
   return {
@@ -141,6 +148,7 @@ export function chooseOperators({ arms, historicalArms, dispatches, tickets, rou
 }
 
 export function reward(child, parents, baseline, config) {
+  if (config.version===3) return relativeReward(child,parents[0] ?? baseline,config);
   if (!child || !Number.isSafeInteger(child.scalar) || !child.vector) return 0;
   const weights = coordinateWeights(config.evaluation.coords);
   const ceiling = envelope(parents, baseline, config.evaluation.coords);
@@ -155,4 +163,20 @@ export function reward(child, parents, baseline, config) {
 export function assignCredit(amount, assisted) {
   const proposer = assisted ? toQ(mul(fromQ(amount), fromQ(750000))) : amount;
   return { proposer, research: assisted ? amount - proposer : 0 };
+}
+
+export function relativeReward(child,parent,config,{hvQ=0,qdQ=0,hv=hvQ/1e6,qd=qdQ/1e6,novelty=0}={},{paired:useMatched=true}={}) {
+  if (!child?.vector || child.correct===false) return -250000;
+  const paired=useMatched && config.version===3 && child.pairedGain!=null;
+  const relative=id=>{
+    if(!paired) return (child.vector[id]-parent.vector[id])/Math.max(50000,1e6-parent.vector[id]);
+    // Other dimensions have no paired estimate. Their hard floors still apply.
+    if(id!==config.release.endpoint) return 0;
+    const gain=observedGain(child,parent,config);
+    return gain/Math.max(50000,1e6-child.vector[id]+gain);
+  };
+  const dimensions=config.evaluation.coords;
+  const regression=dimensions.reduce((s,{id})=>s+Math.max(0,-relative(id)-.002),0)/dimensions.length;
+  const endpoint=Math.tanh(relative(config.release.endpoint));
+  return Math.round(1e6*Math.max(-1,Math.min(1,.7*endpoint+.15*hv+.1*qd+.05*novelty-.25*regression)));
 }

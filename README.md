@@ -21,6 +21,27 @@
   <em>Left: <code>/all-in-1-swarm</code> live terminal flow · Right: <code>agy</code> Commander Bee dispatching parallel provider bees &amp; cross-model verification</em>
 </p>
 
+## Before installing
+
+Install Git and Node.js 20+ and sign in to the CLIs you plan to use. Provider requests can incur charges. Codex read-only uses the vendor sandbox. Coding readonly can rely on tool restrictions or advisory plan mode. Use OS isolation for untrusted code. Feishu global permission changes require explicit opt-in.
+
+Remote installs use ~/.local/share/all-in-1-swarm/source/ and state/{evolve,feishu}/ under the same parent. Legacy state is copied once and retained. Local checkouts stay in place. Evolve uses adaptive islands for discovery. Optimize adjusts the edit radius around an eligible incumbent. Set config.schema_version to 3 for these policies. Feishu accepts /evolve and /optimize with status, log, report, why, budget, stop, resume and apply.
+
+Both worker bridges default to read-only access. Request `sandbox: "workspace-write"` for Codex or `mode: "edit"` for coding-bridge explicitly when editing. The init example contains a fresh private coordinator key. Keep it outside your repo, complete the interview and replace the example runner, hashes and preflight before planning.
+
+```sh
+all-in-1-swarm doctor
+all-in-1-swarm version
+all-in-1-swarm refresh-binaries
+all-in-1-swarm-evolve doctor
+all-in-1-swarm-evolve schema init
+all-in-1-swarm-evolve example --mode optimize
+all-in-1-swarm-evolve plan --input /path/to/private-init.json
+all-in-1-swarm-evolve log --run ID --tail 5
+all-in-1-swarm-evolve report --run ID
+# all-in-1-swarm uninstall --keep-state
+```
+
 ## ⚡ 30-Second Quick Start
 
 **macOS / Linux:**
@@ -60,7 +81,7 @@ and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credenti
 
 - **A genuinely heterogeneous team** — Codex, Claude, Grok (xAI/SuperGrok OAuth), Cursor Agent CLI (multi-model under one Cursor subscription), Devin CLI (SWE-family + frontier models under one Devin subscription), GLM, MiniMax, DeepSeek, Kimi, Qwen, MiMo, Hy4, OpenRouter, native Gemini, plus any custom gateway you add later.
 - **True parallelism** — every coding bee edits its own isolated `workspace: "share"` copy and reports over the live Swarm Message Board.
-- **Adversarial verification** — a *different model family* audits the diff and runs the real test suite before anything lands.
+- **Adversarial verification** — use an independent reviewer and run the real tests. Choose a different family when it adds value and is ready. Independent samples from one family are also valid.
 - **Specialized routing** — web search stays on Antigravity's native Google Search; raster images go to Codex `image_gen`.
 - **Graceful degradation & native `/swarm` fallback** — fresh preflight on every run skips unlogged-in OAuth or missing-key providers (never spawning broken workers), and falls back seamlessly to Antigravity's original native `/swarm` if zero external providers are ready.
 
@@ -95,7 +116,7 @@ Both skills use the zero-dependency `all-in-1-swarm-evolve` CLI on Node 20 or la
 | **Model Diversity** | Gemini family only | **15 built-in external providers (`codex` + 14 `coding-bridge` built-ins) + native Gemini + unlimited custom `<PREFIX>_*`** |
 | **Subscription Reuse** | Antigravity quota only | Reuses existing **ChatGPT Plus/Pro, Claude Pro/Max, Grok (xAI/SuperGrok), Cursor Agent CLI, Devin CLI, & CN/Global Coding Plans** |
 | **Auth & Official CLI Safety** | N/A | Invokes official local `codex`, `claude`, `grok` (`grok-build`), `cursor-agent` (`agent`), and `devin` CLIs directly — **no third-party OAuth reverse proxies, no token scraping** |
-| **Cross-Model Review** | Same model family reviews itself | **True cross-family adversarial `@verifier` fix loops** on real diffs + real test suites |
+| **Cross-Model Review** | Same model family reviews itself | **Independent `@verifier` fix loops**, cross-family when appropriate, on real diffs + real test suites |
 | **Specialized Routing** | One model for everything | Web search pinned to **Antigravity native Google Search**; raster image gen prioritized to **Codex `image_gen`** |
 | **Swarm Child-Worker MCP** | MCP blocked inside child workers | **Dual-mode MCP + `~/.local/bin/{codex-bridge,coding-bridge}` CLI shims** sidestep child-worker MCP restrictions transparently |
 | **Mobile IM Control** | Desktop CLI / IDE only | **Built-in Feishu (`lark-cli`) Mobile Bridge** — `/new`, `/resume` picker, iterative follow-ups & real-time color-coded Swarm Board Interactive Cards |
@@ -114,7 +135,7 @@ providers** — plus native Gemini & Google Search, plus unlimited custom `<PREF
 
 | Provider | Auth | Default model | Best at |
 | :--- | :--- | :--- | :--- |
-| `codex` | ChatGPT OAuth | `gpt-6.2-sol` | Deep coding, strict review, raster images |
+| `codex` | ChatGPT OAuth | Configured Codex CLI model (e.g. `gpt-6.2-sol`) | Deep coding, strict review, raster images |
 | `claude-oauth` | Claude Pro/Max | CLI default | Long-context architecture & audits |
 | `grok-oauth` | xAI/SuperGrok OAuth (`grok login`) | CLI default *(or `GROK_OAUTH_MODEL`)* | Architecture, code & debug with fast reasoning — no API-key billing |
 | `cursor-oauth` | Cursor OAuth (`cursor-agent login`) | CLI default *(or `CURSOR_OAUTH_MODEL` / per-call slug)* | Multi-model coding & cross-model review under a single Cursor subscription |
@@ -132,7 +153,7 @@ providers** — plus native Gemini & Google Search, plus unlimited custom `<PREF
 | `gemini` | Native | Antigravity default | Search, orchestration, shell workers |
 
 Everything is exposed as `@<provider>-worker` bees. API providers are hot-reloaded from
-`~/.config/coding-bridge.env` and verified once per credential fingerprint via a cached
+`~/.config/coding-bridge.env` and verified by configuration fingerprint via a cached
 `POST <BASE_URL>/v1/messages` probe; the OAuth providers are detected from their official CLI sessions
 (`claude auth status` for `claude-oauth`, `grok models` for `grok-oauth`, `cursor-agent status` for `cursor-oauth`, `devin auth status` for `devin-oauth`) and never need an API key.
 
@@ -162,7 +183,7 @@ bees from the verified provider list based on capability, context size, and curr
 
 | Provider *(aliases)* | Auth Mode | Default Model | Global Endpoint | China / Plan Endpoint |
 | :--- | :--- | :--- | :--- | :--- |
-| **`codex`** | ChatGPT OAuth (`codex login`) | `gpt-6.2-sol` | Local Codex CLI | — |
+| **`codex`** | ChatGPT OAuth (`codex login`) | Configured Codex CLI model (e.g. `gpt-6.2-sol`) | Local Codex CLI | — |
 | **`claude-oauth`** *(claude)* | Native `claude login` | Claude CLI default *(or `CLAUDE_OAUTH_MODEL`)* | First-party Anthropic | — |
 | **`grok-oauth`** *(grok-build, xai-oauth)* | Native `grok login` (xAI/SuperGrok subscription) | `grok` CLI default *(or `GROK_OAUTH_MODEL`)* | Local `grok` (`grok-build`) CLI | — |
 | **`cursor-oauth`** *(cursor, cursor-agent, cursor-cli)* | Native `cursor-agent login` (Cursor subscription) | Cursor CLI default *(or `CURSOR_OAUTH_MODEL`)* | Local `cursor-agent` (`agent`) CLI | — |
@@ -218,9 +239,9 @@ CORP_GW_ROLE=Internal codebase auditing and compliance verification
 
 **First-run cached `/v1/messages` probe.** On startup, `/all-in-1-swarm` calls `coding_bridge_status(verify_new: true)`:
 
-1. Each new or changed provider — keyed by a SHA-256 fingerprint of `base_url | model | api_key` — is probed **once** with a 16-token `POST <BASE_URL>/v1/messages` (`x-api-key` + `anthropic-version: 2023-06-01`).
-2. A provider joins `ready_providers` only if it returns HTTP `200` with a valid Anthropic Messages body (`type: "message"` or a `content` array). OpenAI-style `choices` payloads, `401`s, and bad model ids fail loudly with actionable diagnostics.
-3. Verified fingerprints are cached in `~/.gemini/antigravity/plugin_data/coding-bridge/probe-cache.json` (`0600`), so later runs incur zero probe latency. Pass `force_verify: true` to re-test.
+1. New or expired API entries receive a 16-token `POST <BASE_URL>/v1/messages` probe. The cache key includes provider, authentication mode, endpoint, model, credential and CLI version.
+2. A provider joins `ready_providers` only if it returns an HTTP `2xx` success status with a valid Anthropic Messages body (`type: "message"` or a `content` array). OpenAI-style `choices` payloads, `401`s, and bad model ids fail loudly with actionable diagnostics.
+3. Verified fingerprints are cached in `~/.gemini/antigravity/plugin_data/coding-bridge/probe-cache.json` (`0600`), with a 12-hour lifetime for successful probes and 20 seconds for failures. Pass `force_verify: true` to re-test.
 
 </details>
 
@@ -258,7 +279,7 @@ Antigravity Native Swarm Coordinator (your main model)
   │
   ├── @glm-worker / @minimax-worker / @<custom>-worker   [Shell worker | workspace: "share"]
   │     └── coding-bridge  (Node.js stdlib, 0 npm deps)
-  │           └── Isolated `claude --bare -p` subprocess (per-process env injection)
+  │           └── Isolated `claude -p` subprocess (per-process env injection)
   │                 └── Any Anthropic Messages API endpoint (`POST <BASE_URL>/v1/messages`)
   │
   ├── @web-researcher   [Native Antigravity | workspace: "inherit"]
@@ -277,21 +298,25 @@ Antigravity Native Swarm Coordinator (your main model)
 
 **Dual-mode MCP + CLI.** Antigravity blocks MCP server access inside child Swarm worker sessions. Both bridges therefore run identically as **stdio MCP servers** (regular chats and the Coordinator) *and* as **local CLI binaries** — `~/.local/bin/codex-bridge` and `~/.local/bin/coding-bridge`, installed by `install.sh`. Every worker drives external models independently at true parallelism, and no MCP permission error ever surfaces to you.
 
-**`claude --bare -p` isolation.** API providers run under `--bare`, which ignores your OS keychain, Claude OAuth session, global hooks, plugins, LSP, auto-memory, and `CLAUDE.md`. Per-child env injection sets `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, while deleting `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, and Bedrock/Vertex/Foundry flags. Your personal Claude Code account is never polluted.
+**`claude --bare -p` isolation.** Only `api_key` providers run under `--bare`, which ignores your OS keychain, Claude OAuth session, global hooks, plugins, LSP, auto-memory, and `CLAUDE.md`. Per-child env injection sets `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, while deleting `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, and Bedrock/Vertex/Foundry flags. Bearer mode sets `ANTHROPIC_AUTH_TOKEN` and an empty `ANTHROPIC_API_KEY`. Bearer and Claude OAuth omit `--bare` and use strict MCP configuration and empty `--setting-sources`. Use an OS sandbox for untrusted code.
 
-**`grok -p` isolation (`grok-oauth`).** `coding-bridge` runs the official `grok` (`grok-build`) CLI directly as a local subprocess — zero third-party OAuth proxies — as `grok -p <prompt> --output-format json --cwd <PATH> [-m <MODEL>] [--reasoning-effort <LEVEL>]`, and resumes sessions with `-r <sessionId>`. The bridge deletes `XAI_API_KEY` and `GROK_API_KEY` from the subprocess environment, so authentication always comes from the CLI's own `~/.grok/auth.json` (`grok login`) and never falls back to API-key billing. `--disable-web-search` is passed by default in every mode (web search stays on native Antigravity). For `readonly` and `review`, `grok` additionally runs with `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` — OS-level Seatbelt/Landlock read-only filesystem confinement plus a network block and a read/search/list tool allowlist — and because terminal access is off in that mode, the bridge supplies the requested git diff inline for reviews (untracked file contents are not included).
+API dispatch requires a fresh successful check. Use `coding-bridge status --args '{"verify_new":true}'` to authorize API probes. CLI status skips new API probes unless `verify_new` or `force_verify` is explicitly true. Include `state:"READY"` on every v3 arm and reviewer at each preflight. Preserve unsigned v3 snapshots for inspection and start a new run to continue work.
+
+Pipe `{"verify_new":false}` to `coding-bridge status` to skip new API probes. Use `--stdin` for delayed input. The doctor command defaults to offline checks. Only workspace reviews include non-ignored untracked file contents. Complete reviews split at file boundaries into up to 16 parts of 80,000 bytes each. Review the entire change locally if coverage is incomplete.
+
+**`grok -p` isolation (`grok-oauth`).** `coding-bridge` runs the official `grok` (`grok-build`) CLI directly as a local subprocess — zero third-party OAuth proxies — as `grok -p <prompt> --output-format json --cwd <PATH> [-m <MODEL>] [--reasoning-effort <LEVEL>]`, and resumes sessions with `-r <sessionId>`. The bridge deletes `XAI_API_KEY` and `GROK_API_KEY` from the subprocess environment, so authentication always comes from the CLI's own `~/.grok/auth.json` (`grok login`) and never falls back to API-key billing. `--disable-web-search` is passed by default in every mode (web search stays on native Antigravity). For `readonly` and `review`, `grok` additionally runs with `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` — OS-level Seatbelt/Landlock read-only filesystem confinement plus a network block and a read/search/list tool allowlist — and because terminal access is off in that mode, the bridge supplies the requested git diff inline for reviews (untracked files are included for workspace reviews).
 
 **`cursor-agent -p` isolation (`cursor-oauth`).** `coding-bridge` runs the official `cursor-agent` (`agent`) CLI directly as a local subprocess as `cursor-agent -p --output-format json --workspace <PATH> --trust [--model <SLUG>] [--resume <SESSION_ID>]`, piping prompts via `stdin` (so large prompts and diffs never hit OS `argv` length limits). The bridge deletes `CURSOR_API_KEY` and `GROK_BUILD_API_KEY` from the subprocess environment so authentication always uses the local Cursor subscription OAuth (`cursor-agent login`). Passing `--trust` avoids `Workspace Trust Required` failures in fresh `workspace: "share"` Swarm copies. For `readonly` and `review`, `cursor-agent` runs with `--trust --mode plan` (no `--force`) with the requested git diff supplied inline; for `accept-edits` it runs with `--trust --force --sandbox enabled`; for `edit` it runs with `--trust --force`.
 
-**`devin -p` isolation (`devin-oauth`).** `coding-bridge` runs the official `devin` CLI directly as a local subprocess with cwd set to the target directory: `devin -p --prompt-file <TMPFILE> --permission-mode <MODE> --export <TMPFILE> [--model <M>] [--resume <SESSION_ID>]`. The prompt goes into a `0600` temp file (removed afterwards) so large prompts and diffs never hit OS `argv` length limits; stdout is the final message, while `session_id` (human-readable ids like `sable-beauty`) and token usage come from the exported ATIF JSON, and `coding_agent_reply` resumes via `--resume`. The bridge deletes `DEVIN_API_KEY`, `DEVIN_ORG_ID`, `DEVIN_PERMISSION_MODE`, `WINDSURF_API_KEY`, and `CODEIUM_API_KEY` from the subprocess environment so authentication always comes from the CLI's own `devin auth login` credentials (`~/.local/share/devin/credentials.toml`) and never falls back to API/org-token billing. `edit` maps to `--permission-mode dangerous` (auto-approves all tools — use only in isolated `workspace: "share"` copies), `accept-edits` to `accept-edits`, and `readonly` and `review` to `normal` — in non-interactive `-p` mode any tool call needing confirmation (writes, shell, web) is auto-rejected while reads are allowed; for reviews the bridge supplies the requested git diff inline (untracked file contents are not included). Devin has no web-search-disable flag, so non-readonly runs get an explicit "do not use web search/fetch" instruction unless `allow_web_search: true` (web search stays on native Antigravity). `devin -p` refuses directories you have not trusted (e.g. fresh swarm worktrees): trust the directory once by running `devin` interactively there, or explicitly opt in with `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false` (passes `--respect-workspace-trust false`; unset by default, which keeps the CLI's workspace-trust protection). `accept-edits` auto-approves file write/edit tool calls but still rejects shell commands in non-interactive mode, so workers that must run builds or tests should use `edit` inside their isolated `workspace: "share"` copy.
+**`devin -p` isolation (`devin-oauth`).** `coding-bridge` runs the official `devin` CLI directly as a local subprocess with cwd set to the target directory: `devin -p --prompt-file <TMPFILE> --permission-mode <MODE> --export <TMPFILE> [--model <M>] [--resume <SESSION_ID>]`. The prompt goes into a `0600` temp file (removed afterwards) so large prompts and diffs never hit OS `argv` length limits; stdout is the final message, while `session_id` (human-readable ids like `sable-beauty`) and token usage come from the exported ATIF JSON, and `coding_agent_reply` resumes via `--resume`. The bridge deletes `DEVIN_API_KEY`, `DEVIN_ORG_ID`, `DEVIN_PERMISSION_MODE`, `WINDSURF_API_KEY`, and `CODEIUM_API_KEY` from the subprocess environment so authentication always comes from the CLI's own `devin auth login` credentials (`~/.local/share/devin/credentials.toml`) and never falls back to API/org-token billing. `edit` maps to `--permission-mode dangerous` (auto-approves all tools — use only in isolated `workspace: "share"` copies), `accept-edits` to `accept-edits`, and `readonly` and `review` to `normal` — in non-interactive `-p` mode any tool call needing confirmation (writes, shell, web) is auto-rejected while reads are allowed; for reviews the bridge supplies the requested git diff inline (untracked files are included for workspace reviews). Devin has no web-search-disable flag, so non-readonly runs get an explicit "do not use web search/fetch" instruction unless `allow_web_search: true` (web search stays on native Antigravity). `devin -p` refuses directories you have not trusted (e.g. fresh swarm worktrees): trust the directory once by running `devin` interactively there, or explicitly opt in with `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false` (passes `--respect-workspace-trust false`; unset by default, which keeps the CLI's workspace-trust protection). `accept-edits` auto-approves file write/edit tool calls but still rejects shell commands in non-interactive mode, so workers that must run builds or tests should use `edit` inside their isolated `workspace: "share"` copy.
 
 **Permission modes mapped to swarm roles**
 
 | `mode` | Claude CLI flags (API & `claude-oauth`) | Grok CLI flags (`grok-oauth`) | Cursor CLI flags (`cursor-oauth`) | Devin CLI flags (`devin-oauth`) | Intended role |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `"edit"` *(default)* | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions` | `--always-approve` | `--trust --force` | `--permission-mode dangerous` | Coding workers inside isolated `workspace: "share"` copies |
+| `"edit"` | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions` | `--always-approve` | `--trust --force` | `--permission-mode dangerous` | Coding workers inside isolated `workspace: "share"` copies |
 | `"accept-edits"` | `--permission-mode acceptEdits --permission-prompts none` | `--permission-mode acceptEdits` | `--trust --force --sandbox enabled` | `--permission-mode accept-edits` | Edit-focused / sandboxed workers |
-| `"readonly"` | `--permission-mode dontAsk --allowedTools Read Grep Glob "Bash(git status*)" "Bash(git diff*)" "Bash(git show*)" "Bash(git log*)" --disallowedTools Edit Write NotebookEdit` | `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` | `--trust --mode plan` | `--permission-mode normal` | Read-only investigators and `@verifier` |
+| `"readonly"` *(default)* | `--permission-mode dontAsk --allowedTools Read Grep Glob "Bash(git status*)" "Bash(git diff*)" "Bash(git show*)" "Bash(git log*)" --disallowedTools Edit Write NotebookEdit` | `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` | `--trust --mode plan` | `--permission-mode normal` | Read-only investigators and `@verifier` |
 
 **Security.** No token scraping and no third-party OAuth reverse proxies: `codex-bridge` shells out to the official local Codex CLI, `claude-oauth` to the official `claude login` session, `grok-oauth` to the official `grok` (`grok-build`) CLI with its built-in `grok login` OAuth, `cursor-oauth` to the official `cursor-agent` (`agent`) CLI with its built-in `cursor-agent login` OAuth, and `devin-oauth` to the official `devin` CLI with its built-in `devin auth login` OAuth. `grok-oauth` strips `XAI_API_KEY` / `GROK_API_KEY`, `cursor-oauth` strips `CURSOR_API_KEY` / `GROK_BUILD_API_KEY`, and `devin-oauth` strips `DEVIN_API_KEY` / `DEVIN_ORG_ID` / `DEVIN_PERMISSION_MODE` / `WINDSURF_API_KEY` / `CODEIUM_API_KEY`. Credentials live only in `~/.config/coding-bridge.env` (`0600`), in per-subprocess env vars, and in the official CLIs' own auth stores (`~/.codex/`, `~/.claude/`, `~/.grok/`, Cursor CLI auth store, Devin CLI auth store). Read the threat model and reporting policy in [SECURITY.md](SECURITY.md).
 
@@ -341,6 +366,8 @@ all-in-1-swarm-feishu start    # listen for Feishu IM events & stream Swarm card
 
 **Live Swarm Cards**
 
+Start Evolve and Optimize interviews by direct message. These detailed cards are for direct messages. Group updates show progress and scores. They withhold workspace names, task text, worker posts, approval details, final responses and overflow messages. File paths appear only when someone requests an apply preview.
+
 - **Live Dashboard Card** — patched in place (coalesced throttle + hash-skip + 24 KB UTF-8 envelope cap) showing goal, status color, elapsed time, worker roster, and latest board snippet.
 - **Per-Worker Board Cards** — color-coded by provider/role (`codex`, `claude`, `grok`, `glm`, `minimax`, `verifier`, etc.) and threaded under your task message (`FEISHU_STREAM_BRIEFS=compact` streams `[done]`, approvals, `@verifier`, blockers, errors & questions while keeping routine briefs on the dashboard).
 - **Final Completion / Error Card** — coordinator summary, duration, token usage, short session ID, and automatic follow-up markdown message if output overflows the card budget.
@@ -375,6 +402,10 @@ cd all-in-1-swarm
 
 `install.sh` copies both plugins into `~/.gemini/config/plugins/`, pins absolute `node` / `codex` / `claude` paths (plus `GROK_BIN` / `CURSOR_BIN` / `DEVIN_BIN` when detected) into the installed `mcp_config.json`, writes the `~/.local/bin` CLI shims, installs `evolve-engine` in `~/.gemini/config/`, symlinks the three Swarm skills into `~/.gemini/config/skills/`, seeds `~/.config/coding-bridge.env` at `0600` without overwriting existing keys, and validates with `agy plugin validate --strict` when `agy` is present.
 
+Upgrades validate staged runtimes and launchers before swapping them into place. Previous versions are retained with a `.previous-` suffix. Preserve legacy workspaces for in-flight tickets. Run `all-in-1-swarm refresh-binaries` to update MCP configuration and launchers together, then `all-in-1-swarm doctor` to verify them.
+
+Engine `status --brief` and `status --compact` are equivalent. Reports attribute spending in the contract currency to `byProvider` and `byBillingPool`. The optional `billingPool` groups costs for reporting and defaults to the provider. The engine enforces global and per-dispatch budgets. Pools have no independent quotas.
+
 **Manual copy / symlink**
 
 ```bash
@@ -389,8 +420,10 @@ ln -sfn ~/.gemini/config/evolve-engine/bin/all-in-1-swarm-evolve.mjs ~/.local/bi
 ln -sfn "$(pwd)/skills/all-in-1-swarm" ~/.gemini/config/skills/all-in-1-swarm
 ln -sfn "$(pwd)/skills/all-in-1-swarm-evolve" ~/.gemini/config/skills/all-in-1-swarm-evolve
 ln -sfn "$(pwd)/skills/all-in-1-swarm-optimize" ~/.gemini/config/skills/all-in-1-swarm-optimize
-cp coding-bridge.env.example ~/.config/coding-bridge.env
-chmod 600 ~/.config/coding-bridge.env
+if [ ! -e ~/.config/coding-bridge.env ] && [ ! -L ~/.config/coding-bridge.env ]
+then
+  (umask 077; set -C; cat coding-bridge.env.example > ~/.config/coding-bridge.env)
+fi
 ```
 
 *On macOS GUI apps where `/opt/homebrew/bin` is off the default launchd `PATH`, replace `"command": "node"` with your `which node` path in each installed `mcp_config.json`.*
@@ -437,11 +470,11 @@ Call codex_status and coding_bridge_status(verify_new=true) and summarize all re
 rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge ~/.gemini/config/feishu-bridge
 rm -rf ~/.gemini/config/evolve-engine
 rm -f  ~/.gemini/config/skills/{all-in-1-swarm,all-in-1-swarm-evolve,all-in-1-swarm-optimize}
-rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve}
+rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve,all-in-1-swarm}
 # optional: rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
-# optional: rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.local/share/all-in-1-swarm/feishu-bridge
+# optional: rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.local/share/all-in-1-swarm/state/feishu
 # Optionally remove saved evolution runs and worker workspaces.
-# rm -rf ~/.local/share/all-in-1-swarm/evolve ~/.local/share/all-in-1-swarm/evolve.workspaces
+# rm -rf ~/.local/share/all-in-1-swarm/state/evolve ~/.local/share/all-in-1-swarm/state/evolve.workspaces
 ```
 
 **Uninstall (Windows PowerShell)**
@@ -452,7 +485,7 @@ foreach ($s in @('all-in-1-swarm', 'all-in-1-swarm-evolve', 'all-in-1-swarm-opti
   $p = "$env:USERPROFILE\.gemini\config\skills\$s"
   if (Test-Path $p) { [System.IO.Directory]::Delete($p) }
 }
-Remove-Item -Force "$env:USERPROFILE\.local\bin\codex-bridge.cmd", "$env:USERPROFILE\.local\bin\coding-bridge.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-feishu.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-evolve.cmd" -ErrorAction SilentlyContinue
+Remove-Item -Force "$env:USERPROFILE\.local\bin\codex-bridge.cmd", "$env:USERPROFILE\.local\bin\coding-bridge.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-feishu.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-evolve.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm.cmd" -ErrorAction SilentlyContinue
 ```
 
 </details>

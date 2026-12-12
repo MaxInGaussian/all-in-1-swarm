@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mean, runMatched, pairedGate, scenarios, reference } from "./matched.mjs";
+import { simulate, variants, pairedJudge, limits } from "./ablation.mjs";
 import {
   admit, classifyAdmissionRoute, eligiblePairs, emptyArchive, endpointIncumbent, parentProbabilities,
   paretoTarget, progress, rebuild,
@@ -91,7 +93,7 @@ function runSimulation({ version, mode = "evolve", seedTag, rounds = 10, slots =
       const island = ordinal % islands;
       const parents = choice.pair ? choice.pair.parents :
         forceExploit ? [incumbent.artifact] :
-        [weightedDraw(parentProbabilities(archive, history, config, island), config.seed, id, "parent")];
+        [weightedDraw(parentProbabilities(archive, history, config, island), config.seed, id, "parent", version)];
       const parent = history[parents[0]];
       const target = forceExploit ? config.release.endpoint :
         arm.role === "pareto_explore" ? paretoTarget(archive, history, config, parent) : "total";
@@ -291,4 +293,128 @@ test("paired simulation 3 (injected evaluator failures): v2 preserves null quali
   for (let seat = 0; seat < recovered.panel.length; seat++) recovered = v2Run.vote(v2Run.verify(recovered), "PASS");
   assert.equal(recovered.status, "ADMITTED");
   assert.ok(v2Run.store.state().history[recovered.artifact].scalar > v1Run.store.state().history[v1Run.store.state().archive.baseline].scalar);
+});
+
+
+test("noisy observed sign decisions have measurable errors and exact futility never changes the fixed decision",()=>{
+  let misses=0, falsePass=0, splitDisagreements=0;
+  for(let seed=0;seed<512;seed++) {
+    const base=[.5,.5], better=[.62,.5];
+    const full=pairedJudge(better,base,seed,"trial");
+    const early=pairedJudge(better,base,seed,"trial",{early:true});
+    assert.equal(early.pass,full.pass);
+    assert.ok(early.calls<=full.calls);
+    misses+=Number(!full.pass);
+    falsePass+=Number(pairedJudge(base,base,seed,"trial").pass);
+    splitDisagreements+=Number(full.pass!==pairedJudge(better,base,seed,"trial",{split:"hidden"}).pass);
+  }
+  assert.ok(misses>0 && misses<512);
+  assert.ok(falsePass>0 && falsePass<512*.05);
+  assert.ok(splitDisagreements>0);
+});
+
+for (const {axis,mode,free} of scenarios) {
+  test("production scheduler matched "+mode+" "+axis+(free?" with free evaluation":""),t=>{
+    const options=free ? {mode,callTime:0,callCost:0} : {mode};
+    const names=[...reference,"v2","fidelity","twoFidelity","twoFamily","full","roles","noCritic"];
+    const samples=runMatched(axis,options,names);
+    const means=Object.fromEntries(names.map(name=>[name,mean(samples[name])]));
+    const comparisons=[];
+    for(const start of [0,24]) {
+      const value=name=>mean(samples[name].slice(start));
+      const bestIndependent=Math.max(...reference.map(value));
+      const gain=value("full")-bestIndependent;
+      const delta=value("full")-value("fidelity");
+      const vsV2=value("full")-value("v2");
+      // Separate changing the roster from changing the island policy.
+      const vsTwo=value("full")-value("twoFamily");
+      comparisons.push({start,n:200-start,gain,delta,vsV2,vsTwo});
+      assert.ok(gain>0,"best independent regression "+gain);
+      assert.ok(delta>=0,"fidelity regression "+delta);
+      if(mode==="evolve" && !free) assert.ok(value("full")>=value("twoFidelity"),"two-family fidelity regression");
+      assert.ok(vsTwo>=-.005,"same-policy specialist dilution "+vsTwo);
+      assert.ok(value("full")-value("noCritic")>=-.005,"critique regression");
+      assert.ok(vsV2>=0,"v2 regression "+vsV2);
+      if(!free) assert.ok(value("noCritic")>=bestIndependent,"gain depends on critique");
+    }
+    assert.ok(mean(samples.full,"falseElimination")>0);
+    assert.ok(mean(samples.full,"verified")>0 && mean(samples.full,"rejectedDuplicates")>0);
+    assert.ok(mean(samples.full,"specialistJobs")>0 && mean(samples.twoFamily,"specialistJobs")===0);
+    // A separate cohort measures the marginal change in held-out score
+    // against the production practical gain threshold (0.002).
+    const extra=runMatched(axis,options,["full","twoFamily","noCritic","fidelity","self","challenger","specialist"],400,400);
+    for(const name of ["twoFamily","noCritic","fidelity","self","challenger","specialist"])
+      pairedGate(extra.full,extra[name],name);
+    const vsTwo=mean(extra.full)-mean(extra.twoFamily);
+    const vsNoCritic=mean(extra.full)-mean(extra.noCritic);
+    const vsFidelity=mean(extra.full)-mean(extra.fidelity);
+    const vsSelf=mean(extra.full)-Math.max(...["self","challenger","specialist"].map(k=>mean(extra[k])));
+    t.diagnostic(JSON.stringify({axis,mode,free:!!free,start:400,n:400,vsTwo,vsNoCritic,vsFidelity,vsSelf}));
+    assert.ok(vsFidelity>=0 && vsSelf>0,"additional-seed fidelity or Self-MoA regression");
+    const tolerance=modeDefaults(mode,3).profile.practicalGain/1e6;
+    assert.ok(vsTwo>=-tolerance,"specialist dilution "+vsTwo);
+    assert.ok(vsNoCritic>=-tolerance,"critique regression "+vsNoCritic);
+    if(!free) assert.ok(mean(samples.full,"critiques")>0);
+    t.diagnostic(JSON.stringify({axis,mode,free:!!free,means,comparisons}));
+  });
+}
+
+test("component ablations report paired costs, coverage, held-out utility and elimination",t=>{
+  for(const axis of ["money","time","calls"]) {
+    const rows=runMatched(axis,{mode:"evolve"},variants,24);
+    const means={};
+    for(const [name,samples] of Object.entries(rows)) {
+      means[name]=Object.fromEntries(Object.keys(samples[0]).map(k=>[k,mean(samples,k)]));
+    }
+    t.diagnostic(JSON.stringify({axis,means}));
+  }
+});
+
+test("unavailable synthetic reviewers consume a retry but cannot admit a candidate",()=>{
+  const seen=[];
+  const x=simulate("full","money",0,{review:({id,seat,retry})=>{
+    seen.push([id,seat,retry]);
+    return "INCOMPLETE";
+  }});
+  assert.ok(seen.length>0);
+  assert.equal(x.votes,seen.length);
+  assert.equal(x.verifierMoney,.125*x.votes);
+  assert.equal(x.verified,0);
+  assert.equal(x.utility,.25);
+  assert.ok(x.money<=limits.money);
+  for(let i=0;i<seen.length;i+=2) assert.deepEqual(seen.slice(i,i+2),[[seen[i][0],0,0],[seen[i][0],0,1]]);
+});
+
+test("blind vetoes have reproducible findings and are not retried as incomplete",()=>{
+  const x=simulate("full","money",0,{review:({seat})=>seat===0?"VETO":"PASS"});
+  assert.ok(x.vetoes>0);
+  assert.equal(x.votes,2*x.vetoes);
+  assert.equal(x.verified,0);
+  assert.equal(x.utility,.25);
+});
+
+test("a crossover competes for normal slots and requires a registered integrator",()=>{
+  let exercised=false;
+  for(let seed=0;seed<64;seed++) {
+    const result=simulate("full","money",seed);
+    if(!result.merges) continue;
+    assert.ok(result.attempts<=2*result.rounds);
+    assert.equal(simulate("full","money",seed,{registerIntegrators:false}).merges,0);
+    exercised=true;
+    break;
+  }
+  assert.ok(exercised);
+});
+
+test("overlap has no invented union and copying a measured union earns zero integration",()=>{
+  let overlaps=0,measured=0;
+  for(let seed=0;seed<100;seed++) {
+    const row=simulate("full","money",seed,{critique:false});
+    assert.equal(row.unions+row.overlaps,row.merges);
+    assert.ok(row.attributions<=row.unions);
+    assert.equal(row.integration,0);
+    measured+=row.attributions;
+    overlaps+=row.overlaps;
+  }
+  assert.ok(overlaps>0 && measured>0);
 });

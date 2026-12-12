@@ -13,8 +13,58 @@ export function lines(bytes) {
   return result;
 }
 
+/** Bounded Myers search with a linear replacement fallback. Positions are consumed baseline/result lines. */
+export function editScript(before, after, version = 3) {
+  if (version < 3) return legacyScript(before, after);
+  const a = lines(before);
+  const b = lines(after);
+  const prefix = [];
+  let begin = 0;
+  while (begin < a.length && begin < b.length && a[begin].equals(b[begin])) {
+    prefix.push({ sign: " ", bytes: a[begin], old: begin, next: begin });
+    begin++;
+  }
+  let endA=a.length, endB=b.length;
+  while (endA>begin && endB>begin && a[endA-1].equals(b[endB-1])) { endA--; endB--; }
+  const n=endA-begin, m=endB-begin;
+  const trace=[];
+  const offset=1025;
+  let v=new Int32Array(2051).fill(-1);
+  v[offset+1]=0;
+  const middle=[];
+  const previous=(row,k,d)=> k===-d || (k!==d && row[offset+k-1]<row[offset+k+1]) ? k+1 : k-1;
+  search: for(let d=0;d<=Math.min(n+m,1024);d++) {
+    trace.push(v.slice());
+    for(let k=-d;k<=d;k+=2) {
+      const p=previous(v,k,d);
+      let x=v[offset+p]+Number(p<k), y=x-k;
+      while(x<n && y<m && a[begin+x].equals(b[begin+y])) {x++;y++;}
+      v[offset+k]=x;
+      if(x!==n || y!==m) continue;
+      for(let depth=d;depth>0;depth--) {
+        const diag=previous(trace[depth],x-y,depth);
+        const px=trace[depth][offset+diag],py=px-diag;
+        while(x>px && y>py) { middle.push(" "); x--; y--; }
+        if(x===px) { middle.push("+"); y--; }
+        else { middle.push("-"); x--; }
+      }
+      break search;
+    }
+  }
+  let i=begin,j=begin;
+  function emit(sign) {
+    prefix.push({sign,bytes:sign==="+"?b[j]:a[i],old:i,next:j});
+    if(sign!=="+") i++;
+    if(sign!=="-") j++;
+  }
+  for(const sign of middle.reverse()) emit(sign);
+  while(i<endA) emit("-");
+  while(j<endB) emit("+");
+  while(i<a.length) emit(" ");
+  return prefix;
+}
 /** LCS with deterministic deletion ties. Positions are consumed baseline/result lines. */
-export function editScript(before, after) {
+function legacyScript(before, after) {
   const a = lines(before);
   const b = lines(after);
   const width = b.length + 1;
@@ -48,6 +98,7 @@ export function editScript(before, after) {
   }
   return prefix;
 }
+
 export const edits = script => script.filter(row => row.sign !== " ");
 export const changedBytes = script => edits(script).reduce((sum, row) => sum + row.bytes.length, 0);
 

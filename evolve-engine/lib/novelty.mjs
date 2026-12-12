@@ -1,16 +1,17 @@
 import { SCALE, canonical, divide, fromQ, mul, record, utf8 } from "./canonical.mjs";
-import { editRecords, editScript, tokenize } from "./diff.mjs";
+import { edits, changedBytes, editRecords, editScript, tokenize } from "./diff.mjs";
 
-export function fingerprints(contents, baseline) {
+export function fingerprints(contents, baseline, local = false) {
   const shingles = new Set();
   const changes = new Set();
   for (const [id, bytes] of contents) {
-    const tokens = tokenize(utf8(bytes));
+    const original = baseline.get(id);
+    if (local && original.equals(bytes)) continue;
+    const tokens = local ? edits(editScript(original,bytes)).flatMap(row=>[row.sign,...tokenize(utf8(row.bytes))]) : tokenize(utf8(bytes));
     const count = Math.max(1, tokens.length - 4);
     for (let i = 0; i < count; i++) shingles.add(canonical([id, tokens.slice(i, i + 5)]));
-    const original = baseline.get(id);
     if (!original.equals(bytes)) {
-      for (const item of editRecords(id, editScript(original, bytes))) changes.add(item);
+      for (const item of editRecords(id, editScript(original, bytes, local ? 3 : 2))) changes.add(item);
     }
   }
   return { shingles, changes };
@@ -25,11 +26,11 @@ export function jaccard(a, b) {
 export const structuralDistance = (a, b) =>
   mul(fromQ(700000), jaccard(a.shingles, b.shingles)) + mul(fromQ(300000), jaccard(a.changes, b.changes));
 
-export function smallEdit(contents, parent, changedUnits) {
+export function smallEdit(contents, parent, changedUnits, version = 2) {
   if (changedUnits.length !== 1) return false;
   const id = changedUnits[0];
-  const script = editScript(parent.get(id), contents.get(id));
-  return script.filter(row => row.sign === "-").length <= 2 &&
+  const script = editScript(parent.get(id), contents.get(id), version);
+  return (version < 3 || changedBytes(script) <= 1024) && script.filter(row => row.sign === "-").length <= 2 &&
     script.filter(row => row.sign === "+").length <= 2;
 }
 

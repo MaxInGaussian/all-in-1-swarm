@@ -1,7 +1,9 @@
+import { sequential } from "./fidelity.mjs";
+import { selectPanel, panelBudget } from "./verify.mjs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import {
-  EngineError, MILLION, canonical, compare, fromQ, hash, isHash, isId, isNatural,
+  experimentKey, EngineError, MILLION, canonical, compare, fromQ, hash, isHash, isId, isNatural,
   isRecord, normalize, record, requireThat, shape, sorted,
 } from "./canonical.mjs";
 import { inventoryPaths } from "./snapshot.mjs";
@@ -67,7 +69,7 @@ export function ambiguity(interview) {
 
 export function modeDefaults(mode, version = 2) {
   requireThat(["evolve", "optimize"].includes(mode), "INVALID_MODE");
-  requireThat([1, 2].includes(version), "INVALID_VERSION");
+  requireThat([1, 2, 3].includes(version), "INVALID_VERSION");
   const discovery = mode === "evolve";
   const pick = (a, b) => discovery ? a : b;
   const v1Profile = {
@@ -83,7 +85,7 @@ export function modeDefaults(mode, version = 2) {
     latencyScaleMs: 60000, moneyScale: 1000000, patience: pick(4, 3), minRounds: pick(4, 3),
     scoreProgress: pick(5000, 2000), hvProgress: pick(5000, 2000),
   };
-  const profile = version === 2 ? {
+  const profile = version >= 2 ? {
     ...v1Profile,
     exploitMaxUnits: 2,
     exploitMaxPatchBytes: 8192,
@@ -93,6 +95,12 @@ export function modeDefaults(mode, version = 2) {
     combineCooldown: 2,
     maxEvalRetries: 1,
   } : v1Profile;
+  if (version === 3) Object.assign(profile,{
+    islands:pick(4,1),rolePriors:record(ROLES.map((role,i)=>[role,[20000,12000,10000,0,24000][i]])),
+    ucb:18000,latencyPenalty:150000,costPenalty:150000,
+    auditFraction:100000,escapeFraction:pick(0,125000),practicalGain:2000,critique:false,
+    criterion:"fixed",resamples:2,calibration:8,
+  });
   return { attempts: pick(32, 16), rounds: pick(16, 8), profile };
 }
 
@@ -117,16 +125,18 @@ function profile(value, version = 1) {
     rolePriors: map(q), research: bool, latencyPenalty: q, costPenalty: q, latencyScaleMs: positive,
     moneyScale: positive, patience: positive, minRounds: positive, scoreProgress: q, hvProgress: q,
   };
-  const v2Schema = version === 2 ? {
+  const v2Schema = version >= 2 ? {
     exploitMaxUnits: positive, exploitMaxPatchBytes: positive, stagnationExploitRounds: positive,
     exploreFraction: q, incumbentAnchor: q, combineCooldown: positive, maxEvalRetries: isNatural,
     ...(Object.hasOwn(value, "researchMode") ? { researchMode: member(["auto", "on-demand"]) } : {}),
   } : {};
-  fields(value, { ...baseSchema, ...v2Schema });
+  fields(value, { ...baseSchema, ...v2Schema, ...(version === 3 ? {
+    auditFraction:q,escapeFraction:q,practicalGain:q,critique:bool,criterion:member(["fixed","savi"]),
+    resamples:member([0,1,2]),calibration:positive} : {}) });
   shape(value.rolePriors, ROLES.join(" "));
   requireThat(value.uniform > 0 && value.discount > 0 && value.islands <= 40 && value.bins <= 40 &&
     value.rankAlpha <= 10 * MILLION && value.sigmoidLambda <= 40 * MILLION, "INVALID_PROFILE");
-  if (version === 2) {
+  if (version >= 2) {
     requireThat(value.exploitMaxPatchBytes <= 96000 && value.maxEvalRetries <= 3, "INVALID_PROFILE");
   }
 }
@@ -190,11 +200,15 @@ export function familyOf(provider, model, attested) {
   if (!attested || attested === "unresolved") return "unknown";
   return attested.toLowerCase();
 }
-export function armId(value) {
+const armExtra = {effort:str,serviceTier:str,billingPool:str,cliVersion:str,capabilityDigest:isHash,policyDigest:isHash};
+export function armId(value,version = value.capabilityDigest ? 3 : 2) {
+  if (version === 3) return hash("arm-v3",["provider","model","family","role","principal",...Object.keys(armExtra),...(value.focusMetric ? ["focusMetric"] : [])]
+    .map(key=>value[key] ?? null));
   return hash("arm", [value.provider, value.model, value.role]);
 }
 export function normalizeArm(value) {
-  fields(value, { id: isId, provider: isId, model: str, family: isId, role: member(ROLES),
+  const extras=Object.fromEntries(Object.entries(armExtra).filter(([key])=>Object.hasOwn(value,key)));
+  fields(value, { ...extras,...(Object.hasOwn(value,"focusMetric") ? {focusMetric:isId} : {}),...(Object.hasOwn(value,"state") ? {state:member(["READY"])} : {}),id: isId, provider: isId, model: str, family: isId, role: member(ROLES),
     principal: isId, transport: member(["native", "coding-bridge", "codex-bridge"]),
     estimateMs: isNatural, estimateMoney: isNatural, maxMs: positive, maxMoney: isNatural });
   requireThat(value.model.length && value.id === armId(value) && value.estimateMs <= value.maxMs &&
@@ -202,11 +216,34 @@ export function normalizeArm(value) {
   "INVALID_ARM");
   return { ...value, family: familyOf(value.provider, value.model, value.family) };
 }
-export function readiness(input, epoch) {
+export function validateFocus(arms,config) {
+  const metrics=new Set(config.evaluation.coords.filter(c=>c.source==="metric").map(c=>c.id));
+  for(const arm of arms) if(arm.focusMetric!==undefined)
+    requireThat(config.version===3 && (metrics.has(arm.focusMetric) ||
+      arm.focusMetric==="bottleneck" && metrics.size>0),"INVALID_FOCUS_METRIC");
+}
+
+export function readiness(input, epoch, version = 2) {
   fields(input, { preflight: isHash, arms: array(isRecord), reviewers: array(isRecord) });
-  const arms = input.arms.map(normalizeArm).sort((a, b) => compare(a.id, b.id));
-  const reviewers = input.reviewers.map(value => {
-    fields(value, { principal: isId, family: isId, provider: isId, model: str,
+  // The coordinator attests the current preflight epoch. Do not infer
+  // readiness from the presence of a model, credential or cost estimate.
+  function attested({state,...worker}) {
+    requireThat(state==="READY" || (version<3 && state===undefined),"PROVIDER_NOT_READY",
+      "Run provider preflight and include only READY workers");
+    return version===3 ? {...worker,state} : worker;
+  }
+  if(version<3) requireThat(input.arms.every(a=>!Object.hasOwn(a,"focusMetric")),"INVALID_ARM");
+  const arms = input.arms.map(attested).map(normalizeArm).sort((a, b) => compare(a.id, b.id));
+  if (version === 3) for (const arm of arms) {
+    Object.assign(arm,{effort:arm.effort ?? "default",serviceTier:arm.serviceTier ?? "standard",
+      cliVersion:arm.cliVersion ?? "unknown",billingPool:arm.billingPool ?? arm.provider,
+      capabilityDigest:arm.capabilityDigest ?? input.preflight,policyDigest:arm.policyDigest ?? hash("policy",arm.transport)});
+    arm.id=armId(arm,3);
+  }
+  const reviewers = input.reviewers.map(attested).map(value => {
+    fields(value, { ...(version===3 ? {state:member(["READY"])} : {}),
+      ...(version===3 && Object.hasOwn(value,"billingPool") ? {billingPool:isId} : {}),
+      principal: isId, family: isId, provider: isId, model: str,
       transport: member(["native", "coding-bridge", "codex-bridge"]), estimateMs: isNatural,
       estimateMoney: isNatural, maxMs: positive, maxMoney: isNatural, native: bool });
     requireThat(value.model.length && value.native === (value.transport === "native") &&
@@ -256,7 +293,8 @@ export function publicGenerationFamily(config) {
 
 export function validateConfig(config) {
   const hasPolicy = isRecord(config) && Object.hasOwn(config, "evaluationPolicy");
-  fields(config, { version: member([1, 2]), runId: isId, repo: str, repoHash: isHash,
+  fields(config, { ...(config?.version===3 ? {schema_version:member([3]),inputsHash:isHash,experimentKey:isHash,
+    reflectionGroups:isRecord,descriptorGroups:isRecord} : {}),version: member([1, 2, 3]), runId: isId, repo: str, repoHash: isHash,
     mode: member(["evolve", "optimize"]), seed: isHash, goal: str, baseline: isHash,
     inventory: array(str), environment: isHash, interview: array(isRecord), scope: array(isRecord),
     evaluation: isRecord, release: isRecord, limits: isRecord, profile: isRecord,
@@ -264,6 +302,13 @@ export function validateConfig(config) {
     ...(hasPolicy ? { evaluationPolicy: isRecord } : {}) });
   const { contractHash, ...body } = config;
   requireThat(hash("contract", body) === contractHash && config.repoHash === hash("repo", config.repo), "CONTRACT_DRIFT", undefined, 3);
+  if (config.version===3) {
+    requireThat(config.experimentKey===experimentKey(config),"EXPERIMENT_DRIFT");
+    requireThat(config.interview.every(i=>!i.halfPoints || i.evidence.some(x=>isHash(x) || /^[\w./:-]{3,}$/.test(x) && /[.:/-]/.test(x))),"UNPINNED_EVIDENCE");
+    requireThat([config.evaluation.alphaPublic,config.evaluation.alphaHidden].every(a=>a>0 && a<1000000),"INVALID_ALPHA");
+    requireThat(config.mode==="optimize" ? config.profile.islands===1 :
+      config.profile.islands>=2 && config.profile.islands<=4,"INVALID_ISLAND_COUNT");
+  }
   const gate = ambiguity(config.interview);
   requireThat(gate.passed, "INTERVIEW_REQUIRED", "Resolve the crystallization checklist before initialization", 2, gate);
   requireThat(path.isAbsolute(config.repo) && config.goal.trim() && config.scope.length, "INVALID_CONTRACT");
@@ -285,7 +330,13 @@ export function validateConfig(config) {
   budget(config.limits.hiddenReserve);
   profile(config.profile, config.version);
   config.initialArms.forEach(normalizeArm);
+  validateFocus(config.initialArms,config);
   const { limits, evaluation: eva } = config;
+  if (config.version===3 && config.profile.criterion==="savi" && statistical(eva)) {
+    const n=eva.trialCount;
+    requireThat([eva.alphaPublic,eva.alphaHidden].every(alpha=>sequential(n,n,n,alpha,"savi").pass),
+      "UNFUNDED_PATH","The SAVI mixture cannot reach the evidence threshold within trialCount",5);
+  }
   const needed = { evalCalls: hiddenCalls(eva), activeMs: product(hiddenCalls(eva), eva.runner.timeoutMs) };
   requireThat(limits.diffBytes <= 96000 && fits(needed, limits.hiddenReserve) && fits(limits.hiddenReserve, limits),
     "INVALID_HIDDEN_RESERVE");
@@ -303,8 +354,9 @@ export function product(a, b) {
 }
 
 export function crystallize(input, { repo, baseline, ready, runId }) {
-  const version = input.version ?? 2;
-  requireThat([1, 2].includes(version), "INVALID_VERSION");
+  const version = input.schema_version ?? input.version ?? 2;
+  requireThat(input.version===undefined || input.version===version,"INVALID_VERSION");
+  requireThat([1, 2, 3].includes(version), "INVALID_VERSION");
   const defaults = modeDefaults(input.mode, version);
   const body = {
     version, repo, repoHash: hash("repo", repo), baseline, runId: runId ?? input.runId ?? randomBytes(16).toString("hex"),
@@ -322,11 +374,19 @@ export function crystallize(input, { repo, baseline, ready, runId }) {
   body.evaluation.coords = [...body.evaluation.coords].sort((a, b) => compare(a.id, b.id));
   body.evaluation.invariants = [...body.evaluation.invariants].sort((a, b) => compare(a.id, b.id));
   body.evaluation.anchors = sorted(body.evaluation.anchors);
-  return validateConfig({ ...body, contractHash: hash("contract", body) });
+  if (version === 3) {
+    requireThat(isRecord(input.inputs?.groups),"INVALID_PRIVATE_INPUTS");
+    Object.assign(body,{schema_version:3,inputsHash:hash("private-inputs",input.inputs),
+      reflectionGroups:input.inputs.groups[body.evaluation.reflection.id],descriptorGroups:input.inputs.groups[body.evaluation.validation.id],experimentKey:experimentKey(body)});
+  }
+  const config = validateConfig({ ...body, contractHash: hash("contract", body) });
+  if (version===3) checkFunding(config,ready);
+  return config;
 }
 
 export function validateInputs(config, inputs) {
   const { evaluation: e, release } = config;
+  if (config.inputsHash) requireThat(hash("private-inputs", inputs) === config.inputsHash, "PRIVATE_MANIFEST_DRIFT", undefined, 3);
   fields(inputs, { hidden: isRecord, groups: isRecord, assets: isRecord, newModes: isRecord,
     rubric: nullable(isRecord), coordinatorKey: isHash });
   const { hidden, groups, assets, newModes, rubric } = inputs;
@@ -351,7 +411,7 @@ export function validateInputs(config, inputs) {
   requireThat(new Set([e.reflection.id, e.validation.id, hidden.split.id]).size === 3, "INVALID_SPLITS");
   requireThat(Object.entries(assets).every(([id, file]) => isHash(id) && str(file) && path.isAbsolute(file)) &&
     [...e.runner.assets, ...e.verifierRunner.assets].every(id => ownsAsset(assets, id)), "INVALID_ASSETS");
-  requireThat(Object.entries(newModes).every(([file, mode]) => [0o644, 0o755].includes(mode) &&
+  requireThat(Object.entries(newModes).every(([file, mode]) => isNatural(mode) && mode <= 0o777 &&
     config.scope.some(unit => unit.path === file && unit.kind === "file" && unit.operations.includes("create"))) &&
     (!Object.keys(newModes).length || hash("new-modes", newModes) === e.parserContracts["new-modes"]), "INVALID_NEW_MODES");
   if (e.rubric) {
@@ -384,4 +444,25 @@ export function assertRunnerBoundary(value, privateRun = false) {
   if (value.boundary === "local-trusted" && !privateRun && value.maxMemoryBytes === null) return;
   if (value.boundary.startsWith("isolated:") && value.boundary.length > "isolated:".length) return;
   throw new EngineError("EVALUATOR_BOUNDARY_UNAVAILABLE", undefined, 4);
+}
+
+export function publicCalls(config) {
+  const e=config.evaluation;
+  return 4+fullCalls(e)+(config.version===3 ? 1+(statistical(e)?2*config.profile.resamples:0) : 0);
+}
+
+export function eligibleProposer(config,arm,escape=false) {
+  return arm.role!=="research" && (config.mode!=="optimize" || escape || arm.role==="reflective_diff");
+}
+
+function checkFunding(c,ready) {
+  const e=c.evaluation;
+  const calls=(e.rubric ? 3 : 2)+publicCalls(c);
+  const fixed=budgetAdd(c.limits.hiddenReserve,{evalCalls:calls,activeMs:product(calls,e.runner.timeoutMs)});
+  const feasible=ready.arms.some(arm=>{
+    if (arm.role==="combine" || !eligibleProposer(c,arm)) return false;
+    const initial=budgetAdd(fixed,{dispatches:1,activeMs:arm.maxMs,money:arm.maxMoney});
+    return selectPanel(ready.reviewers,arm,panel=>fits(budgetAdd(initial,panelBudget(panel,e.verifierRunner.timeoutMs)),c.limits)).panel.length>0;
+  });
+  requireThat(feasible,"UNFUNDED_PATH","Budget or readiness cannot support one complete proposal, independent panel and holdout",5,{fixed});
 }

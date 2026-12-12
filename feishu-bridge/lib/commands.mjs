@@ -30,8 +30,8 @@ const COMMAND_ALIASES = new Map([
   ["帮助", "help"],
 ]);
 
-const SWARM_COMMAND = /^[/／](?:all-in-1-swarm(?:-evolve|-optimize)?|swarm)(?:\s|$)/i;
-const EVOLVE_COMMAND = /^\/all-in-1-swarm-(evolve|optimize)(?:\s+([\s\S]*))?$/i;
+const SWARM_COMMAND = /^[/／](?:all-in-1-swarm(?:-evolve|-optimize)?|swarm|evolve|optimize)(?:\s|$)/i;
+const EVOLVE_COMMAND = /^\/(?:all-in-1-swarm-)?(evolve|optimize)(?:\s+([\s\S]*))?$/i;
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const FORBIDDEN_IM_FLAGS = new Set(["--state-dir", "--repo", "--input"]);
 
@@ -95,7 +95,7 @@ export function parseEvolveCommand(rawText) {
   let subcommand = "start";
   let tail = rest;
 
-  if (firstLower === "status" || firstLower === "stop" || firstLower === "apply") {
+  if (["status","log","report","why","budget"].includes(firstLower) || firstLower === "stop" || firstLower === "apply") {
     // Only treat as subcommand when followed by EOL or a flag token (--..., —..., –...),
     // so goals like `/all-in-1-swarm-optimize status endpoint latency` or `apply caching` route as `start`.
     if (!afterFirst || /^(?:--|[\u2014\u2013][A-Za-z])/.test(afterFirst)) {
@@ -108,7 +108,7 @@ export function parseEvolveCommand(rawText) {
   }
 
   let runId = "";
-  let seenRun = false;
+  let seenRun = false, count = null;
   let remainder = tail;
   const positional = [];
 
@@ -134,6 +134,14 @@ export function parseEvolveCommand(rawText) {
         };
       }
 
+      if (flagName === "--tail" && subcommand === "log") {
+        const value = inlineVal === null ? extractFirstToken(nextRest.trim()) : {token:inlineVal,rest:nextRest};
+        if (count !== null || !/^[1-9]\d?$|^100$/.test(value.token)) return {type:"evolve",mode,subcommand,
+          runId:"",args:"",error:"Use --tail 1 to 100 once.",raw:text};
+        count=Number(value.token);
+        remainder=value.rest.trim();
+        continue;
+      }
       if (flagName === "--run") {
         if (seenRun) {
           return {
@@ -282,6 +290,7 @@ export function parseEvolveCommand(rawText) {
     subcommand,
     runId,
     args: finalArgs,
+    ...(subcommand === "log" ? {tail:count ?? 5} : {}),
     error: "",
     raw: text,
   };

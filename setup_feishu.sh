@@ -539,7 +539,7 @@ else
     echo "    interactive approval popups."
     echo "  • Under \`agy\`'s default \`request-review\` policy, MCP tools (\`codex-bridge_codex\`,"
     echo "    \`coding-bridge_models\`), non-sandbox commands (bridge CLIs, git, tests), and writes"
-    echo "    outside the repo (e.g. ~/.local/share/all-in-1-swarm/evolve) are"
+    echo "    outside the repo (e.g. ~/.local/share/all-in-1-swarm/state/evolve) are"
     echo "    auto-denied, stalling \`/all-in-1-swarm\` and \`/all-in-1-swarm-evolve\` tasks."
     echo ""
     echo "Policy to merge into ${AGY_SETTINGS_FILE}:"
@@ -558,8 +558,8 @@ else
     echo "    call MCP tools or external commands will auto-deny until you add allow-rules manually"
     echo "    or set FEISHU_AGY_DANGEROUSLY_SKIP_PERMISSIONS=true."
     echo ""
-    if prompt_yn "Configure headless agy CLI permissions in ${AGY_SETTINGS_FILE}?" "y"; then
-      if "${NODE_BIN}" "${HELPER_SCRIPT}" configure-agy-settings "${AGY_SETTINGS_FILE}" >/dev/null; then
+    if prompt_yn "Configure headless agy CLI permissions in ${AGY_SETTINGS_FILE}?" "n"; then
+      if "${NODE_BIN}" "${HELPER_SCRIPT}" configure-agy-settings "${AGY_SETTINGS_FILE}" --allow-global >/dev/null; then
         ok "Configured headless agy CLI permissions in ${AGY_SETTINGS_FILE} (mode 0600)."
       else
         warn "Failed to update ${AGY_SETTINGS_FILE}; configure it manually if headless turns hit permission denials."

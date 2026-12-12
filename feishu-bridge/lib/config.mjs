@@ -340,15 +340,10 @@ export function loadConfig({
   const busyPolicyRaw = (merged.FEISHU_BUSY_POLICY || "queue").trim().toLowerCase();
   const busyPolicy = VALID_BUSY_POLICIES.has(busyPolicyRaw) ? busyPolicyRaw : "queue";
 
-  const defaultStateDir = join(homeDir, ".local", "share", "all-in-1-swarm", "feishu-bridge");
+  const root = merged.ALL_IN_1_SWARM_DIR || join(homeDir,".local","share","all-in-1-swarm");
+  const defaultStateDir = join(root,"state","feishu");
   const stateDir = expandTilde(merged.FEISHU_STATE_DIR || defaultStateDir, homeDir);
-  const defaultEvolveStateDir = join(
-    homeDir,
-    ".local",
-    "share",
-    "all-in-1-swarm",
-    "evolve"
-  );
+  const defaultEvolveStateDir = join(root,"state","evolve");
   const rawEvolveStateDir = (
     merged.FEISHU_EVOLVE_STATE_DIR ||
     merged.EVOLVE_STATE_DIR ||

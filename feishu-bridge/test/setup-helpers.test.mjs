@@ -202,7 +202,7 @@ test("mergeAgyHeadlessSettings, inspectAgyHeadlessSettings, and writeAgyHeadless
     assert.deepEqual(mid.missingMcpRules, ["mcp(coding-bridge_models/*)"]);
     assert.equal(mid.hasDenyRules, true);
 
-    const res = writeAgyHeadlessSettingsAtomic(settingsPath);
+    const res = writeAgyHeadlessSettingsAtomic(settingsPath,{allowGlobal:true});
     assert.equal(res.ok, true);
     assert.equal(res.created, false);
     assert.equal(lstatSync(settingsPath).mode & 0o777, 0o600);
@@ -312,7 +312,7 @@ fi
     // 7. Verbosity -> 1 (compact)
     // 8. Auto /all-in-1-swarm prefix -> y
     // 9. Customize advanced agy defaults -> n
-    // 10. Configure headless agy CLI permissions (~/.gemini/antigravity-cli/settings.json)? [Y/n] -> "" (default Y)
+    // 10. Configure headless agy CLI permissions (~/.gemini/antigravity-cli/settings.json)? [y/N] -> "" (default N)
     // 11. Install ./install.sh now? -> n
     const answers = [
       "y",
@@ -358,15 +358,10 @@ fi
     assert.equal(parsed.FEISHU_STREAM_BRIEFS, "compact");
     assert.equal(parsed.FEISHU_AUTO_SWARM_PREFIX, "true");
 
-    // Step 5 defaulted to Y, explained trade-offs, and created ~/.gemini/antigravity-cli/settings.json (0600)
+    // Step 5 requires affirmative opt-in
     assert.match(res.stdout, /Security trade-off/i);
     const agySettingsPath = join(fakeHome, ".gemini", "antigravity-cli", "settings.json");
-    assert.equal(existsSync(agySettingsPath), true);
-    assert.equal(lstatSync(agySettingsPath).mode & 0o777, 0o600);
-    const agySettings = JSON.parse(readFileSync(agySettingsPath, "utf8"));
-    assert.equal(agySettings.toolPermission, "always-proceed");
-    assert.equal(agySettings.allowNonWorkspaceAccess, true);
-    assert.deepEqual(agySettings.permissions?.allow, [...HEADLESS_MCP_ALLOW_RULES]);
+    assert.equal(existsSync(agySettingsPath), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -21,6 +21,27 @@
   <em>左侧：<code>/all-in-1-swarm</code> 终端实时流程 · 右侧：<code>agy</code> 指挥官蜂调度并行 Provider 工蜂与跨模型交叉验证</em>
 </p>
 
+## 安装前准备
+
+安装 Git 和 Node.js 20+，登录需要的 CLI。调用模型可能计费。Codex 的 read-only 使用厂商沙箱，Coding 的 readonly 可能只通过工具限制或规划模式约束操作。请在操作系统级沙箱内运行不可信代码。飞书全局权限默认关闭，需主动开启。
+
+远程安装将源码放在 ~/.local/share/all-in-1-swarm/source/，同级 state/{evolve,feishu}/ 保存运行状态。首次复制旧状态并保留原件。本地源码保持原位。Evolve 用自适应岛群探索不同机制，Optimize 围绕满足发布条件的当前最佳方案调整修改范围。设置 config.schema_version 为 3 启用新策略。飞书支持 /evolve 和 /optimize 的 status、log、report、why、budget、stop、resume、apply 子命令。
+
+两种桥接默认均为只读。编辑时，Codex 需显式设置 `sandbox: "workspace-write"`，coding-bridge 需设置 `mode: "edit"`。初始化示例包含新生成的私密协调密钥，应保存在仓库外。请先完成访谈并替换示例评测器、哈希与预检信息，再执行 plan。
+
+```sh
+all-in-1-swarm doctor
+all-in-1-swarm version
+all-in-1-swarm refresh-binaries
+all-in-1-swarm-evolve doctor
+all-in-1-swarm-evolve schema init
+all-in-1-swarm-evolve example --mode optimize
+all-in-1-swarm-evolve plan --input /path/to/private-init.json
+all-in-1-swarm-evolve log --run ID --tail 5
+all-in-1-swarm-evolve report --run ID
+# all-in-1-swarm uninstall --keep-state
+```
+
 ## ⚡ 30 秒快速开始
 
 **macOS / Linux：**
@@ -58,7 +79,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 
 - **真正异构的团队** —— Codex、Claude、Grok（xAI / SuperGrok OAuth）、Cursor Agent CLI（单个 Cursor 订阅切换多家族模型）、Devin CLI（单个 Devin 订阅调用 SWE 系列与前沿模型）、GLM、MiniMax、DeepSeek、Kimi、通义千问、MiMo、Hy4、OpenRouter、原生 Gemini，以及你之后添加的任意自定义网关。
 - **真正的并行** —— 每个编码工蜂都在各自隔离的 `workspace: "share"` 工作副本中编辑，并通过实时 Swarm 消息看板汇报。
-- **对抗式验证** —— 由**另一个模型家族**审查 diff 并运行真实测试套件，通过后才落地。
+- **对抗式验证** —— 由独立评审者审查 diff 并运行真实测试。其他模型家族已就绪且能带来额外价值时可跨家族评审，也可使用同一家族的独立样本。
 - **专业化路由** —— 网页搜索固定走 Antigravity 原生 Google 搜索；位图生成优先交给 Codex `image_gen`。
 - **优雅降级与原生 `/swarm` 回退** —— 每次调用都会实时预检，严格跳过未登录 OAuth 或未配置 API Key 的后端（绝不派发未就绪的工蜂）；当所有外部模型都未登录/未配置时，自动无缝回退到 Antigravity 原生 `/swarm`。
 
@@ -93,7 +114,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 | **模型多样性** | 仅 Gemini 家族 | **15 个内置外部 Provider（`codex` + 14 个 `coding-bridge` 内置 Provider）+ 原生 Gemini + 无限自定义 `<PREFIX>_*`** |
 | **订阅复用** | 只消耗 Antigravity 额度 | 复用已有的 **ChatGPT Plus/Pro、Claude Pro/Max、Grok（xAI / SuperGrok）、Cursor Agent CLI、Devin CLI，以及国内 / 国际 Coding Plan** |
 | **认证与官方 CLI 安全** | 不适用 | 直接调用官方本地 `codex`、`claude`、`grok`（`grok-build`）、`cursor-agent`（`agent`）与 `devin` CLI —— **无第三方 OAuth 反向代理，无 Token 抓取** |
-| **跨模型评审** | 同一模型家族自我评审 | **真正跨家族的对抗式 `@verifier` 修复闭环**，基于真实 diff 与真实测试 |
+| **跨模型评审** | 同一模型家族自我评审 | **独立的 `@verifier` 修复闭环**，适合时跨家族评审，基于真实 diff 与真实测试 |
 | **专业化路由** | 一个模型包打天下 | 网页搜索固定走 **Antigravity 原生 Google 搜索**；位图生成优先走 **Codex `image_gen`** |
 | **子工蜂 MCP 兼容** | 子工蜂内 MCP 被禁用 | **双模式 MCP + `~/.local/bin/{codex-bridge,coding-bridge}` CLI 垫片**，透明绕开子工蜂 MCP 限制 |
 | **移动端 IM 控制** | 仅桌面 CLI / IDE | **内置飞书（`lark-cli`）移动端桥接** —— `/new`、`/resume` 会话选择器、自然对话续聊与实时分色工蜂看板卡片 |
@@ -111,7 +132,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 
 | Provider | 认证方式 | 默认模型 | 擅长 |
 | :--- | :--- | :--- | :--- |
-| `codex` | ChatGPT OAuth | `gpt-6.2-sol` | 深度编码、严格评审、位图生成 |
+| `codex` | ChatGPT OAuth | Codex CLI 配置的默认模型（例如 `gpt-6.2-sol`） | 深度编码、严格评审、位图生成 |
 | `claude-oauth` | Claude Pro/Max | CLI 默认 | 超长上下文架构与审计 |
 | `grok-oauth` | xAI / SuperGrok OAuth（`grok login`） | CLI 默认 *（或 `GROK_OAUTH_MODEL`）* | 架构、编码与调试，推理快 —— 不走 API Key 计费 |
 | `cursor-oauth` | Cursor OAuth（`cursor-agent login`） | CLI 默认 *（或 `CURSOR_OAUTH_MODEL` / 按调用切换模型）* | 单个 Cursor 订阅下调度多家族模型编码与跨模型评审 |
@@ -129,7 +150,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 | `gemini` | 原生 | Antigravity 默认 | 搜索、编排、Shell 工蜂 |
 
 所有 Provider 都以 `@<provider>-worker` 工蜂的形式暴露给协调者。API 类 Provider 的配置从 `~/.config/coding-bridge.env`
-热加载（改完即生效，无需重启），并按凭据指纹做一次缓存式 `POST <BASE_URL>/v1/messages` 探测验证；OAuth 类 Provider
+热加载（改完即生效，无需重启），并按配置指纹缓存 `POST <BASE_URL>/v1/messages` 探测验证；OAuth 类 Provider
 则直接复用官方 CLI 的登录态（`claude-oauth` 看 `claude auth status`，`grok-oauth` 看 `grok models`，`cursor-oauth` 看 `cursor-agent status`，`devin-oauth` 看 `devin auth status`），完全不需要 API Key。
 
 ## 🇨🇳 国内 Coding Plan / Anthropic 兼容端点速查表
@@ -164,7 +185,7 @@ Provider 列表中挑选工蜂。更多示例：`把仓库迁移到 ESM 并让�
 
 | Provider *(别名)* | 认证模式 | 默认模型 | 国际端点 | 国内 / 套餐端点 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`codex`** | ChatGPT OAuth（`codex login`） | `gpt-6.2-sol` | 本地 Codex CLI | — |
+| **`codex`** | ChatGPT OAuth（`codex login`） | Codex CLI 配置的默认模型（例如 `gpt-6.2-sol`） | 本地 Codex CLI | — |
 | **`claude-oauth`** *(claude)* | 原生 `claude login` | Claude CLI 默认 *(或 `CLAUDE_OAUTH_MODEL`)* | Anthropic 第一方 | — |
 | **`grok-oauth`** *(grok-build, xai-oauth)* | 原生 `grok login`（xAI / SuperGrok 订阅） | `grok` CLI 默认 *（或 `GROK_OAUTH_MODEL`）* | 本地 `grok`（`grok-build`）CLI | — |
 | **`cursor-oauth`** *(cursor, cursor-agent, cursor-cli)* | 原生 `cursor-agent login`（Cursor 订阅） | Cursor CLI 默认 *（或 `CURSOR_OAUTH_MODEL`）* | 本地 `cursor-agent`（`agent`）CLI | — |
@@ -222,9 +243,9 @@ CORP_GW_ROLE=Internal codebase auditing and compliance verification
 **首次运行的 `/v1/messages` 缓存探测。** 启动时 `/all-in-1-swarm` 会调用
 `coding_bridge_status(verify_new: true)`：
 
-1. 每个新增或变更的 Provider —— 以 `base_url | model | api_key` 的 SHA-256 指纹为键 —— 只探测**一次**，发送 16 token 的 `POST <BASE_URL>/v1/messages`（`x-api-key` + `anthropic-version: 2023-06-01`）。
-2. 只有返回 HTTP `200` 且响应体是合法 Anthropic Messages 结构（`type: "message"` 或 `content` 数组）的 Provider 才会进入 `ready_providers`。OpenAI 风格的 `choices` 响应、`401`、错误模型 ID 都会立刻失败并给出可操作的诊断信息。
-3. 已验证的指纹会缓存到 `~/.gemini/antigravity/plugin_data/coding-bridge/probe-cache.json`（`0600`），后续运行零探测延迟。传入 `force_verify: true` 可重新测试。
+1. 新配置和缓存过期的 API 会收到一次 16 token 的 `POST <BASE_URL>/v1/messages` 探测。缓存按服务商、认证模式、地址、模型、凭据和 CLI 版本区分。
+2. 只有返回 HTTP `2xx` 成功状态且响应体是合法 Anthropic Messages 结构（`type: "message"` 或 `content` 数组）的 Provider 才会进入 `ready_providers`。OpenAI 风格的 `choices` 响应、`401`、错误模型 ID 都会立刻失败并给出可操作的诊断信息。
+3. 已验证的指纹会缓存到 `~/.gemini/antigravity/plugin_data/coding-bridge/probe-cache.json`（`0600`），成功记录有效期为 12 小时，失败记录为 20 秒。传入 `force_verify: true` 可重新测试。
 
 </details>
 
@@ -262,7 +283,7 @@ Antigravity 原生 Swarm 协调者（当前会话主模型）
   │
   ├── @glm-worker / @minimax-worker / @<custom>-worker   [Shell 工蜂 | workspace: "share"]
   │     └── coding-bridge  （Node.js 标准库，0 npm 依赖）
-  │           └── 隔离的 `claude --bare -p` 子进程（逐进程环境变量注入）
+  │           └── 隔离的 `claude -p` 子进程（逐进程环境变量注入）
   │                 └── 任意 Anthropic Messages API 端点（`POST <BASE_URL>/v1/messages`）
   │
   ├── @web-researcher   [原生 Antigravity | workspace: "inherit"]
@@ -284,13 +305,19 @@ Antigravity 原生 Swarm 协调者（当前会话主模型）
 `~/.local/bin/codex-bridge` 与 `~/.local/bin/coding-bridge`，由 `install.sh` 安装。每个工蜂都能以
 真正的并行度独立驱动外部模型，且不会向用户暴露任何 MCP 权限错误。
 
-**`claude --bare -p` 隔离。** API 类 Provider 一律在 `--bare` 下运行，它会忽略你的系统钥匙串、
+**`claude --bare -p` 隔离。** 只有 `api_key` 模式在 `--bare` 下运行，它会忽略你的系统钥匙串、
 Claude OAuth 会话、全局 Hook、插件、LSP、自动记忆与 `CLAUDE.md`。逐子进程注入的环境变量包括
 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_MODEL`、
 `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL`、`CLAUDE_CODE_SUBAGENT_MODEL`、
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`，同时删除 `ANTHROPIC_AUTH_TOKEN`、
 `CLAUDE_CODE_OAUTH_TOKEN` 以及 Bedrock / Vertex / Foundry 相关变量。你的个人 Claude Code 账号
 不会被污染。
+
+Bearer 模式设置 `ANTHROPIC_AUTH_TOKEN` 并清空 `ANTHROPIC_API_KEY`。Bearer 和 Claude OAuth 都省略 `--bare`，使用严格的 MCP 配置和空的 `--setting-sources`。运行不受信任的代码仍需操作系统沙箱。
+
+API 派发需要有效的成功探测记录。用 `coding-bridge status --args '{"verify_new":true}'` 授权 API 探测。命令行状态查询仅在显式设置 `verify_new` 或 `force_verify` 为 true 时才会发起新的 API 探测。v3 每次预检要求所有工蜂和评审者都带有 `state:"READY"`。未签名的 v3 快照仅供查看，请保留原件并新建运行。
+
+向 `coding-bridge status` 传入管道数据 `{"verify_new":false}` 可跳过新 API 探测。输入有延迟时请加 `--stdin`。`doctor` 默认离线。只有工作区评审包含未被忽略的未跟踪文件内容。完整评审按文件拆分，最多 16 份，每份 80,000 字节。覆盖不全时须在本地核对全部变更。
 
 **`grok -p` 隔离（`grok-oauth`）。** `coding-bridge` 把官方 `grok`（`grok-build`）CLI 直接作为本地子进程运行
 —— 零第三方 OAuth 中转 —— 形如 `grok -p <prompt> --output-format json --cwd <PATH> [-m <MODEL>] [--reasoning-effort <LEVEL>]`，
@@ -299,19 +326,19 @@ CLI 自己的 `~/.grok/auth.json`（`grok login`），绝不会回落到 API Key
 （网页搜索仍留在原生 Antigravity）。在 `readonly` 与 `review` 模式下，`grok` 还会加上
 `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search`
 —— OS 级 Seatbelt/Landlock 只读文件系统约束 + 网络封锁 + 仅读/搜/列目录的工具白名单 —— 由于该模式下终端不可用，
-桥接会把请求的 git diff 直接内联提供给评审（不包含未跟踪文件的内容）。
+桥接会把请求的 git diff 直接内联提供给评审（工作区评审包含未跟踪文件的内容）。
 
 **`cursor-agent -p` 隔离（`cursor-oauth`）。** `coding-bridge` 直接以本地子进程调用官方 `cursor-agent`（`agent`）CLI，形如 `cursor-agent -p --output-format json --workspace <PATH> --trust [--model <SLUG>] [--resume <SESSION_ID>]`，并通过 `stdin` 传入 prompt（避免长提示词或大 diff 触碰操作系统 `argv` 长度上限）。桥接会从子进程环境中删除 `CURSOR_API_KEY` 与 `GROK_BUILD_API_KEY`，确保始终使用本地 Cursor 订阅登录态（`cursor-agent login`）；传入 `--trust` 可避免在 Swarm 新建的 `workspace: "share"` 隔离副本中触发 `Workspace Trust Required` 报错。在 `readonly` 与 `review` 模式下使用 `--trust --mode plan`（不传 `--force`）并内联提供请求的 git diff；`accept-edits` 使用 `--trust --force --sandbox enabled`；`edit` 使用 `--trust --force`。
 
-**`devin -p` 隔离（`devin-oauth`）。** `coding-bridge` 直接以本地子进程调用官方 `devin` CLI，cwd 设为目标目录，形如 `devin -p --prompt-file <TMPFILE> --permission-mode <MODE> --export <TMPFILE> [--model <M>] [--resume <SESSION_ID>]`。prompt 写入权限为 `0600` 的临时文件（用后删除），因此长提示词或大 diff 不会触碰操作系统 `argv` 长度上限；stdout 即最终消息，`session_id`（如 `sable-beauty` 这类可读 ID）与 Token 用量来自导出的 ATIF JSON，`coding_agent_reply` 通过 `--resume` 续接会话。桥接会从子进程环境中删除 `DEVIN_API_KEY`、`DEVIN_ORG_ID`、`DEVIN_PERMISSION_MODE`、`WINDSURF_API_KEY` 与 `CODEIUM_API_KEY`，确保认证始终来自 CLI 自己的 `devin auth login` 凭据（`~/.local/share/devin/credentials.toml`），不会回退到 API / 组织 Token 计费。`edit` 映射为 `--permission-mode dangerous`（自动批准所有工具 —— 仅用于隔离的 `workspace: "share"` 副本），`accept-edits` 映射为 `accept-edits`，`readonly` 与 `review` 映射为 `normal` —— 在非交互的 `-p` 模式下，任何需要确认的工具调用（写文件、Shell、联网）都会被自动拒绝，读取则被允许；评审时桥接会内联提供请求的 git diff（不包含未跟踪文件的内容）。Devin 没有关闭联网搜索的开关，因此非 `readonly` 运行会附带明确的「不要使用 web search/fetch」指令，除非传入 `allow_web_search: true`（联网搜索仍交给 Antigravity 原生）。`devin -p` 会拒绝在未信任的目录中运行（例如 Swarm 新建的工作树）：请在该目录交互式运行一次 `devin` 完成信任，或显式设置 `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false` 选择跳过（传入 `--respect-workspace-trust false`；默认不设置，保留 CLI 的工作区信任保护）。`accept-edits` 会自动放行文件写入 / 编辑类工具调用，但非交互模式下仍会拒绝 Shell 命令，因此需要运行构建或测试的工蜂应在其隔离的 `workspace: "share"` 副本中使用 `edit`。
+**`devin -p` 隔离（`devin-oauth`）。** `coding-bridge` 直接以本地子进程调用官方 `devin` CLI，cwd 设为目标目录，形如 `devin -p --prompt-file <TMPFILE> --permission-mode <MODE> --export <TMPFILE> [--model <M>] [--resume <SESSION_ID>]`。prompt 写入权限为 `0600` 的临时文件（用后删除），因此长提示词或大 diff 不会触碰操作系统 `argv` 长度上限；stdout 即最终消息，`session_id`（如 `sable-beauty` 这类可读 ID）与 Token 用量来自导出的 ATIF JSON，`coding_agent_reply` 通过 `--resume` 续接会话。桥接会从子进程环境中删除 `DEVIN_API_KEY`、`DEVIN_ORG_ID`、`DEVIN_PERMISSION_MODE`、`WINDSURF_API_KEY` 与 `CODEIUM_API_KEY`，确保认证始终来自 CLI 自己的 `devin auth login` 凭据（`~/.local/share/devin/credentials.toml`），不会回退到 API / 组织 Token 计费。`edit` 映射为 `--permission-mode dangerous`（自动批准所有工具 —— 仅用于隔离的 `workspace: "share"` 副本），`accept-edits` 映射为 `accept-edits`，`readonly` 与 `review` 映射为 `normal` —— 在非交互的 `-p` 模式下，任何需要确认的工具调用（写文件、Shell、联网）都会被自动拒绝，读取则被允许；评审时桥接会内联提供请求的 git diff（工作区评审包含未跟踪文件的内容）。Devin 没有关闭联网搜索的开关，因此非 `readonly` 运行会附带明确的「不要使用 web search/fetch」指令，除非传入 `allow_web_search: true`（联网搜索仍交给 Antigravity 原生）。`devin -p` 会拒绝在未信任的目录中运行（例如 Swarm 新建的工作树）：请在该目录交互式运行一次 `devin` 完成信任，或显式设置 `DEVIN_OAUTH_RESPECT_WORKSPACE_TRUST=false` 选择跳过（传入 `--respect-workspace-trust false`；默认不设置，保留 CLI 的工作区信任保护）。`accept-edits` 会自动放行文件写入 / 编辑类工具调用，但非交互模式下仍会拒绝 Shell 命令，因此需要运行构建或测试的工蜂应在其隔离的 `workspace: "share"` 副本中使用 `edit`。
 
 **权限模式与蜂群角色映射**
 
 | `mode` | Claude CLI 参数（API 与 `claude-oauth`） | Grok CLI 参数（`grok-oauth`） | Cursor CLI 参数（`cursor-oauth`） | Devin CLI 参数（`devin-oauth`） | 适用角色 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `"edit"` *(默认)* | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions` | `--always-approve` | `--trust --force` | `--permission-mode dangerous` | 在隔离 `workspace: "share"` 副本内工作的编码工蜂 |
+| `"edit"` | `--permission-mode bypassPermissions --allow-dangerously-skip-permissions` | `--always-approve` | `--trust --force` | `--permission-mode dangerous` | 在隔离 `workspace: "share"` 副本内工作的编码工蜂 |
 | `"accept-edits"` | `--permission-mode acceptEdits --permission-prompts none` | `--permission-mode acceptEdits` | `--trust --force --sandbox enabled` | `--permission-mode accept-edits` | 以编辑为主 / 启用沙箱的工蜂 |
-| `"readonly"` | `--permission-mode dontAsk --allowedTools Read Grep Glob "Bash(git status*)" "Bash(git diff*)" "Bash(git show*)" "Bash(git log*)" --disallowedTools Edit Write NotebookEdit` | `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` | `--trust --mode plan` | `--permission-mode normal` | 只读调查员与 `@verifier` |
+| `"readonly"` *(默认)* | `--permission-mode dontAsk --allowedTools Read Grep Glob "Bash(git status*)" "Bash(git diff*)" "Bash(git show*)" "Bash(git log*)" --disallowedTools Edit Write NotebookEdit` | `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` | `--trust --mode plan` | `--permission-mode normal` | 只读调查员与 `@verifier` |
 
 **安全。** 不做 Token 抓取，也不用第三方 OAuth 反向代理：`codex-bridge` 直接调用官方本地 Codex
 CLI，`claude-oauth` 直接使用官方 `claude login` 会话，`grok-oauth` 直接使用官方 `grok`（`grok-build`）CLI
@@ -367,6 +394,8 @@ all-in-1-swarm-feishu start    # 实时监听飞书消息并推送 Swarm 卡片
 
 **实时工蜂卡片体验**
 
+请在私聊中发起 Evolve 或 Optimize 访谈。以下完整内容仅在私聊展示。群聊仅展示进度与分数，隐藏工作区、任务、工蜂消息、审批内容、完整回复和超长补发。只有明确请求应用预览时才会列出待修改的路径。
+
 - **实时总览看板卡片**：原地 Patch 刷新（节流合并 + 哈希去重 + 24 KB UTF-8 体积保护），展示目标、状态色、耗时、工蜂花名册与最新看板摘要。
 - **分工蜂看板消息卡片**：按模型/角色分色（`codex`、`claude`、`grok`、`glm`、`minimax`、`verifier` 等），以话题回复归档在任务消息下（默认 `FEISHU_STREAM_BRIEFS=compact` 推送 `[done]`、审批、`@verifier`、阻塞、报错与提问，减少刷屏）。
 - **完成 / 报错汇总卡片**：展示协调者结论、耗时、Token 用量与会话短 ID；正文超卡片上限时自动补发一条 Markdown 消息。
@@ -406,6 +435,10 @@ cd all-in-1-swarm
 `~/.config/coding-bridge.env`（不覆盖已有 Key），并在存在 `agy` 时执行
 `agy plugin validate --strict` 校验。
 
+升级先在临时目录验证再替换运行时和命令入口。旧版本保存在带 `.previous-` 后缀的路径中。请保留迁移前的工作目录供已发出的任务使用。运行 `all-in-1-swarm refresh-binaries` 同步更新 MCP 配置和命令入口，再用 `all-in-1-swarm doctor` 检查。
+
+引擎的 `status --brief` 与 `status --compact` 等价。`byProvider` 和 `byBillingPool` 按合约币种统计开销。`billingPool` 仅用于归集费用，默认使用服务商名称。引擎执行全局预算和单次派发上限，不单独限制各池。
+
 **手动复制 / 软链接**
 
 ```bash
@@ -420,8 +453,10 @@ ln -sfn ~/.gemini/config/evolve-engine/bin/all-in-1-swarm-evolve.mjs ~/.local/bi
 ln -sfn "$(pwd)/skills/all-in-1-swarm" ~/.gemini/config/skills/all-in-1-swarm
 ln -sfn "$(pwd)/skills/all-in-1-swarm-evolve" ~/.gemini/config/skills/all-in-1-swarm-evolve
 ln -sfn "$(pwd)/skills/all-in-1-swarm-optimize" ~/.gemini/config/skills/all-in-1-swarm-optimize
-cp coding-bridge.env.example ~/.config/coding-bridge.env
-chmod 600 ~/.config/coding-bridge.env
+if [ ! -e ~/.config/coding-bridge.env ] && [ ! -L ~/.config/coding-bridge.env ]
+then
+  (umask 077; set -C; cat coding-bridge.env.example > ~/.config/coding-bridge.env)
+fi
 ```
 
 *在 macOS GUI 应用中，若 `/opt/homebrew/bin` 不在默认 launchd `PATH` 上，请把已安装
@@ -469,11 +504,11 @@ printf '%s\n%s\n%s\n' \
 rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge ~/.gemini/config/feishu-bridge
 rm -rf ~/.gemini/config/evolve-engine
 rm -f  ~/.gemini/config/skills/{all-in-1-swarm,all-in-1-swarm-evolve,all-in-1-swarm-optimize}
-rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve}
+rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve,all-in-1-swarm}
 # 可选：rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
-# 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.local/share/all-in-1-swarm/feishu-bridge
+# 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.local/share/all-in-1-swarm/state/feishu
 # 可选清理演化运行记录和工蜂工作区。
-# rm -rf ~/.local/share/all-in-1-swarm/evolve ~/.local/share/all-in-1-swarm/evolve.workspaces
+# rm -rf ~/.local/share/all-in-1-swarm/state/evolve ~/.local/share/all-in-1-swarm/state/evolve.workspaces
 ```
 
 **卸载（Windows PowerShell）**
@@ -484,7 +519,7 @@ foreach ($s in @('all-in-1-swarm', 'all-in-1-swarm-evolve', 'all-in-1-swarm-opti
   $p = "$env:USERPROFILE\.gemini\config\skills\$s"
   if (Test-Path $p) { [System.IO.Directory]::Delete($p) }
 }
-Remove-Item -Force "$env:USERPROFILE\.local\bin\codex-bridge.cmd", "$env:USERPROFILE\.local\bin\coding-bridge.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-feishu.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-evolve.cmd" -ErrorAction SilentlyContinue
+Remove-Item -Force "$env:USERPROFILE\.local\bin\codex-bridge.cmd", "$env:USERPROFILE\.local\bin\coding-bridge.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-feishu.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-evolve.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm.cmd" -ErrorAction SilentlyContinue
 ```
 
 </details>

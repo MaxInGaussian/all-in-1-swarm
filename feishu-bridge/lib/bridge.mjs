@@ -1,3 +1,4 @@
+import { evolutionDetail, groupSnapshot } from "./cards.mjs";
 /**
  * Core Feishu IM Bridge orchestrator for `all-in-1-swarm`.
  * Ties together:
@@ -50,7 +51,7 @@ import {
   discoverEvolveRuns,
   EvolveWatcher,
   PAUSED_OR_TERMINAL_EVOLVE_PHASES,
-  readEvolveRunPublic,
+  readEvolveRunPublic as discoverRun,
   TERMINAL_EVOLVE_PHASES,
 } from "./evolve-watcher.mjs";
 import {
@@ -217,6 +218,9 @@ class DashboardCardController {
   }
 }
 
+// Watchers and apply rechecks must never change identities.
+const readEvolveRunPublic=(dir,repo,id)=>discoverRun(dir,repo,id,{exact:true});
+
 export class FeishuBridge {
   constructor(
     config,
@@ -261,7 +265,7 @@ export class FeishuBridge {
     this.activeConversations = new Map();
     // Post-turn background swarm watchers: conversationId -> { watcher, stop }
     this.postTurnWatchers = new Map();
-    // Post-turn background evolve watchers: runId -> { watcher, stop, scopeKey }
+    // Post-turn background evolve watchers: runKey -> { watcher, stop, scopeKey }
     this.postTurnEvolveWatchers = new Map();
     // In-flight evolve runId reservations held in memory until launch commits (zero premature StateStore eviction)
     this.pendingEvolveReservations = new Map();
@@ -529,11 +533,12 @@ export class FeishuBridge {
     await Promise.allSettled(entries.map((e) => e.stop({ abort: true }).catch(() => {})));
   }
 
-  async #stopPostTurnEvolveWatcher(runId) {
+  async #stopPostTurnEvolveWatcher(runId,repo) {
     if (!runId) return;
-    const entry = this.postTurnEvolveWatchers.get(runId);
+    const runKey=this.state.evolveRunKey(runId,repo);
+    const entry = this.postTurnEvolveWatchers.get(runKey);
     if (!entry) return;
-    this.postTurnEvolveWatchers.delete(runId);
+    this.postTurnEvolveWatchers.delete(runKey);
     await entry.stop({ abort: true }).catch(() => {});
   }
 
@@ -653,7 +658,7 @@ export class FeishuBridge {
           await this.#sendNoticeSafe(event.chat_id, {
             title: "❌ Bridge Error",
             template: "red",
-            body: err.message,
+            body: event.chat_type==="group" ? "Check the workspace and command locally." : err.message,
           });
         }
       })
@@ -784,7 +789,7 @@ export class FeishuBridge {
       ? this.#stopPostTurnWatcher(scope.activeConversationId)
       : Promise.resolve();
     const activeEvolvePostPromise = scope.activeEvolveRunId
-      ? this.#stopPostTurnEvolveWatcher(scope.activeEvolveRunId)
+      ? this.#stopPostTurnEvolveWatcher(scope.activeEvolveRunId, scope.activeEvolveRepo)
       : Promise.resolve();
     const [stoppedWatchers, stoppedEvolveWatchers] = await Promise.all([
       postWatchersPromise,
@@ -855,7 +860,7 @@ export class FeishuBridge {
       await this.#sendNoticeSafe(event.chat_id, {
         title: "📁 Current Workspace",
         template: "blue",
-        body: `\`${basename(activeCwd)}\``,
+        body: `\`${event.chat_type==="group"?"workspace":basename(activeCwd)}\``,
         hint:
           this.config.allowedWorkspaces.length > 0
             ? "Use `/cwd <path>` to switch within allowed workspace roots."
@@ -883,7 +888,7 @@ export class FeishuBridge {
       await this.#sendNoticeSafe(event.chat_id, {
         title: "🚫 Workspace Not Allowed",
         template: "red",
-        body: check.error,
+        body: event.chat_type==="group" ? "Check the workspace and command locally." : check.error,
       });
       return;
     }
@@ -892,7 +897,7 @@ export class FeishuBridge {
     await this.#sendNoticeSafe(event.chat_id, {
       title: "📁 Workspace Updated",
       template: "green",
-      body: `Active workspace set to \`${basename(check.path)}\`.`,
+      body: `Active workspace set to \`${event.chat_type==="group"?"workspace":basename(check.path)}\`.`,
     });
   }
 
@@ -914,7 +919,7 @@ export class FeishuBridge {
       await this.#sendNoticeSafe(event.chat_id, {
         title: "⚠️ Invalid /model Command",
         template: "red",
-        body: parsed.error,
+        body: event.chat_type==="group" ? "Check the workspace and command locally." : parsed.error,
         hint: "Examples: `/model gemini-4-hydrogen medium`, `/model gemini-4-hydrogen-medium`, `/model --effort low`, `/model reset`",
       });
       return;
@@ -1009,7 +1014,7 @@ export class FeishuBridge {
       await this.#sendNoticeSafe(event.chat_id, {
         title: "🟢 Armed for New Swarm",
         template: "wathet",
-        body: `Ready to start a fresh \`/all-in-1-swarm\` session in \`${basename(scope.armedCwd || this.config.defaultCwd)}\`.\nSend your task now.`,
+        body: `Ready to start a fresh \`/all-in-1-swarm\` session in \`${event.chat_type==="group"?"workspace":basename(scope.armedCwd || this.config.defaultCwd)}\`.\nSend your task now.`,
       });
       return;
     }
@@ -1026,19 +1031,19 @@ export class FeishuBridge {
       const evoRepo = scope.activeEvolveRepo || run?.cwd || tracked?.cwd || scope.activeCwd || this.config.defaultCwd;
       const evoRead = readEvolveRunPublic(this.config.evolveStateDir, evoRepo, scope.activeEvolveRunId);
       if (evoRead.ok && evoRead.snapshot) {
-        const minRev = this.state.getEvolveMinRev(scopeKey, scope.activeEvolveRunId);
+        const minRev = this.state.getEvolveMinRev(scopeKey, scope.activeEvolveRunId,evoRepo);
         if (minRev < 0 || evoRead.snapshot.rev >= minRev) {
           evolveSnap = evoRead.snapshot;
           if (evoRead.snapshot.rev > minRev) {
             this.state.updateEvolveWatermark(scopeKey, scope.activeEvolveRunId, {
               lastRev: evoRead.snapshot.rev,
-            });
+            },evoRepo);
           }
         }
       }
     }
 
-    const card = buildDashboardCard({
+    const card = buildDashboardCard({group:event.chat_type==="group",
       status: status === "idle" ? "done" : status,
       title: swarm?.swarmTitle || tracked?.title || "Active Session",
       goal: swarm?.plan?.goal || null,
@@ -1047,7 +1052,7 @@ export class FeishuBridge {
       elapsedSec,
       members: swarm?.members || {},
       latestEntry: recent[0] || null,
-      evolve: evolveSnap,
+      evolve: event.chat_type==="group" && evolveSnap ? groupSnapshot(evolveSnap) : evolveSnap,
       queuedCount: run?.queuedPrompt ? 1 : 0,
       permissionPrompt: run?.permissionPrompt || "",
       maxCardBytes: this.config.maxCardBytes,
@@ -1069,6 +1074,8 @@ export class FeishuBridge {
     }
     const swarm = readSwarmMetadata(this.config.agyHome, cid);
     const entries = readRecentBoardEntries(this.config.agyHome, cid, limit);
+    if(event.chat_type==="group") return this.#sendNoticeSafe(event.chat_id,{
+      title:"Worker board",body:entries.length+" recent entries. Review details locally.",template:"grey"});
     const card = buildBoardSummaryCard({
       conversationId: cid,
       title: swarm.swarmTitle || swarm.goalTitle || cid.slice(0, 8),
@@ -1098,7 +1105,7 @@ export class FeishuBridge {
     const nonce = randomBytes(2).toString("hex");
     const ttlMinutes = Math.max(1, Math.round(this.config.pickerTtlMs / 60_000));
     const { card, displayedItems } = buildSessionPickerCardWithMeta({
-      items,
+      items:event.chat_type==="group"?items.map(x=>({...x,title:"Swarm session"})):items,
       activeConversationId: scope.activeConversationId,
       nonce,
       ttlMinutes,
@@ -1278,7 +1285,7 @@ export class FeishuBridge {
         await this.#sendNoticeSafe(event.chat_id, {
           title: "🚫 Resumed Workspace Not Allowed",
           template: "red",
-          body: `Cannot resume \`${selected.conversationId.slice(0, 8)}\`: ${check.error}`,
+          body: event.chat_type==="group" ? "Check the workspace and command locally." : `Cannot resume \`${selected.conversationId.slice(0, 8)}\`: ${check.error}`,
         });
         return;
       }
@@ -1311,8 +1318,8 @@ export class FeishuBridge {
     await this.#stopPostTurnEvolveWatchersForScope(scopeKey);
 
     // Sync active evolve run pointer with the resumed session if it owns one; otherwise clear stale pointer.
-    if (latestTracked?.evolveRunId && this.#isEvolveRunVisibleToScope(latestTracked.evolveRunId, scopeKey, event)) {
-      const evoRec = this.state.getEvolveRun(latestTracked.evolveRunId);
+    if (latestTracked?.evolveRunId && this.#isEvolveRunVisibleToScope(latestTracked.evolveRunId, scopeKey, event,sessionCwd)) {
+      const evoRec = this.state.getEvolveRun(latestTracked.evolveRunId,sessionCwd);
       this.state.setScopeActiveEvolve(scopeKey, {
         runId: latestTracked.evolveRunId,
         mode: latestTracked.evolveMode || evoRec?.mode || "evolve",
@@ -1322,7 +1329,7 @@ export class FeishuBridge {
       this.state.clearScopeActiveEvolve(scopeKey);
     }
 
-    const card = buildDashboardCard({
+    const card = buildDashboardCard({group:event.chat_type==="group",
       status: "done",
       title: `Resumed · ${swarm.swarmTitle || swarm.goalTitle || selected.title || selected.conversationId.slice(0, 8)}`,
       goal: swarm.plan?.goal || null,
@@ -1348,7 +1355,7 @@ export class FeishuBridge {
       await this.#sendNoticeSafe(event.chat_id, {
         title: "❌ Invalid `--cwd` Option",
         template: "red",
-        body: parsed.cwdError,
+        body: event.chat_type==="group" ? "Check the workspace and command locally." : parsed.cwdError,
       });
       return;
     }
@@ -1375,7 +1382,7 @@ export class FeishuBridge {
         await this.#sendNoticeSafe(event.chat_id, {
           title: "🚫 Workspace Not Allowed",
           template: "red",
-          body: check.error,
+          body: event.chat_type==="group" ? "Check the workspace and command locally." : check.error,
         });
         return;
       }
@@ -1395,7 +1402,7 @@ export class FeishuBridge {
       await this.#sendNoticeSafe(event.chat_id, {
         title: "🟢 Ready for New Swarm",
         template: "wathet",
-        body: `Workspace: \`${basename(targetCwd)}\`\nSend your next message within **${ttlMin} minutes** to start a fresh \`/all-in-1-swarm\` session.`,
+        body: `Workspace: \`${event.chat_type==="group"?"workspace":basename(targetCwd)}\`\nSend your next message within **${ttlMin} minutes** to start a fresh \`/all-in-1-swarm\` session.`,
         hint: "Or send `/resume` to pick an existing conversation instead.",
       });
       if ((this.scopeStopEpoch.get(scopeKey) || 0) !== stopEpoch) {
@@ -1423,7 +1430,7 @@ export class FeishuBridge {
       await this.#sendNoticeSafe(event.chat_id, {
         title: "🚫 Workspace Validation Failed",
         template: "red",
-        body: wsCheck.error,
+        body: event.chat_type==="group" ? "Check the workspace and command locally." : wsCheck.error,
       });
       return;
     }
@@ -1505,7 +1512,7 @@ export class FeishuBridge {
         await this.#sendNoticeSafe(event.chat_id, {
           title: "🚫 Workspace Validation Failed",
           template: "red",
-          body: wsCheck.error,
+          body: event.chat_type==="group" ? "Check the workspace and command locally." : wsCheck.error,
         });
         return;
       }
@@ -1535,10 +1542,10 @@ export class FeishuBridge {
       let targetCwd = scope.activeCwd || session?.cwd || this.config.defaultCwd;
       let evolveContext = null;
       const candidateRunId = session?.evolveRunId || "";
-      if (candidateRunId && this.#isEvolveRunVisibleToScope(candidateRunId, scopeKey, event)) {
-        const evoRec = this.state.getEvolveRun(candidateRunId);
+      if (candidateRunId && this.#isEvolveRunVisibleToScope(candidateRunId, scopeKey, event,targetCwd)) {
+        const evoRec = this.state.getEvolveRun(candidateRunId,targetCwd);
         if (!(evoRec?.stoppedByUser && !evoRec?.pendingInit)) {
-          const pinnedRepo = evoRec?.repo || scope.activeEvolveRepo || targetCwd;
+          const pinnedRepo = evoRec?.repo || targetCwd;
           targetCwd = pinnedRepo;
           evolveContext = {
             runId: candidateRunId,
@@ -1551,7 +1558,7 @@ export class FeishuBridge {
         scopeKey,
         event,
         prompt: parsed.text,
-        displayTitle: session?.title || summarizeDisplayTitle(parsed.text, { fallback: basename(targetCwd) }),
+        displayTitle: session?.title || summarizeDisplayTitle(parsed.text, { fallback: event.chat_type==="group"?"workspace":basename(targetCwd) }),
         conversationId: scope.activeConversationId,
         cwd: targetCwd,
         stopEpoch,
@@ -1567,13 +1574,16 @@ export class FeishuBridge {
     });
   }
 
-  #isEvolveRunVisibleToScope(runId, scopeKey, event) {
+  #isEvolveRunVisibleToScope(runId, scopeKey, event,repo="") {
     if (!runId) return false;
-    const pendingRes = this.pendingEvolveReservations.get(runId);
+    const scope = this.state.getScope(scopeKey, this.config.defaultCwd);
+    repo ||= (scope.activeEvolveRunId===runId && scope.activeEvolveRepo) || scope.activeCwd || this.config.defaultCwd;
+    const pendingRes = this.pendingEvolveReservations.get(this.state.evolveRunKey(runId,repo));
     if (pendingRes && pendingRes.scopeKey !== scopeKey) {
       return false;
     }
-    const rec = this.state.getEvolveRun(runId);
+    const rec = this.state.getEvolveRun(runId,repo);
+    if (!rec && this.state.hasUnboundEvolveOwner(runId)) return false;
     const ownerScopeKey = rec?.ownerScopeKey || "";
     const chatType = event?.chat_type || "p2p";
     if (chatType === "group") {
@@ -1593,7 +1603,7 @@ export class FeishuBridge {
     const scope = this.state.getScope(scopeKey, this.config.defaultCwd);
     const runId = scope.activeEvolveRunId;
     if (!runId || !this.#isEvolveRunVisibleToScope(runId, scopeKey, event)) return "";
-    const rec = this.state.getEvolveRun(runId);
+    const rec = this.state.getEvolveRun(runId,scope.activeEvolveRepo);
     const repo = scope.activeEvolveRepo || rec?.repo || scope.activeCwd || this.config.defaultCwd;
     const res = readEvolveRunPublic(this.config.evolveStateDir, repo, runId);
     if (!res.ok || !res.snapshot) return "";
@@ -1609,7 +1619,7 @@ export class FeishuBridge {
 
   #discoverVisibleEvolveRuns(scopeKey, event, repo) {
     const all = discoverEvolveRuns(this.config.evolveStateDir, repo);
-    return all.filter((snap) => this.#isEvolveRunVisibleToScope(snap.runId, scopeKey, event));
+    return all.filter((snap) => this.#isEvolveRunVisibleToScope(snap.runId, scopeKey, event,repo));
   }
 
   /**
@@ -1687,6 +1697,9 @@ export class FeishuBridge {
   }
 
   async #sendEvolveStatusCard(chatId, snap, { idempotencyKey = "" } = {}) {
+    if(snap.inspectOnly) return this.#sendNoticeSafe(chatId,{
+      title:"Inspect-only",template:"orange",body:evolutionDetail(snap,"report")
+    });
     if (TERMINAL_EVOLVE_PHASES.has(snap.phase)) {
       const { card, pathsTruncated, allFiles } = buildEvolveSummaryCardWithMeta(snap, {
         maxCardBytes: this.config.maxCardBytes,
@@ -1747,33 +1760,17 @@ export class FeishuBridge {
     const scope = this.state.getScope(scopeKey, this.config.defaultCwd);
     const effectiveRepo = repo || scope.activeEvolveRepo || scope.activeCwd || this.config.defaultCwd;
 
-    if (requestedRunId) {
-      if (!this.#isEvolveRunVisibleToScope(requestedRunId, scopeKey, event)) {
-        return { ok: false, reason: "not_accessible", runId: requestedRunId, repo: effectiveRepo };
-      }
-      const rec = this.state.getEvolveRun(requestedRunId);
-      const runRepo = rec?.repo || effectiveRepo;
-      const readRes = readEvolveRunPublic(this.config.evolveStateDir, runRepo, requestedRunId);
-      return {
-        ok: true,
-        runId: requestedRunId,
-        repo: runRepo,
-        record: rec,
-        readRes,
-      };
-    }
-
-    if (scope.activeEvolveRunId && this.#isEvolveRunVisibleToScope(scope.activeEvolveRunId, scopeKey, event)) {
-      const rec = this.state.getEvolveRun(scope.activeEvolveRunId);
-      const runRepo = scope.activeEvolveRepo || rec?.repo || effectiveRepo;
-      const readRes = readEvolveRunPublic(this.config.evolveStateDir, runRepo, scope.activeEvolveRunId);
-      return {
-        ok: true,
-        runId: scope.activeEvolveRunId,
-        repo: runRepo,
-        record: rec,
-        readRes,
-      };
+    const id=requestedRunId || scope.activeEvolveRunId;
+    if (id) {
+      const pinned=scope.activeEvolveRunId===id && scope.activeEvolveRepo && !repo;
+      const result=(pinned ? readEvolveRunPublic : discoverRun)(this.config.evolveStateDir,effectiveRepo,id);
+      const canonical=result.resolvedRepo || effectiveRepo;
+      if (result.integrityError==="AMBIGUOUS_REPOSITORY")
+        return {ok:false,reason:"ambiguous_repo",runId:id};
+      if (!this.#isEvolveRunVisibleToScope(id,scopeKey,event,canonical))
+        return {ok:false,reason:"not_accessible",runId:id};
+      const record=this.state.getEvolveRun(id,canonical);
+      return {ok:true,runId:id,repo:canonical,record,readRes:result};
     }
 
     const visible = this.#discoverVisibleEvolveRuns(scopeKey, event, effectiveRepo);
@@ -1786,7 +1783,7 @@ export class FeishuBridge {
         ok: true,
         runId: only.runId,
         repo: effectiveRepo,
-        record: this.state.getEvolveRun(only.runId),
+        record: this.state.getEvolveRun(only.runId,effectiveRepo),
         readRes: { ok: true, pending: false, integrityError: null, snapshot: only },
       };
     }
@@ -1812,7 +1809,7 @@ export class FeishuBridge {
       await this.#sendNoticeSafe(chatId, {
         title: "❌ Invalid Command Options",
         template: "red",
-        body: parsed.error,
+        body: event.chat_type==="group" ? "Check the workspace and command locally." : parsed.error,
       });
       return;
     }
@@ -1835,24 +1832,30 @@ export class FeishuBridge {
         template: "indigo",
         body:
           `- \`${cmd} <goal>\` — Start batched interview → live round scores → best pick\n` +
+          `- \`${cmd} log|report|why|budget [--run ID]\` — Public evidence and costs\n` +
           `- \`${cmd} status [--run ID]\` — Instant score progression card\n` +
           `- \`${cmd} resume [--run ID] [clarification]\` — Resume or resolve deadlock\n` +
           `- \`${cmd} stop [--run ID]\` — Durably pause a run\n` +
           `- \`${cmd} apply [--run ID]\` — Review best pick digest & confirm apply` +
           activeLine,
-        hint: "During an interview, reply directly in plain text. Active run ID is tracked automatically per chat.",
+        hint: event.chat_type==="group" ? "Start interviews by direct message to the bot." : "During an interview, reply directly in plain text. Active run ID is tracked automatically per chat.",
       });
       return;
     }
 
     // `status` is read-only and non-blocking (works even while a turn is running!).
-    if (parsed.subcommand === "status") {
+    if (["status","log","report","why","budget"].includes(parsed.subcommand)) {
       const resolved = this.#resolveEvolveTarget(scopeKey, event, {
         requestedRunId: parsed.runId,
         repo: cwdOverride || "",
         allowFallbackDiscovery: true,
       });
       if (!resolved.ok) {
+        if (resolved.reason==="ambiguous_repo") {
+          await this.#sendNoticeSafe(chatId,{title:"Multiple repositories match",template:"orange",
+            body:"Select the exact workspace with /cwd, then retry the command."});
+          return;
+        }
         if (resolved.reason === "not_accessible") {
           await this.#sendNoticeSafe(chatId, {
             title: "🚫 Run Not Accessible",
@@ -1862,9 +1865,9 @@ export class FeishuBridge {
           return;
         }
         if (resolved.reason === "ambiguous") {
-          const card = buildEvolveRunPickerCard(resolved.runs, {
+          const card = buildEvolveRunPickerCard(event.chat_type==="group" ? resolved.runs.map(s=>groupSnapshot(s)) : resolved.runs, {
             mode: parsed.mode,
-            action: "status",
+            action: parsed.subcommand, tail:parsed.tail,
             maxCardBytes: this.config.maxCardBytes,
           });
           await this.lark.sendCard({ chatId, card, signal: this.shutdownController.signal });
@@ -1873,7 +1876,7 @@ export class FeishuBridge {
         await this.#sendNoticeSafe(chatId, {
           title: "ℹ️ No Evolution Run Found",
           template: "grey",
-          body: `No active or completed evolution run found in \`${basename(targetRepo)}\`.\nStart one with \`${cmd} <your goal>\`.`,
+          body: `No active or completed evolution run found in \`${event.chat_type==="group"?"workspace":basename(targetRepo)}\`.\nStart one with \`${cmd} <your goal>\`.`,
         });
         return;
       }
@@ -1883,13 +1886,13 @@ export class FeishuBridge {
           await this.#sendNoticeSafe(chatId, {
             title: "🧬 Interview In Progress",
             template: "wathet",
-            body: `Run \`${resolved.runId}\` is reserved and awaiting interview completion / \`init\`.\nReply in plain text to answer any pending interview questions.`,
+            body: event.chat_type==="group" ? "Start a new interview in a direct message to the bot." : `Run \`${resolved.runId}\` is reserved and awaiting interview completion / \`init\`.\nReply in plain text to answer any pending interview questions.`,
           });
         } else {
           await this.#sendNoticeSafe(chatId, {
             title: "ℹ️ No Evolution Run Found",
             template: "grey",
-            body: `Run \`${resolved.runId}\` was not found in \`${basename(targetRepo)}\`.\nStart a new run with \`${cmd} <your goal>\`.`,
+            body: `Run \`${resolved.runId}\` was not found in \`${event.chat_type==="group"?"workspace":basename(targetRepo)}\`.\nStart a new run with \`${cmd} <your goal>\`.`,
           });
         }
         return;
@@ -1898,11 +1901,11 @@ export class FeishuBridge {
         await this.#sendNoticeSafe(chatId, {
           title: "⚠️ Run State Unavailable",
           template: "orange",
-          body: resolved.readRes.integrityError || `Could not read public state for \`${resolved.runId}\`.`,
+          body: event.chat_type==="group" ? "Check the workspace and command locally." : resolved.readRes.integrityError || `Could not read public state for \`${resolved.runId}\`.`,
         });
         return;
       }
-      const minRev = this.state.getEvolveMinRev(scopeKey, resolved.runId);
+      const minRev = this.state.getEvolveMinRev(scopeKey, resolved.runId, resolved.repo);
       if (minRev >= 0 && resolved.readRes.snapshot.rev < minRev) {
         await this.#sendNoticeSafe(chatId, {
           title: "⚠️ Run State Integrity Warning",
@@ -1914,9 +1917,17 @@ export class FeishuBridge {
       if (resolved.readRes.snapshot.rev > minRev) {
         this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
           lastRev: resolved.readRes.snapshot.rev,
-        });
+        }, resolved.repo);
       }
-      await this.#sendEvolveStatusCard(chatId, resolved.readRes.snapshot);
+      if (parsed.subcommand !== "status") {
+        const snapshot=resolved.readRes.snapshot;
+        const mode=snapshot.mode==="optimize" ? "optimize" : "evolve";
+        await this.#sendNoticeSafe(chatId,{
+          title:"/all-in-1-swarm-"+mode+" "+parsed.subcommand+" · "+resolved.runId,template:"indigo",
+          body:evolutionDetail(event.chat_type==="group" ? groupSnapshot(snapshot) : snapshot,parsed.subcommand,parsed.tail)});
+        return;
+      }
+      await this.#sendEvolveStatusCard(chatId, event.chat_type==="group"?groupSnapshot(resolved.readRes.snapshot):resolved.readRes.snapshot);
       return;
     }
 
@@ -1951,6 +1962,11 @@ export class FeishuBridge {
         allowFallbackDiscovery: false,
       });
       if (!resolved.ok) {
+        if (resolved.reason==="ambiguous_repo") {
+          await this.#sendNoticeSafe(chatId,{title:"Multiple repositories match",template:"orange",
+            body:"Select the exact workspace with /cwd, then retry the command."});
+          return;
+        }
         if (resolved.reason === "not_accessible") {
           await this.#sendNoticeSafe(chatId, {
             title: "🚫 Run Not Accessible",
@@ -1960,9 +1976,9 @@ export class FeishuBridge {
           return;
         }
         if (resolved.runs?.length > 0) {
-          const card = buildEvolveRunPickerCard(resolved.runs, {
+          const card = buildEvolveRunPickerCard(event.chat_type==="group" ? resolved.runs.map(s=>groupSnapshot(s)) : resolved.runs, {
             mode: parsed.mode,
-            action: parsed.subcommand,
+            action: parsed.subcommand, tail:parsed.tail,
             maxCardBytes: this.config.maxCardBytes,
           });
           await this.lark.sendCard({ chatId, card, signal: this.shutdownController.signal });
@@ -1979,6 +1995,7 @@ export class FeishuBridge {
       if (resolved.readRes.pending) {
         if (parsed.subcommand === "stop" && resolved.record?.pendingInit) {
           this.state.registerEvolveRun(resolved.runId, {
+            repo: resolved.repo,
             pendingInit: false,
             stoppedByUser: true,
             status: "stopped",
@@ -2014,13 +2031,14 @@ export class FeishuBridge {
         await this.#sendNoticeSafe(chatId, {
           title: "⚠️ Run State Unavailable",
           template: "orange",
-          body: resolved.readRes.integrityError || `Could not validate public state for \`${resolved.runId}\`.`,
+          body: event.chat_type==="group" ? "Check the workspace and command locally." : resolved.readRes.integrityError || `Could not validate public state for \`${resolved.runId}\`.`,
         });
         return;
       }
 
       const snap = resolved.readRes.snapshot;
-      const minRev = this.state.getEvolveMinRev(scopeKey, resolved.runId);
+      if(snap.inspectOnly) return this.#sendNoticeSafe(chatId,{title:"Inspect-only",template:"orange",body:snap.warning});
+      const minRev = this.state.getEvolveMinRev(scopeKey, resolved.runId, resolved.repo);
       if (minRev >= 0 && snap.rev < minRev) {
         await this.#sendNoticeSafe(chatId, {
           title: "⚠️ Run State Integrity Warning",
@@ -2058,18 +2076,19 @@ export class FeishuBridge {
           // card send failure/timeout cannot leave lastRev stale against a rollback to RELEASE_READY.
           this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
             lastRev: snap.rev,
-          });
+          }, resolved.repo);
           this.state.updateExistingEvolveRun(resolved.runId, {
+            repo: resolved.repo,
             mode: snap.mode,
             pendingInit: false,
             status: "applied",
             lastRev: snap.rev,
           });
-          await this.#sendEvolveStatusCard(chatId, snap);
+          await this.#sendEvolveStatusCard(chatId, event.chat_type==="group" ? groupSnapshot(snap) : snap);
           this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
             lastPhaseNotified: "APPLIED",
             lastRev: snap.rev,
-          });
+          }, resolved.repo);
           return;
         }
         if (snap.phase !== "RELEASE_READY") {
@@ -2091,21 +2110,22 @@ export class FeishuBridge {
         // Preview-first gate: require that THIS exact verified content_sha256 (+ full path list)
         // has already been delivered in Feishu BEFORE this `apply` message arrived!
         if (snap.phase === "RELEASE_READY") {
-          const wm = this.state.getEvolveWatermark(scopeKey, resolved.runId);
-          const previewKey = `${scopeKey}:${resolved.runId}`;
+          const wm = this.state.getEvolveWatermark(scopeKey, resolved.runId, resolved.repo);
+          const previewKey = `${scopeKey}:${this.state.evolveRunKey(resolved.runId,resolved.repo)}`;
           const previewEventSeq = this.verifiedPreviewEventSeq.get(previewKey) || 0;
           const alreadyPreviewed =
+            (event.chat_type!=="group" || previewEventSeq>0) &&
             wm?.lastVerifiedPreviewBundle === snap.finalist.contentSha256 &&
             (wm?.lastVerifiedPreviewBundleAt || 0) > 0;
           if (!alreadyPreviewed) {
-            await this.#sendEvolveStatusCard(chatId, snap);
+            await this.#sendEvolveStatusCard(chatId, event.chat_type==="group" ? groupSnapshot(snap,true) : snap);
             this.verifiedPreviewEventSeq.set(previewKey, this.#currentIngressHead());
             this.state.updateEvolveWatermark(scopeKey, resolved.runId, {
               lastPhaseNotified: "RELEASE_READY",
               lastVerifiedPreviewBundle: snap.finalist.contentSha256,
               lastVerifiedPreviewBundleAt: this.now(),
               lastRev: snap.rev,
-            });
+            }, resolved.repo);
             return;
           }
           const sentBeforePreview =
@@ -2130,7 +2150,7 @@ export class FeishuBridge {
         await this.#sendNoticeSafe(chatId, {
           title: "🚫 Workspace Validation Failed",
           template: "red",
-          body: wsCheck.error,
+          body: event.chat_type==="group" ? "Check the workspace and command locally." : wsCheck.error,
         });
         return;
       }
@@ -2140,7 +2160,7 @@ export class FeishuBridge {
       if (
         needsProtectedSlot &&
         !this.state.canAcceptNewEvolveRun(resolved.runId, {
-          reservedCount: this.pendingEvolveReservations.size,
+          repo: wsCheck.path, reservedCount: this.pendingEvolveReservations.size,
         })
       ) {
         await this.#sendNoticeSafe(chatId, {
@@ -2160,28 +2180,31 @@ export class FeishuBridge {
 
       // Hold in-flight reservation in memory until preSpawnCheck passes (zero premature StateStore
       // mutation or eviction if cancelled during watcher teardown or dashboard open!).
-      this.pendingEvolveReservations.set(resolved.runId, {
+      const reservationKey=this.state.evolveRunKey(resolved.runId,wsCheck.path);
+      this.pendingEvolveReservations.set(reservationKey, {
         scopeKey,
         repo: wsCheck.path,
         mode: runMode,
       });
       const releaseMutationReservation = () => {
-        this.pendingEvolveReservations.delete(resolved.runId);
+        this.pendingEvolveReservations.delete(reservationKey);
       };
       const commitMutationReservation = () => {
-        this.pendingEvolveReservations.delete(resolved.runId);
+        this.pendingEvolveReservations.delete(reservationKey);
         // Re-verify durable public state & monotonic lastRev floor right before spawning!
         const fresh = readEvolveRunPublic(this.config.evolveStateDir, wsCheck.path, resolved.runId);
-        if (!fresh.ok || !fresh.snapshot) {
+        if (!fresh.ok || !fresh.snapshot || fresh.snapshot.runKey!==snap.runKey ||
+            fresh.snapshot.contractHash!==snap.contractHash ||
+            !this.#isEvolveRunVisibleToScope(resolved.runId,scopeKey,event,wsCheck.path)) {
           throw new Error(fresh.integrityError || `Run state unavailable for ${resolved.runId}.`);
         }
-        const liveMinRev = this.state.getEvolveMinRev(scopeKey, resolved.runId);
+        const liveMinRev = this.state.getEvolveMinRev(scopeKey, resolved.runId, resolved.repo);
         if (liveMinRev >= 0 && fresh.snapshot.rev < liveMinRev) {
           throw new Error(`State revision rollback detected for ${resolved.runId}.`);
         }
         if (parsed.subcommand === "apply") {
-          const liveWm = this.state.getEvolveWatermark(scopeKey, resolved.runId);
-          const previewKey = `${scopeKey}:${resolved.runId}`;
+          const liveWm = this.state.getEvolveWatermark(scopeKey, resolved.runId, resolved.repo);
+          const previewKey = `${scopeKey}:${this.state.evolveRunKey(resolved.runId,resolved.repo)}`;
           const livePreviewEventSeq = this.verifiedPreviewEventSeq.get(previewKey) || 0;
           const liveSentBeforePreview =
             livePreviewEventSeq > 0
@@ -2217,7 +2240,7 @@ export class FeishuBridge {
 
       try {
         if (parsed.subcommand === "stop") {
-          await this.#stopPostTurnEvolveWatcher(resolved.runId);
+          await this.#stopPostTurnEvolveWatcher(resolved.runId, resolved.repo);
         }
 
         const promptParts = [`${cmd} ${parsed.subcommand} --run ${resolved.runId}`];
@@ -2272,13 +2295,17 @@ export class FeishuBridge {
       return;
     }
 
+    if(event.chat_type==="group") return this.#sendNoticeSafe(chatId,{
+      title:"Private interview required",template:"wathet",
+      body:"Send "+cmd+" and your goal in a direct message to the bot. Questions and answers stay in that chat."
+    });
     // `start`: Pre-reserve runId, validate workspace, clear pickers/prior session, and launch!
     const wsCheck = revalidateWorkspaceForSpawn(targetRepo, this.config);
     if (!wsCheck.ok) {
       await this.#sendNoticeSafe(chatId, {
         title: "🚫 Workspace Validation Failed",
         template: "red",
-        body: wsCheck.error,
+        body: event.chat_type==="group" ? "Check the workspace and command locally." : wsCheck.error,
       });
       return;
     }
@@ -2287,7 +2314,7 @@ export class FeishuBridge {
     const runId = parsed.runId || `${prefix}-${randomBytes(6).toString("hex")}`;
     if (
       !this.state.canAcceptNewEvolveRun(runId, {
-        reservedCount: this.pendingEvolveReservations.size,
+        repo: wsCheck.path, reservedCount: this.pendingEvolveReservations.size,
       })
     ) {
       await this.#sendNoticeSafe(chatId, {
@@ -2297,8 +2324,9 @@ export class FeishuBridge {
       });
       return;
     }
-    const existingRec = this.state.getEvolveRun(runId);
-    const inFlightRes = this.pendingEvolveReservations.get(runId);
+    const reservationKey=this.state.evolveRunKey(runId,wsCheck.path);
+    const existingRec = this.state.getEvolveRun(runId,wsCheck.path);
+    const inFlightRes = this.pendingEvolveReservations.get(reservationKey);
     if (
       (existingRec && existingRec.ownerScopeKey && existingRec.ownerScopeKey !== scopeKey) ||
       (inFlightRes && inFlightRes.scopeKey !== scopeKey)
@@ -2325,10 +2353,10 @@ export class FeishuBridge {
     const prevCid = scope.activeConversationId;
     // Hold in-flight reservation in memory BEFORE any await (blocks concurrent same-ID starts across
     // scopes with ZERO StateStore mutation or eviction until launch commits after dashboard open!).
-    this.pendingEvolveReservations.set(runId, { scopeKey, repo: wsCheck.path, mode: parsed.mode });
+    this.pendingEvolveReservations.set(reservationKey, { scopeKey, repo: wsCheck.path, mode: parsed.mode });
 
     const commitReservation = () => {
-      this.pendingEvolveReservations.delete(runId);
+      this.pendingEvolveReservations.delete(reservationKey);
       this.state.commitEvolveReservationAtomic(scopeKey, runId, {
         mode: parsed.mode,
         ownerScopeKey: scopeKey,
@@ -2342,7 +2370,7 @@ export class FeishuBridge {
       });
     };
     const releaseReservation = () => {
-      this.pendingEvolveReservations.delete(runId);
+      this.pendingEvolveReservations.delete(reservationKey);
     };
 
     try {
@@ -2443,7 +2471,7 @@ export class FeishuBridge {
       await this.#sendNoticeSafe(event.chat_id, {
         title: "🚫 Workspace Validation Failed",
         template: "red",
-        body: wsCheck.error,
+        body: event.chat_type==="group" ? "Check the workspace and command locally." : wsCheck.error,
       });
       return;
     }
@@ -2525,7 +2553,7 @@ export class FeishuBridge {
       if (activity && isFinal) {
         activity.expanded = false;
       }
-      return buildDashboardCard({
+      return buildDashboardCard({group:run.chatType==="group",
         status,
         title: run.snapshot.title || run.title,
         goal: run.snapshot.goal,
@@ -2535,7 +2563,7 @@ export class FeishuBridge {
         nowMs: this.now(),
         members: run.snapshot.members,
         latestEntry: run.latestEntry,
-        evolve: run.evolveSnapshot,
+        evolve: run.chatType==="group" && run.evolveSnapshot ? groupSnapshot(run.evolveSnapshot) : run.evolveSnapshot,
         activity,
         queuedCount: run.queuedPrompt ? 1 : 0,
         permissionPrompt: status === "running" || status === "blocked" ? run.permissionPrompt : "",
@@ -2583,6 +2611,7 @@ export class FeishuBridge {
       });
       if (run.evolveContext?.runId) {
         this.state.updateExistingEvolveRun(run.evolveContext.runId, {
+          repo: run.evolveContext.repo || run.cwd,
           conversationId: cid,
         });
       }
@@ -2643,7 +2672,7 @@ export class FeishuBridge {
           await this.#stopPostTurnWatcher(conversationId);
         }
         if (run.evolveContext?.runId) {
-          await this.#stopPostTurnEvolveWatcher(run.evolveContext.runId);
+          await this.#stopPostTurnEvolveWatcher(run.evolveContext.runId, run.evolveContext.repo || run.cwd);
         }
 
         // Send initial Live Dashboard Card first (bounded retries).
@@ -2689,20 +2718,20 @@ export class FeishuBridge {
           if (run.evolveContext?.runId) {
             const evoRunId = run.evolveContext.runId;
             const evoRepo = run.evolveContext.repo || preSpawnCheck.path;
-            const initialEvolveWm = this.state.getEvolveWatermark(scopeKey, evoRunId);
-            const evolveWatcher = new EvolveWatcher({
+            const initialEvolveWm = this.state.getEvolveWatermark(scopeKey, evoRunId, evoRepo);
+            const evolveWatcher = new EvolveWatcher({exact:true,
               evolveStateDir: this.config.evolveStateDir,
               repo: evoRepo,
               runId: evoRunId,
               initialWatermark: initialEvolveWm,
               pollIntervalMs: this.config.evolvePollIntervalMs,
               allowFinishDelivery: false,
-              getMinRev: () => this.state.getEvolveMinRev(scopeKey, evoRunId),
+              getMinRev: () => this.state.getEvolveMinRev(scopeKey, evoRunId, evoRepo),
               now: this.now,
               onSnapshot: (snap) => {
                 if (!isCurrentRun() || run.stoppedByUser || abortController.signal.aborted) return;
                 run.evolveSnapshot = snap;
-                if (snap.goal && !run.snapshot.title) {
+                if (run.chatType!=="group" && snap.goal && !run.snapshot.title) {
                   const evoTitle = summarizeDisplayTitle(snap.goal, {
                     prefix: snap.mode === "optimize" ? "Optimize" : "Evolve",
                     fallback: snap.repoLabel || basename(evoRepo),
@@ -2719,6 +2748,7 @@ export class FeishuBridge {
                   snap.phase === "STOPPED" &&
                   snap.rev <= (run.evolveContext.resumeStartRev ?? -1);
                 this.state.updateExistingEvolveRun(evoRunId, {
+                  repo: evoRepo,
                   mode: snap.mode,
                   pendingInit: snap.phase === "INITIALIZING",
                   status: keepActiveDuringResume
@@ -2737,7 +2767,7 @@ export class FeishuBridge {
               },
               onWatermark: (wm) => {
                 if (!isCurrentRun() || run.stoppedByUser || abortController.signal.aborted) return;
-                this.state.updateEvolveWatermark(scopeKey, evoRunId, wm);
+                this.state.updateEvolveWatermark(scopeKey, evoRunId, wm, evoRepo);
               },
               onError: (err) => {
                 if (err?.name === "AbortError") return;
@@ -2906,6 +2936,7 @@ export class FeishuBridge {
           });
           if (run.evolveContext?.runId) {
             this.state.updateExistingEvolveRun(run.evolveContext.runId, {
+              repo: run.evolveContext.repo || run.cwd,
               conversationId: finalCid,
             });
           }
@@ -2915,7 +2946,7 @@ export class FeishuBridge {
       // If an evolve/optimize turn ended awaiting interview answers or user action, use waiting_input style!
       let finalCardStatus = finalStatus;
       if (finalStatus === "done" && run.evolveContext?.runId) {
-        const evoRec = this.state.getEvolveRun(run.evolveContext.runId);
+        const evoRec = this.state.getEvolveRun(run.evolveContext.runId,run.evolveContext.repo || run.cwd);
         const latestEvoSnap = run.evolveSnapshot || run.evolveWatcher?.getSnapshot?.() || null;
         if (
           evoRec?.pendingInit ||
@@ -2949,7 +2980,7 @@ export class FeishuBridge {
       );
 
       // Detect actual truncation at ANY maxCardBytes (including 4096B) and separate sendCard / sendMarkdown try-catches!
-      const { card: finalCard, responseTruncated } = buildFinalCardWithMeta({
+      const { card: finalCard, responseTruncated } = buildFinalCardWithMeta({group:chatType==="group",
         status: finalCardStatus,
         conversationId: finalCid,
         title: run.snapshot.title || run.title,
@@ -2973,7 +3004,7 @@ export class FeishuBridge {
         this.logger("error", `Failed to send final card: ${err.message}`);
       }
 
-      if (responseTruncated && finalResponse.trim()) {
+      if (chatType!=="group" && responseTruncated && finalResponse.trim()) {
         try {
           await this.lark.sendMarkdown({
             chatId,
@@ -3015,9 +3046,10 @@ export class FeishuBridge {
           run.evolveContext.repo || run.cwd,
           run.evolveContext.runId
         );
-        const minRev = this.state.getEvolveMinRev(scopeKey, run.evolveContext.runId);
+        const minRev = this.state.getEvolveMinRev(scopeKey, run.evolveContext.runId, run.evolveContext.repo || run.cwd);
         if (latestRead.ok && latestRead.snapshot && (minRev < 0 || latestRead.snapshot.rev >= minRev)) {
           this.state.updateExistingEvolveRun(run.evolveContext.runId, {
+            repo: run.evolveContext.repo || run.cwd,
             mode: latestRead.snapshot.mode,
             pendingInit: false,
             status: TERMINAL_EVOLVE_PHASES.has(latestRead.snapshot.phase)
@@ -3048,7 +3080,7 @@ export class FeishuBridge {
         }
         if (finalCid && !ownedElsewhere) {
           const evoRec = run.evolveContext?.runId
-            ? this.state.getEvolveRun(run.evolveContext.runId)
+            ? this.state.getEvolveRun(run.evolveContext.runId,run.evolveContext.repo || run.cwd)
             : null;
           const safeQueuedEvolve =
             run.evolveContext && !evoRec?.stoppedByUser
@@ -3108,7 +3140,7 @@ export class FeishuBridge {
         finalStatus !== "stopped" &&
         this.config.postTurnWatchMs > 0
       ) {
-        const evoRec = this.state.getEvolveRun(run.evolveContext.runId);
+        const evoRec = this.state.getEvolveRun(run.evolveContext.runId,run.evolveContext.repo || run.cwd);
         const latestEvoSnap = run.evolveSnapshot || run.evolveWatcher?.getSnapshot?.() || null;
         const stillActive =
           latestEvoSnap &&
@@ -3242,22 +3274,24 @@ export class FeishuBridge {
     chatType,
     triggerMessageId,
   }) {
-    if (this.postTurnEvolveWatchers.has(runId)) return;
-    const initialWatermark = this.state.getEvolveWatermark(scopeKey, runId);
+    const runKey=this.state.evolveRunKey(runId,repo);
+    if (this.postTurnEvolveWatchers.has(runKey)) return;
+    const initialWatermark = this.state.getEvolveWatermark(scopeKey, runId, repo);
     const postAbortController = new AbortController();
     let maxTimer = null;
 
-    const watcher = new EvolveWatcher({
+    const watcher = new EvolveWatcher({exact:true,
       evolveStateDir: this.config.evolveStateDir,
       repo,
       runId,
       initialWatermark,
       pollIntervalMs: this.config.evolvePollIntervalMs,
-      getMinRev: () => this.state.getEvolveMinRev(scopeKey, runId),
+      getMinRev: () => this.state.getEvolveMinRev(scopeKey, runId, repo),
       now: this.now,
       onSnapshot: (snap) => {
         if (this.stopped || watcher.aborted || postAbortController.signal.aborted) return;
         this.state.updateExistingEvolveRun(runId, {
+          repo: repo,
           mode: snap.mode,
           pendingInit: false,
           status: TERMINAL_EVOLVE_PHASES.has(snap.phase) ? snap.phase.toLowerCase() : "active",
@@ -3282,12 +3316,12 @@ export class FeishuBridge {
       },
       onWatermark: (wm) => {
         if (this.stopped || watcher.aborted || postAbortController.signal.aborted) return;
-        this.state.updateEvolveWatermark(scopeKey, runId, wm);
+        this.state.updateEvolveWatermark(scopeKey, runId, wm, repo);
       },
       onDrainComplete: ({ snapshot, hasPendingUndelivered }) => {
         if (this.stopped || watcher.aborted || hasPendingUndelivered) return;
         if (snapshot && PAUSED_OR_TERMINAL_EVOLVE_PHASES.has(snapshot.phase)) {
-          this.#stopPostTurnEvolveWatcher(runId);
+          this.#stopPostTurnEvolveWatcher(runId, repo);
         }
       },
       onError: (err) => {
@@ -3306,11 +3340,11 @@ export class FeishuBridge {
     };
 
     maxTimer = setTimeout(() => {
-      this.#stopPostTurnEvolveWatcher(runId);
+      this.#stopPostTurnEvolveWatcher(runId, repo);
     }, this.config.postTurnWatchMs);
     maxTimer.unref?.();
 
-    this.postTurnEvolveWatchers.set(runId, { watcher, stop, scopeKey });
+    this.postTurnEvolveWatchers.set(runKey, { watcher, stop, scopeKey });
     watcher.start();
   }
 
@@ -3321,12 +3355,13 @@ export class FeishuBridge {
    * Throws on delivery failure so EvolveWatcher holds its watermark and retries with backoff.
    */
   async #sendEvolveMilestoneCard(run, milestone, snap) {
+    if (run.chatType==="group") snap=groupSnapshot(snap);
     const abortSignal = run.abortController?.signal || null;
     if (this.stopped || run.stoppedByUser || abortSignal?.aborted) {
       return;
     }
 
-    const idemKey = `ev_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.kind}:${milestone.key}`).slice(0, 32)}`;
+    const idemKey = `ev_${sha256(`${run.scopeKey}:${snap.runKey ?? snap.runId}:${milestone.kind}:${milestone.key}`).slice(0, 32)}`;
 
     if (milestone.kind === "baseline") {
       const card = buildEvolveStartCard(snap, { maxCardBytes: this.config.maxCardBytes });
@@ -3340,6 +3375,8 @@ export class FeishuBridge {
     }
 
     if (milestone.kind === "alert") {
+      if(milestone.ticket) snap={...snap,activeTicket:snap.activeTickets.find(t=>t.id===milestone.ticket),
+        missingEvidence:milestone.seat};
       const card = buildEvolveAlertCard(snap, {
         alertType: milestone.alertType || snap.phase,
         maxCardBytes: this.config.maxCardBytes,
@@ -3364,14 +3401,14 @@ export class FeishuBridge {
         signal: abortSignal,
       });
       if (pathsTruncated && allFiles.length > 0 && !this.stopped && !run.stoppedByUser && !abortSignal?.aborted) {
-        const overflowPrefix = `ep_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.key}:paths`).slice(0, 32)}`;
+        const overflowPrefix = `ep_${sha256(`${run.scopeKey}:${snap.runKey ?? snap.runId}:${milestone.key}:paths`).slice(0, 32)}`;
         await this.#sendEvolveOverflowPaths(run.chatId, snap.runId, allFiles, {
           keyPrefix: overflowPrefix,
           signal: abortSignal,
         });
       }
-      if (snap.phase === "RELEASE_READY" && snap.finalist?.manifestVerified && snap.finalist?.contentSha256) {
-        this.verifiedPreviewEventSeq.set(`${run.scopeKey}:${snap.runId}`, this.#currentIngressHead());
+      if (!snap.pathsHidden && snap.phase === "RELEASE_READY" && snap.finalist?.manifestVerified && snap.finalist?.contentSha256) {
+        this.verifiedPreviewEventSeq.set(`${run.scopeKey}:${snap.runKey || snap.runId}`, this.#currentIngressHead());
       }
       return;
     }
@@ -3381,8 +3418,8 @@ export class FeishuBridge {
         missedCount: milestone.missedCount || 1,
         maxCardBytes: this.config.maxCardBytes,
       });
-      const threadIdemKey = `ev_t_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.key}:t`).slice(0, 32)}`;
-      const directIdemKey = `ev_d_${sha256(`${run.scopeKey}:${snap.runId}:${milestone.key}:d`).slice(0, 32)}`;
+      const threadIdemKey = `ev_t_${sha256(`${run.scopeKey}:${snap.runKey ?? snap.runId}:${milestone.key}:t`).slice(0, 32)}`;
+      const directIdemKey = `ev_d_${sha256(`${run.scopeKey}:${snap.runKey ?? snap.runId}:${milestone.key}:d`).slice(0, 32)}`;
       const chatMeta = this.state.getChatMeta(run.chatId);
       const tryGroupThread =
         run.chatType === "group" &&
@@ -3435,6 +3472,7 @@ export class FeishuBridge {
     if (this.stopped || run.stoppedByUser || abortSignal?.aborted) {
       return;
     }
+    if(run.chatType==="group") return;
     const card = buildWorkerEntryCard({
       entry,
       conversationId: run.conversationId,
