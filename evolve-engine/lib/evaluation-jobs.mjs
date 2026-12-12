@@ -787,7 +787,7 @@ export class JobExecutor {
     if (isJobCancelled(this.store, this.plan.id)) {
       const result = { error: "INTERRUPTED_OPERATION" };
       const receipt = this.store.receipt(result, isPrivate);
-      return { result, receipt, recovered: false };
+      return { result, receipt, recovered: false, interrupted: true };
     }
     const opKey = hash("job-operation", [this.plan.contractHash, this.plan.id, id]);
     const file = path.join(this.resultsDir, `${opKey}.json`);

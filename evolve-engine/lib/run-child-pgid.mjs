@@ -58,6 +58,19 @@ function emitOnce(payload) {
   process.stdout.write(JSON.stringify(payload));
 }
 
+// Check cancelFile synchronously BEFORE spawning so fast commands can never execute after cancellation (Pass-12 M1).
+if (cancelFile && fs.existsSync(cancelFile)) {
+  emitOnce({
+    errorCode: "ECANCELLED",
+    status: null,
+    signal: null,
+    cancelled: true,
+    stdoutB64: "",
+    stderrB64: "",
+  });
+  process.exit(0);
+}
+
 const child = spawn(executable, argv, {
   cwd,
   env,

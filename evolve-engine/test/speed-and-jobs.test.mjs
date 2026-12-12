@@ -17,7 +17,7 @@ import {
   evaluatePgidMembers, jobCancelPath, jobDir, jobPidsDir, listJobOperations, markJobCancelled, readJobPlan,
   readRequestPointer, requestPointerPath, signJobRecord, terminateJobChild, writeJobLease,
 } from "../lib/evaluation-jobs.mjs";
-import { wrapperMaxBuffer } from "../lib/evaluate.mjs";
+import { evaluationContext, wrapperMaxBuffer } from "../lib/evaluate.mjs";
 import { fixture, proposer, reviewer, temp, veto } from "./fixtures.mjs";
 
 const ENGINE_CLI = fileURLToPath(new URL("../bin/all-in-1-swarm-evolve.mjs", import.meta.url));
@@ -1386,6 +1386,84 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
     );
     assert.equal(executedAfterCancel, false, "JobExecutor must not execute evaluator work after failed cleanup of a cancelled job");
     assert.equal(blockedOp.result.error, "INTERRUPTED_OPERATION");
+    assert.equal(blockedOp.interrupted, true);
+
+    // Pass-12 M1: run-child-pgid.mjs checks cancelFile synchronously BEFORE spawn() so fast executables NEVER run!
+    const fastMarker = path.join(tmpDir, "fast-should-not-run.txt");
+    const preCancelWrap = spawnSync(process.execPath, [CHILD_PGID_WRAPPER], {
+      input: JSON.stringify({
+        executable: process.execPath,
+        argv: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(fastMarker)}, "RAN"); process.stdout.write("RAN");`],
+        cwd: tmpDir,
+        env: process.env,
+        input: "",
+        maxBuffer: 65536,
+        timeoutMs: 5000,
+        cancelFile: jobCancelPath(fakeRun.store, recJobId),
+        pidFile: null,
+        pidMeta: null,
+        coordinatorKey: fakeCoordKey,
+      }),
+      maxBuffer: 262144,
+      timeout: 10000,
+    });
+    assert.equal(preCancelWrap.status, 0);
+    const preCancelMeta = JSON.parse(preCancelWrap.stdout.toString("utf8"));
+    assert.equal(preCancelMeta.cancelled, true, "pre-existing cancelFile must immediately return cancelled: true");
+    assert.equal(preCancelMeta.errorCode, "ECANCELLED");
+    assert.equal(preCancelMeta.stdoutB64, "");
+    assert.equal(fs.existsSync(fastMarker), false, "fast executable must NEVER spawn when cancelFile already exists");
+
+    // Pass-12 M1+m1: evaluate.mjs checks cancelFile before wrapper AND logs cacheSource="interrupted", chargedEvalCalls=0!
+    const cfgRec = fakeRun.store.config();
+    const inRec = fakeRun.store.inputs();
+    const baseCand = Object.values(fakeRun.store.state().history)[0];
+    const callsBeforeCancelCtx = fakeRun.calls().length;
+    const cancelCtx = evaluationContext(fakeRun.store, cfgRec, inRec, recExec, "t-rec-cleanup", { jobId: recJobId });
+    const cancelObs = cancelCtx.invoke(
+      [{ artifact: baseCand.artifact, snapshot: baseCand.snapshot }],
+      {
+        purpose: "validation",
+        split: cfgRec.evaluation.validation.id,
+        cases: cfgRec.evaluation.validation.cases,
+        seed: 0,
+        block: 0,
+        panel: false,
+      }
+    );
+    assert.equal(cancelObs.error, "INTERRUPTED_OPERATION");
+    assert.equal(fakeRun.calls().length, callsBeforeCancelCtx, "cancelled JobExecutor must not invoke evaluator");
+    // Also test evaluate.mjs pre-wrapper cancelFile check directly (bypassing JobExecutor pre-check)!
+    const directCancelTx = {
+      cancelFile: jobCancelPath(fakeRun.store, recJobId),
+      cache: new Map(),
+      run: (_id, _need, _ticket, isPriv, execFn) => {
+        const out = execFn();
+        return { result: out.result, receipt: fakeRun.store.receipt(out.result, isPriv), recovered: false };
+      },
+    };
+    const directCancelCtx = evaluationContext(fakeRun.store, cfgRec, inRec, directCancelTx, "t-rec-direct", { jobId: recJobId });
+    const directCancelObs = directCancelCtx.invoke(
+      [{ artifact: baseCand.artifact, snapshot: baseCand.snapshot }],
+      {
+        purpose: "validation",
+        split: cfgRec.evaluation.validation.id,
+        cases: cfgRec.evaluation.validation.cases,
+        seed: 0,
+        block: 1,
+        panel: false,
+      }
+    );
+    assert.equal(directCancelObs.error, "INTERRUPTED_OPERATION");
+    assert.equal(fakeRun.calls().length, callsBeforeCancelCtx, "evaluate.mjs cancelFile pre-check must prevent spawning evaluator");
+    const recPerf = fs.readFileSync(fakeRun.store.file("performance.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+    const intrEntries = recPerf.filter(e => e.event === "evaluation_stage_finished" && e.job === recJobId);
+    assert.equal(intrEntries.length, 2);
+    for (const entry of intrEntries) {
+      assert.equal(entry.cacheSource, "interrupted");
+      assert.equal(entry.chargedEvalCalls, 0);
+    }
+
     // Unowned claimExistingJob also refuses to overwrite lease.json while child is unresolved (throws BUSY)!
     assert.throws(() => claimExistingJob(fakeRun.store, fakeRun.store.state(), recReqId, recInHash, fakeCoordKey), { code: "BUSY" });
 

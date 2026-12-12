@@ -285,51 +285,61 @@ function runProcess(store, config, inputs, runner, invocation) {
     const env = { PATH: "/usr/bin:/bin", LANG: "C", TZ: "UTC", TMPDIR: temporary };
     let child;
     if (invocation.cancelFile) {
-      const wrapped = spawnSync(process.execPath, [CHILD_PGID_WRAPPER], {
-        input: JSON.stringify({
-          executable,
-          argv,
-          cwd: workspaces[0],
-          env,
-          input: canonical(request),
-          maxBuffer: runner.maxOutputBytes,
-          timeoutMs: runner.timeoutMs,
-          cancelFile: invocation.cancelFile,
-          pidFile: invocation.pidFile ?? null,
-          pidMeta: invocation.pidMeta ?? null,
-          coordinatorKey: inputs.coordinatorKey ?? null,
-        }),
-        // Wrapper base64-encodes both stdout and stderr (up to 4/3x each), so size parent maxBuffer accordingly (M5).
-        maxBuffer: wrapperMaxBuffer(runner.maxOutputBytes),
-        timeout: runner.timeoutMs + 5000,
-        killSignal: "SIGKILL",
-      });
-      if (wrapped.error || wrapped.status !== 0) {
+      if (fs.existsSync(invocation.cancelFile)) {
         child = {
-          error: wrapped.error ?? { code: "SPAWN_WRAPPER_FAILED" },
-          status: wrapped.status,
-          signal: wrapped.signal,
+          error: { code: "ECANCELLED" },
+          status: null,
+          signal: null,
           stdout: Buffer.alloc(0),
-          stderr: wrapped.stderr ?? Buffer.alloc(0),
+          stderr: Buffer.alloc(0),
         };
       } else {
-        try {
-          const meta = JSON.parse(wrapped.stdout.toString("utf8"));
+        const wrapped = spawnSync(process.execPath, [CHILD_PGID_WRAPPER], {
+          input: JSON.stringify({
+            executable,
+            argv,
+            cwd: workspaces[0],
+            env,
+            input: canonical(request),
+            maxBuffer: runner.maxOutputBytes,
+            timeoutMs: runner.timeoutMs,
+            cancelFile: invocation.cancelFile,
+            pidFile: invocation.pidFile ?? null,
+            pidMeta: invocation.pidMeta ?? null,
+            coordinatorKey: inputs.coordinatorKey ?? null,
+          }),
+          // Wrapper base64-encodes both stdout and stderr (up to 4/3x each), so size parent maxBuffer accordingly (M5).
+          maxBuffer: wrapperMaxBuffer(runner.maxOutputBytes),
+          timeout: runner.timeoutMs + 5000,
+          killSignal: "SIGKILL",
+        });
+        if (wrapped.error || wrapped.status !== 0) {
           child = {
-            error: meta.errorCode ? { code: meta.errorCode } : null,
-            status: meta.status,
-            signal: meta.signal,
-            stdout: Buffer.from(meta.stdoutB64 || "", "base64"),
-            stderr: Buffer.from(meta.stderrB64 || "", "base64"),
-          };
-        } catch {
-          child = {
-            error: { code: "SPAWN_WRAPPER_MALFORMED" },
+            error: wrapped.error ?? { code: "SPAWN_WRAPPER_FAILED" },
             status: wrapped.status,
             signal: wrapped.signal,
             stdout: Buffer.alloc(0),
             stderr: wrapped.stderr ?? Buffer.alloc(0),
           };
+        } else {
+          try {
+            const meta = JSON.parse(wrapped.stdout.toString("utf8"));
+            child = {
+              error: meta.errorCode ? { code: meta.errorCode } : null,
+              status: meta.status,
+              signal: meta.signal,
+              stdout: Buffer.from(meta.stdoutB64 || "", "base64"),
+              stderr: Buffer.from(meta.stderrB64 || "", "base64"),
+            };
+          } catch {
+            child = {
+              error: { code: "SPAWN_WRAPPER_MALFORMED" },
+              status: wrapped.status,
+              signal: wrapped.signal,
+              stdout: Buffer.alloc(0),
+              stderr: wrapped.stderr ?? Buffer.alloc(0),
+            };
+          }
         }
       }
     } else {
@@ -446,7 +456,7 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
       if (privateCache.has(id)) return privateCache.get(id);
       const need = { evalCalls: 1, activeMs: runner.timeoutMs };
       let processMs = 0;
-      const { result, receipt, recovered = false } = tx.run(id, need, ticket, isPrivate, () => {
+      const { result, receipt, recovered = false, interrupted = false } = tx.run(id, need, ticket, isPrivate, () => {
         const start = performance.now();
         const output = runProcess(store, config, inputs, runner, {
           ...descriptor,
@@ -469,6 +479,8 @@ export function evaluationContext(store, config, inputs, tx, ticket = null, meta
       privateCache.set(id, observation);
       if (recovered) {
         emitPerf(receipt, true, "recovered", 0, 0);
+      } else if (interrupted || result?.error === "INTERRUPTED_OPERATION") {
+        emitPerf(receipt, false, "interrupted", processMs, 0);
       } else {
         emitPerf(receipt, false, "fresh", processMs, 1);
       }
