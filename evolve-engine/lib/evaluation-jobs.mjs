@@ -563,6 +563,14 @@ export function recoverOwnedJobLease(store, jobId) {
     if (lease && !lease.released && !ownerHasExited(lease)) {
       throw new EngineError("BUSY", "Evaluation job is already running", 3);
     }
+    // Pass-22 M1: createJobRecord() always creates results/; missing results/ on a recovered job indicates
+    // deleted/tampered op evidence — fail closed and NEVER recreate results/!
+    requireThat(
+      exists(path.join(jobDir(store, jobId), "results")),
+      "CORRUPT_JOB_RECORD",
+      "Missing results directory for recovered evaluation job",
+      3
+    );
     const childStopped = terminateJobChild(store, jobId, null, lease);
     requireThat(childStopped, "BUSY", "Prior evaluation child process is still exiting", 3);
     const nextGen = (lease && Number.isSafeInteger(lease.generation)) ? lease.generation + 1 : 1;
@@ -638,6 +646,12 @@ export function claimExistingJob(store, state, requestId, inputHash, coordinator
     );
     return null;
   }
+  requireThat(
+    exists(path.join(dir, "results")),
+    "CORRUPT_JOB_RECORD",
+    "Missing results directory for recovered evaluation job",
+    3
+  );
   const nextLease = recoverOwnedJobLease(store, ptr.jobId);
   return { plan, lease: nextLease, recovered: true };
 }
@@ -856,7 +870,17 @@ export class JobExecutor {
     this.lease = lease;
     this.resultsDir = path.join(jobDir(store, plan.id), "results");
     this.pidsDir = jobPidsDir(store, plan.id);
-    mkdir(this.resultsDir);
+    // Pass-22 M1: never silently recreate a missing results/ directory on a recovered job (lease.generation > 1)!
+    if (lease && Number.isSafeInteger(lease.generation) && lease.generation > 1) {
+      requireThat(
+        exists(this.resultsDir),
+        "CORRUPT_JOB_RECORD",
+        "Missing results directory for recovered evaluation job",
+        3
+      );
+    } else {
+      mkdir(this.resultsDir);
+    }
     mkdir(this.pidsDir);
     this.cache = new Map();
     this.operations = [];

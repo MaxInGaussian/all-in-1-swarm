@@ -336,8 +336,8 @@ test("three concurrent slow evaluator jobs overlap outside writer.lock (< 3.5s v
   for (const [i, sel] of batch.selected.entries()) {
     run.edit(sel, `score ${50 + i * 5}\nnote parallel-${i}\n`);
   }
-  // Sleep 3000ms on validation ONLY (guard + reflection fast, validation 3000ms each -> 3 serial = 9000ms+).
-  run.setEvalSleep({ purpose: "validation", ms: 3000 });
+  // Sleep 3500ms on validation ONLY (guard + reflection fast, validation 3500ms each -> 3 serial = 10500ms+).
+  run.setEvalSleep({ purpose: "validation", ms: 3500 });
 
   const submissions = batch.selected.map((sel, i) => run.submission(sel, `Parallel proposal ${i}`));
   const cliArgs = ["submit", "--repo", run.repo, "--state-dir", run.options.stateDir, "--run", run.options.run, "--input", "-", "--json"];
@@ -369,7 +369,7 @@ test("three concurrent slow evaluator jobs overlap outside writer.lock (< 3.5s v
     assert.equal(res.code, 0, `${res.stdout} ${res.stderr}`);
     assert.equal(res.json.status, "VERIFYING");
   }
-  assert.ok(elapsed < 7500, `Expected 3×3s overlapping jobs to finish well under 9s serial floor, took ${elapsed}ms`);
+  assert.ok(elapsed < 8500, `Expected 3×3.5s overlapping jobs to finish well under 10.5s serial floor, took ${elapsed}ms`);
 
   // Verify writer.lock never holds the 3000ms evaluation subprocess:
   // Plan §24.1 target is P95 < 250ms standalone; under 15-file parallel APFS fsync contention we assert median < 500ms and P95 < 1000ms (<< 3000ms).
@@ -2329,6 +2329,105 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(fs.existsSync(jobDir(exactStopRun.store, esJobId)), false, "exact-settled job dir must be cleaned up after worker releases lease");
   assert.equal(fs.existsSync(requestPointerPath(exactStopRun.store, esSub.requestId)), false);
   assertBudgetInvariant(exactStopRun.store);
+
+  // Pass-22 M1: missing results/ on recovered submit, replay, and hidden-release jobs MUST fail closed with
+  // CORRUPT_JOB_RECORD and NEVER silently recreate results/ or rerun previously charged ops!
+  // (a) Submit recovery with missing results/
+  const mrSubRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1 } });
+  const mrSel = mrSubRun.select();
+  mrSubRun.edit(mrSel, "score 74\nnote missing-results-submit\n");
+  const mrSub = mrSubRun.submission(mrSel, "Recovered submit missing results");
+  const mrCfg = mrSubRun.store.config();
+  const mrCoordKey = mrSubRun.store.inputs().coordinatorKey;
+  const mrState0 = mrSubRun.store.state();
+  const mrTicket0 = mrState0.tickets[mrSel.ticket.id];
+  const mrInHash = hash("request", ["submit", mrSub]);
+  const mrJobId = "a1".repeat(32);
+  const mrPlan = {
+    version: 1, id: mrJobId, kind: "submit", requestId: mrSub.requestId,
+    inputHash: mrInHash, contractHash: mrCfg.contractHash,
+    ticketId: mrSel.ticket.id, fencingToken: "b1".repeat(32),
+  };
+  const { lease: mrLease } = createJobRecord(mrSubRun.store, mrPlan, mrSub.requestId, mrInHash, mrCoordKey);
+  releaseJobLease(mrSubRun.store, mrJobId, mrLease);
+  mrTicket0.status = "EVALUATING";
+  mrTicket0.activeJob = mrJobId;
+  mrTicket0.fencingToken = mrPlan.fencingToken;
+  mrState0.rev++;
+  fs.writeFileSync(mrSubRun.store.file("state.json"), canonical(mrState0));
+  const mrResultsDir = path.join(jobDir(mrSubRun.store, mrJobId), "results");
+  fs.rmSync(mrResultsDir, { recursive: true, force: true });
+  const mrCallsBefore = mrSubRun.calls().length;
+  assert.throws(() => submit(mrSubRun.store, mrSub), { code: "CORRUPT_JOB_RECORD" });
+  assert.equal(fs.existsSync(mrResultsDir), false, "submit recovery must NEVER recreate missing results/ dir");
+  assert.equal(mrSubRun.calls().length, mrCallsBefore, "submit recovery with missing results/ must execute 0 evaluator calls");
+  // Direct JobExecutor with lease.generation > 1 also refuses to recreate results/!
+  assert.throws(
+    () => new JobExecutor(mrSubRun.store, mrPlan, mrCoordKey, { ...mrLease, generation: 2 }),
+    { code: "CORRUPT_JOB_RECORD" }
+  );
+  assert.equal(fs.existsSync(mrResultsDir), false);
+
+  // (b) Replay recovery with missing results/
+  const mrRepRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1 } });
+  const mrRepSel = mrRepRun.select();
+  mrRepRun.edit(mrRepSel, "score 75\nnote missing-results-replay\n");
+  const mrRepSub = mrRepRun.submit(mrRepSel);
+  const mrRepCfg = mrRepRun.store.config();
+  const mrRepCoordKey = mrRepRun.store.inputs().coordinatorKey;
+  const mrRepState = mrRepRun.store.state();
+  const mrRepTicket = mrRepState.tickets[mrRepSub.ticket];
+  const mrRepInput = { requestId: "req-mr-replay", ticket: mrRepSub.ticket, bundle: mrRepSub.bundle, planEpoch: mrRepSub.planEpoch, seat: 0 };
+  const mrRepInHash = hash("request", ["verify-eval", mrRepInput]);
+  const mrRepJobId = "c1".repeat(32);
+  const mrRepPlan = {
+    version: 1, id: mrRepJobId, kind: "replay", requestId: mrRepInput.requestId,
+    inputHash: mrRepInHash, contractHash: mrRepCfg.contractHash,
+    ticketId: mrRepSub.ticket, bundle: mrRepSub.bundle, ticketEpoch: mrRepSub.planEpoch, seat: 0,
+    fencingToken: "d1".repeat(32),
+  };
+  const { lease: mrRepLease } = createJobRecord(mrRepRun.store, mrRepPlan, mrRepInput.requestId, mrRepInHash, mrRepCoordKey);
+  releaseJobLease(mrRepRun.store, mrRepJobId, mrRepLease);
+  mrRepTicket.replayJobs = { "0": { jobId: mrRepJobId, fencingToken: mrRepPlan.fencingToken } };
+  mrRepState.rev++;
+  fs.writeFileSync(mrRepRun.store.file("state.json"), canonical(mrRepState));
+  const mrRepResultsDir = path.join(jobDir(mrRepRun.store, mrRepJobId), "results");
+  fs.rmSync(mrRepResultsDir, { recursive: true, force: true });
+  const mrRepCallsBefore = mrRepRun.calls().length;
+  assert.throws(() => verifyEval(mrRepRun.store, mrRepInput), { code: "CORRUPT_JOB_RECORD" });
+  assert.equal(fs.existsSync(mrRepResultsDir), false, "replay recovery must NEVER recreate missing results/ dir");
+  assert.equal(mrRepRun.calls().length, mrRepCallsBefore);
+
+  // (c) Hidden-release recovery with missing results/
+  const mrRelRun = fixture(t, { evaluationPolicy: POLICY, profile: { slots: 1, batch: 0, islands: 1, minRounds: 1, patience: 1 } });
+  const mrRelSel = mrRelRun.select();
+  mrRelRun.edit(mrRelSel, "score 76\nnote missing-results-release\n");
+  const mrRelSub = mrRelRun.submit(mrRelSel);
+  passPanel(mrRelRun, mrRelSub);
+  const mrRelCfg = mrRelRun.store.config();
+  const mrRelCoordKey = mrRelRun.store.inputs().coordinatorKey;
+  const mrRelState = mrRelRun.store.state();
+  const mrRelReqId = hash("finalize-request", "req-mr-rel-close");
+  const mrRelInHash = hash("request", ["finalize", "req-mr-rel-close"]);
+  const mrRelJobId = "e1".repeat(32);
+  const mrRelPlan = {
+    version: 1, id: mrRelJobId, kind: "release", requestId: mrRelReqId,
+    inputHash: mrRelInHash, contractHash: mrRelCfg.contractHash,
+    finalist: mrRelSub.artifact, fencingToken: "f1".repeat(32),
+  };
+  const { lease: mrRelLease } = createJobRecord(mrRelRun.store, mrRelPlan, mrRelReqId, mrRelInHash, mrRelCoordKey);
+  releaseJobLease(mrRelRun.store, mrRelJobId, mrRelLease);
+  mrRelState.phase = "FINALIZING";
+  mrRelState.finalist = mrRelSub.artifact;
+  mrRelState.releaseJob = { jobId: mrRelJobId, fencingToken: mrRelPlan.fencingToken };
+  mrRelState.rev++;
+  fs.writeFileSync(mrRelRun.store.file("state.json"), canonical(mrRelState));
+  const mrRelResultsDir = path.join(jobDir(mrRelRun.store, mrRelJobId), "results");
+  fs.rmSync(mrRelResultsDir, { recursive: true, force: true });
+  const mrRelCallsBefore = mrRelRun.calls().length;
+  assert.throws(() => closeRound(mrRelRun.store, { requestId: "req-mr-rel-close" }), { code: "CORRUPT_JOB_RECORD" });
+  assert.equal(fs.existsSync(mrRelResultsDir), false, "hidden-release recovery must NEVER recreate missing results/ dir");
+  assert.equal(mrRelRun.calls().length, mrRelCallsBefore);
 
   // Pass-8 M2: cross-request substitution against an authenticated unowned residual job MUST fail closed and preserve job dir!
   const resJobId = "7".repeat(64);
