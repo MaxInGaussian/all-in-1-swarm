@@ -123,7 +123,17 @@ child.on("close", (status, signal) => {
     // Reap any surviving descendants still in the detached process group.
     try { process.kill(-child.pid, "SIGKILL"); } catch { /* ignore */ }
   }
-  if (pidFile) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
+  // Retain child.pid if any descendant process is still alive in -child.pid so recovery can track and reap it.
+  let pgidStillAlive = false;
+  if (child.pid) {
+    try {
+      process.kill(-child.pid, 0);
+      pgidStillAlive = true;
+    } catch (err) {
+      pgidStillAlive = err?.code === "EPERM";
+    }
+  }
+  if (pidFile && !pgidStillAlive) { try { fs.unlinkSync(pidFile); } catch { /* ignore */ } }
   const errorCode = cancelled ? "ECANCELLED" : timedOut ? "ETIMEDOUT" : overBuffer ? "ENOBUFS" : null;
   process.stdout.write(JSON.stringify({
     errorCode,

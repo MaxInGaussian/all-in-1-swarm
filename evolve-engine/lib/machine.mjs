@@ -32,7 +32,7 @@ import { Store, Transaction, atomicWrite, ownerHasExited, recoverApply, withLock
 import {
   JobExecutor, assertActiveLease, claimExistingJob, cleanupJob, createJobRecord, fencingTokenFor,
   jobIdFor, markJobCancelled, planRefHash, readJobCompleted, readJobLease, readJobPlan,
-  recoverOwnedJobLease, stateOwnsJob, totalJobActuals, validateCacheEntries, writeJobCompleted,
+  recoverOwnedJobLease, releaseJobLease, stateOwnsJob, totalJobActuals, validateCacheEntries, writeJobCompleted,
 } from "./evaluation-jobs.mjs";
 import {
   buildScoreSummary, candidateIndices, createInitProgressTracker, formatCoordDelta, formatCoordValue,
@@ -907,22 +907,26 @@ function ensureRoundSnapshot(config, state) {
 }
 
 function earlierPendingOrdinalState(store, state, plan) {
-  if (plan.kind !== "submit" && plan.kind !== "retry-eval") return { blocked: false, live: false };
+  if (plan.kind !== "submit" && plan.kind !== "retry-eval") {
+    return { blocked: false, liveEvaluating: false, hasSelected: false };
+  }
   let blocked = false;
-  let live = false;
+  let liveEvaluating = false;
+  let hasSelected = false;
   for (const t of Object.values(state.tickets)) {
     if (t.round !== plan.round || t.ordinal >= plan.ticketOrdinal) continue;
     if (t.status === "SELECTED") {
       blocked = true;
+      hasSelected = true;
     } else if (t.status === "EVALUATING") {
       blocked = true;
       if (t.activeJob) {
         const lease = readJobLease(store, t.activeJob);
-        if (lease && !ownerHasExited(lease)) live = true;
+        if (lease && !lease.released && !ownerHasExited(lease)) liveEvaluating = true;
       }
     }
   }
-  return { blocked, live };
+  return { blocked, liveEvaluating, hasSelected };
 }
 
 function candidateGuard(store, config, state, ticket, workspace) {
@@ -1102,6 +1106,7 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
   }
   const waitStart = performance.now();
   const ordinalDeadline = Date.now() + Math.max(30000, config.evaluation.runner.timeoutMs);
+  const selectedDeadline = Date.now() + Math.min(2000, Math.max(500, config.evaluation.runner.timeoutMs));
   while (true) {
     const outcome = withLock(store.file("transactions", "writer.lock"), () => {
       const lockAcquired = performance.now();
@@ -1127,10 +1132,14 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
       if (freshConfig.profile.slots > 1) {
         const pending = earlierPendingOrdinalState(store, state, plan);
         if (pending.blocked) {
-          if (pending.live && Date.now() < ordinalDeadline) {
+          const canWait = pending.liveEvaluating
+            ? Date.now() < ordinalDeadline
+            : pending.hasSelected && Date.now() < selectedDeadline;
+          if (canWait) {
             return { retry: true };
           }
-          // Never silently commit out of order if an earlier ticket is still pending/crashed!
+          // Release our lease cleanly while retaining completed.json so a retry can commit with zero re-evaluation!
+          releaseJobLease(store, plan.id, lease);
           throw new EngineError("ORDINAL_WAIT_TIMEOUT", "Earlier-ordinal ticket in round has not finished evaluation", 3);
         }
       }
@@ -1263,28 +1272,31 @@ function submitFenced(store, input) {
     const { candidate, inspection, start, units, reason } = guarded;
     const prior = state.history[candidate.artifact];
     const priorTicket = prior ? state.tickets[prior.ticket] : null;
-    // Deterministic ordinal duplicate ownership: if a higher-ordinal ticket in the same round entered EVALUATING first,
-    // transfer ownership to this earlier-ordinal ticket and mark the higher-ordinal ticket superseded.
+    // Deterministic ordinal duplicate ownership: if a higher-ordinal ticket in the same round entered EVALUATING
+    // OR published a pre-eval guard/novelty REJECTED record before this lower-ordinal ticket submitted,
+    // transfer ownership of candidate.artifact to this lower-ordinal ticket and mark the higher-ordinal ticket duplicate!
     const supersedeHigherOrdinal = Boolean(
-      !reason && prior && priorTicket &&
+      prior && priorTicket &&
       priorTicket.round === ticket.round &&
       priorTicket.ordinal > ticket.ordinal &&
-      priorTicket.status === "EVALUATING"
+      (priorTicket.status === "EVALUATING" || (priorTicket.status === "REJECTED" && !prior.bundle))
     );
     if (supersedeHigherOrdinal) {
-      if (priorTicket.activeJob) {
+      if (priorTicket.status === "EVALUATING" && priorTicket.activeJob) {
         markJobCancelled(store, priorTicket.activeJob, "ORDINAL_DUPLICATE_SUPERSEDED");
+        priorTicket.duplicateSupersededBy = ticket.id;
+      } else if (priorTicket.status === "REJECTED") {
+        priorTicket.reason = "EXACT_DUPLICATE";
       }
-      priorTicket.duplicateSupersededBy = ticket.id;
       candidate.displaySeq = prior.displaySeq;
     }
     if (reason || (prior && !supersedeHigherOrdinal)) {
-      if (!prior) {
-        assignDisplaySeq(config, state, candidate);
+      if (!prior || supersedeHigherOrdinal) {
+        if (!supersedeHigherOrdinal) assignDisplaySeq(config, state, candidate);
         state.history[candidate.artifact] = candidate;
         candidate.eval = store.receipt({ ticket: ticket.id, stage: "guard", decision: reason });
       }
-      const out = finish(config, state, tx, ticket, "REJECTED", reason ?? "EXACT_DUPLICATE", prior ? null : candidate);
+      const out = finish(config, state, tx, ticket, "REJECTED", reason ?? "EXACT_DUPLICATE", (prior && !supersedeHigherOrdinal) ? null : candidate);
       logEvent(store, config, state, {
         event: "candidate_evaluated", ticketObj: ticket, artifact: candidate.artifact, status: out.status, reason: out.reason,
       });
@@ -1933,13 +1945,19 @@ function cancelInFlightReplayJobs(store, config, tx, ticket, reason) {
   const coordinatorKey = store.inputs().coordinatorKey;
   for (const [, entry] of Object.entries(ticket.replayJobs)) {
     markJobCancelled(store, entry.jobId, reason);
-    let completed = null;
+    let charge = replayNeed;
     try {
-      completed = readJobCompleted(store, entry.jobId, coordinatorKey);
+      const plan = readJobPlan(store, entry.jobId, coordinatorKey);
+      if (plan) {
+        const completed = readJobCompleted(store, entry.jobId, coordinatorKey, plan);
+        if (completed) {
+          charge = totalJobActuals(store, entry.jobId, coordinatorKey, plan, completed).total;
+        }
+      }
     } catch {
-      completed = null;
+      // Missing/corrupted plan, completed, or results -> charge full conservative replay reservation!
+      charge = replayNeed;
     }
-    const charge = completed ? totalJobActuals(store, entry.jobId, coordinatorKey).total : replayNeed;
     const boundedCharge = record(BUDGET_KEYS.map(key => [key, Math.min(charge[key] ?? 0, ticket.reservation[key] ?? 0)]));
     const boundedRelease = record(BUDGET_KEYS.map(key => [key, Math.min(replayNeed[key] ?? 0, ticket.reservation[key] ?? 0)]));
     tx.charge(boundedCharge);
@@ -2448,14 +2466,20 @@ export function stop(store, input) {
       } else if (ticket?.status === "EVALUATING") {
         if (ticket.activeJob) {
           markJobCancelled(store, ticket.activeJob, "USER_STOP");
-          let completed = null;
           const coordKey = store.inputs().coordinatorKey;
+          let charge = publicNeed(config);
           try {
-            completed = readJobCompleted(store, ticket.activeJob, coordKey);
+            const plan = readJobPlan(store, ticket.activeJob, coordKey);
+            if (plan) {
+              const completed = readJobCompleted(store, ticket.activeJob, coordKey, plan);
+              if (completed) {
+                charge = totalJobActuals(store, ticket.activeJob, coordKey, plan, completed).total;
+              }
+            }
           } catch {
-            completed = null;
+            // Missing/corrupted plan, completed, or results -> charge full conservative public reservation!
+            charge = publicNeed(config);
           }
-          const charge = completed ? totalJobActuals(store, ticket.activeJob, coordKey).total : publicNeed(config);
           const bounded = record(BUDGET_KEYS.map(key => [key, Math.min(charge[key] ?? 0, ticket.reservation[key] ?? 0)]));
           tx.charge(bounded);
           ticket.activeJob = null;

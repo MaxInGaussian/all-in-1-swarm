@@ -169,11 +169,11 @@ function pgidAlive(pgid) {
 }
 
 function pgidMembersMatch(info) {
-  if (!Number.isSafeInteger(info?.pgid) || info.pgid <= 0) return false;
+  if (!Number.isSafeInteger(info?.pgid) || info.pgid <= 0) return "mismatch";
   if (Number.isSafeInteger(info.pid) && info.start) {
     // Both run-child-pgid.mjs and store.mjs use the identical processStart() identity helper.
     const cur = processStart(info.pid);
-    if (cur !== null) return cur === info.start;
+    if (cur !== null) return cur === info.start ? "match" : "mismatch";
   }
   // Leader may have exited while descendants remain in -pgid; verify group members started at/after marker creation.
   try {
@@ -181,18 +181,18 @@ function pgidMembersMatch(info) {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    if (!out) return false;
-    if (!Number.isSafeInteger(info.createdAtMs)) return true;
+    if (!out) return "unknown";
+    if (!Number.isSafeInteger(info.createdAtMs)) return "match";
     const minTs = info.createdAtMs - 5000;
     for (const line of out.split("\n")) {
       const m = /^\s*\d+\s+(.+)$/.exec(line);
       if (!m) continue;
       const ts = Date.parse(m[1].trim());
-      if (Number.isFinite(ts) && ts < minTs) return false;
+      if (Number.isFinite(ts) && ts < minTs) return "mismatch";
     }
-    return true;
+    return "match";
   } catch {
-    return false;
+    return "unknown";
   }
 }
 
@@ -211,10 +211,15 @@ export function terminateJobChild(store, jobId) {
     fs.rmSync(pidFile, { force: true });
     return true;
   }
-  if (!pgidMembersMatch(info)) {
-    // Process identity no longer matches original child; do not signal an unrelated process group.
+  const verdict = pgidMembersMatch(info);
+  if (verdict === "mismatch") {
+    // Confirmed unrelated process group (PID/PGID reused); safe to drop stale marker without signaling.
     fs.rmSync(pidFile, { force: true });
     return true;
+  }
+  if (verdict === "unknown") {
+    // Evidence unavailable while -pgid is still alive: retain child.pid and block recovery rather than pretending gone!
+    return false;
   }
   try { process.kill(-pgid, "SIGTERM"); } catch { /* ignore */ }
   const deadline = Date.now() + 200;
@@ -241,8 +246,7 @@ export function markJobCancelled(store, jobId, reason = "USER_STOP") {
     reason,
     cancelledAtMs: Date.now(),
   });
-  terminateJobChild(store, jobId);
-  return true;
+  return terminateJobChild(store, jobId);
 }
 
 export function readJobCompleted(store, jobId, coordinatorKey = null, expectedPlan = null, expectedLease = null) {
@@ -351,10 +355,23 @@ export function createJobRecord(store, plan, requestId, inputHash, coordinatorKe
   return { plan, lease };
 }
 
+export function releaseJobLease(store, jobId, expectedLease) {
+  if (!expectedLease?.nonce || !exists(jobDir(store, jobId))) return;
+  return withJobLeaseLock(store, jobId, () => {
+    const current = readJobLease(store, jobId);
+    if (!current || current.nonce !== expectedLease.nonce || current.generation !== expectedLease.generation) return;
+    writeJSON(path.join(jobDir(store, jobId), "lease.json"), {
+      ...current,
+      released: true,
+      releasedAtMs: Date.now(),
+    });
+  });
+}
+
 export function recoverOwnedJobLease(store, jobId) {
   return withJobLeaseLock(store, jobId, () => {
     const lease = readJobLease(store, jobId);
-    if (lease && !ownerHasExited(lease)) {
+    if (lease && !lease.released && !ownerHasExited(lease)) {
       throw new EngineError("BUSY", "Evaluation job is already running", 3);
     }
     const childStopped = terminateJobChild(store, jobId);

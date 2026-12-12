@@ -106,7 +106,7 @@ export function chooseOperators({ arms, historicalArms, dispatches, tickets, rou
     const reflective = allowed.filter(arm => isExploit(arm.role));
     const exploitPool = reflective.length
       ? reflective
-      : ordinary.filter(arm => isExploit(arm.role));
+      : (roleCadence ? ordinary.filter(arm => isExploit(arm.role)) : []);
     const finalPool = exploitPool.length ? exploitPool : ordinaryPool;
     const chosen = scorer(finalPool).best(finalPool);
     return { arm: chosen, research: null, pair: null };
