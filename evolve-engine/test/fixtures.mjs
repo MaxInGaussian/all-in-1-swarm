@@ -30,7 +30,7 @@ export function reviewer(family, estimateMs, native = false, principal = `${fami
     transport: native ? "native" : "coding-bridge", native, estimateMs, estimateMoney: 0, maxMs: 100, maxMoney: 0 };
 }
 
-const runnerSource = (log, variant, failMarker) => `
+const runnerSource = (log, variant, failMarker, reflectionOffset) => `
 import fs from "node:fs";
 import path from "node:path";
 const request = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -56,6 +56,7 @@ const rows = workspaces.map(root => {
   const quality = Number(beta.match(/\\d+/)[0]);
   if (purpose === "validation" && block && score > 20 && ${variant !== null} &&
       Number(block.split("-")[1]) >= ${variant}) score = 21;
+  if (purpose === "reflection") score += ${reflectionOffset};
   if (purpose === "replay" && alpha.includes("replay-drift")) score++;
   const correct = !(alpha.includes("guard-fail") || purpose === "hidden" && alpha.includes("hidden-fail") ||
     purpose === "reflection" && alpha.includes("minibatch-fail"));
@@ -76,7 +77,7 @@ process.stdout.write(JSON.stringify({ boundary: request.boundary, result }));
 
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
-export function fixture(t, { mode = "evolve", version, tier = "deterministic", pairedSuccesses = null,
+export function fixture(t, { mode = "evolve", version, tier = "deterministic", pairedSuccesses = null, reflectionOffset=0,
   arms = [proposer()], reviewers = [reviewer("anthropic", 1), reviewer("xai", 2)], profile = {},
   limits = {}, publicTarget = null, extraFiles = {}, extraUnits = [], start = true } = {}) {
   const root = temp(t);
@@ -92,7 +93,7 @@ export function fixture(t, { mode = "evolve", version, tier = "deterministic", p
   const failMarker = path.join(root, "eval-fail.json");
   const script = path.join(root, "evaluate.mjs");
   const launcher = path.join(root, "runner");
-  fs.writeFileSync(script, runnerSource(log, pairedSuccesses, failMarker));
+  fs.writeFileSync(script, runnerSource(log, pairedSuccesses, failMarker, reflectionOffset));
   fs.writeFileSync(launcher, `#!/bin/sh\nexec ${quote(process.execPath)} "$@"\n`, { mode: 0o700 });
   const asset = sha256(fs.readFileSync(script));
   const runner = { argv: [launcher, script], executableHash: sha256(fs.readFileSync(launcher)),

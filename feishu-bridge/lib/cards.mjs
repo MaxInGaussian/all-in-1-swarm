@@ -324,9 +324,9 @@ function buildEvolvePipelinePanel(evolve, { status = "running", nowMs = Date.now
       : `Round ${(evolve.round ?? evolve.completedRounds ?? 0) + 1}`;
 
   const hasBaseline = Boolean(evolve.baseline?.admitted);
-  const scoreBadge = hasBaseline
-    ? ` · Best **${evolve.best?.tag || "C0"}** ${formatEvolveScore(evolve.best?.scalar ?? 0)} (${formatEvolveDelta((evolve.best?.scalar ?? 0) - (evolve.baseline?.scalar ?? 0))})`
-    : "";
+  const current=scoreOf(evolve,evolve.best) ?? 0;
+  const scoreBadge=hasBaseline ? " · Best **"+(evolve.best?.tag || "C0")+"** "+(evolve.metric ?? "")+
+    " "+scaled(current,evolve.scoreCoord)+" ("+scaled(current-(scoreOf(evolve,evolve.baseline) ?? 0),evolve.scoreCoord,true)+")" : "";
 
   const headerTitle = `🧬 **${modeLabel} Pipeline** · ${roundLabel} (\`${runShort}\`)${scoreBadge}`;
 
@@ -407,6 +407,7 @@ function buildEvolvePipelinePanel(evolve, { status = "running", nowMs = Date.now
 }
 
 export function buildDashboardCard({
+  group=false,
   status = "running",
   title = "",
   goal = null,
@@ -423,6 +424,14 @@ export function buildDashboardCard({
   note = "",
   maxCardBytes = DEFAULT_MAX_CARD_BYTES,
 }) {
+  if (group || evolve?.pathsHidden) {
+    title="Swarm session";
+    goal=activity=latestEntry=null;
+    cwd=note="";
+    members={};
+    permissionPrompt=permissionPrompt ? "Approval required. Review the request locally." : "";
+    if(evolve) evolve=groupSnapshot(evolve);
+  }
   const style = STATUS_STYLE[status] || STATUS_STYLE.running;
   const shortId = conversationId ? conversationId.slice(0, 8) : "pending";
   const dirLabel = cwd ? basename(cwd) : "";
@@ -658,6 +667,7 @@ export function truncateForFeishuPost(
 }
 
 export function buildFinalCardWithMeta({
+  group=false,
   status = "done",
   conversationId = "",
   title = "",
@@ -670,6 +680,13 @@ export function buildFinalCardWithMeta({
   truncatedToFollowUp = false,
   maxCardBytes = DEFAULT_MAX_CARD_BYTES,
 }) {
+  if(group) {
+    title="Swarm session";
+    cwd="";
+    response="Turn ended. Review the full response locally.";
+    error=error ? "Check the local session for details." : "";
+    usage=null;
+  }
   const style = STATUS_STYLE[status] || STATUS_STYLE.done;
   const shortId = conversationId ? conversationId.slice(0, 8) : "n/a";
   const tags = [{ text: style.label, color: style.template === "grey" ? "neutral" : style.template }];
@@ -939,6 +956,16 @@ export function buildHelpCard({ allowWorkspaces = false, maxCardBytes = DEFAULT_
 // Evolve / Optimize Card 2.0 Builders (<= 24 KB double-encoded, <= 3 tags)
 // =============================================================================
 
+function scoreOf(snap,item) {
+  return snap.metric && snap.metric===snap.endpoint ? item?.endpointScore ?? item?.scalar : item?.scalar;
+}
+function scaled(q,coord,delta=false) {
+  const low=Number(coord?.low), high=Number(coord?.high);
+  if(!Number.isFinite(low+high) || high<=low) return delta?formatEvolveDelta(q):formatEvolveScore(q);
+  const min=coord.direction==="min";
+  const value=(delta?0:min?high:low)+(min?-1:1)*q*(high-low)/1e6;
+  return (delta && value>=0 ? "+" : "")+value.toFixed(low===0 && high===1 ? 3 : 2);
+}
 export function formatEvolveScore(qValue) {
   const n = Number(qValue);
   if (!Number.isFinite(n)) return "0.000";
@@ -1064,6 +1091,7 @@ function evolveCmdPrefix(mode) {
 
 function formatBudgetLine(usage = {}, limits = {}, budgetPct = 0) {
   const parts = [];
+  if (limits.money || usage.money) parts.push("Money "+usage.money+"/"+limits.money+" "+limits.currency);
   if (limits.evalCalls > 0) parts.push(`Evals ${usage.evalCalls || 0}/${limits.evalCalls}`);
   if (limits.dispatches > 0) parts.push(`Dispatches ${usage.dispatches || 0}/${limits.dispatches}`);
   if (limits.activeMs > 0) {
@@ -1073,14 +1101,14 @@ function formatBudgetLine(usage = {}, limits = {}, budgetPct = 0) {
   return parts.join(" · ") || "Budget active";
 }
 
-function buildCompactTrajectory(baselineScalar, rounds = [], maxPoints = 6) {
-  const pts = [`R0 ${formatEvolveScore(baselineScalar)}`];
+function buildCompactTrajectory(baselineScalar, rounds = [], maxPoints = 6, coord) {
+  const pts = [`R0 ${scaled(baselineScalar,coord)}`];
   const slice = rounds.length > maxPoints ? rounds.slice(-maxPoints) : rounds;
   if (rounds.length > maxPoints) {
     pts.push("…");
   }
   for (const r of slice) {
-    pts.push(`R${r.number} ${formatEvolveScore(r.best)}`);
+    pts.push(`R${r.number} ${scaled(r.best,coord)}`);
   }
   return pts.join(" → ");
 }
@@ -1094,10 +1122,10 @@ export function buildEvolveStartCard(snap, { maxCardBytes = DEFAULT_MAX_CARD_BYT
     { text: truncateUtf8(snap.runId, 20), color: "neutral" },
   ];
 
-  const baseScore = formatEvolveScore(snap.baseline?.scalar ?? 0);
-  const showEndpoint = snap.endpoint && snap.endpoint !== snap.combinedId;
+  const baseScore = scaled(scoreOf(snap,snap.baseline) ?? 0,snap.scoreCoord);
+  const showEndpoint = snap.endpoint && snap.endpoint !== (snap.metric ?? snap.combinedId);
   const endpointLine = showEndpoint
-    ? ` · Endpoint (\`${snap.endpoint}\`): **${formatEvolveScore(snap.baseline?.endpointScore ?? 0)}**`
+    ? ` · Endpoint (\`${snap.endpoint}\`): **${scaled(snap.baseline?.endpointScore ?? 0,snap.endpointCoord)}**`
     : "";
   const baseObjLine = Array.isArray(snap.baseline?.objectives) && snap.baseline.objectives.length > 1
     ? `\n**Objectives:** ${snap.baseline.objectives.map((o) => `${o.id}=\`${o.display}\``).join(" · ")}`
@@ -1145,9 +1173,9 @@ export function buildEvolveRoundCard(
   const roundNum = latest?.number || snap.completedRounds || 0;
   const maxRounds = snap.maxRounds || 0;
 
-  const baseScore = snap.baseline?.scalar ?? 0;
+  const baseScore = scoreOf(snap,snap.baseline) ?? 0;
   const prevBest = latest?.prevBest ?? baseScore;
-  const curBest = latest?.best ?? snap.best?.scalar ?? baseScore;
+  const curBest = latest?.best ?? scoreOf(snap,snap.best) ?? baseScore;
   const deltaPrev = curBest - prevBest;
   const deltaBase = curBest - baseScore;
 
@@ -1158,11 +1186,11 @@ export function buildEvolveRoundCard(
 
   const tags = [
     { text: `R${roundNum}/${maxRounds || "?"}`, color: template },
-    { text: deltaBase === 0 ? "FLAT" : formatEvolveDelta(deltaBase), color: deltaBase > 0 ? "green" : "neutral" },
+    { text: deltaBase === 0 ? "FLAT" : scaled(deltaBase,snap.scoreCoord,true), color: deltaBase > 0 ? "green" : "neutral" },
     { text: modeUpper, color: "indigo" },
   ];
 
-  const showEndpoint = snap.endpoint && snap.endpoint !== snap.combinedId;
+  const showEndpoint = snap.endpoint && snap.endpoint !== (snap.metric ?? snap.combinedId);
 
   const buildWithDetail = ({ includeHistory, includeTickets, maxHypBytes, maxTrajectoryPts }) => {
     const elements = [];
@@ -1171,11 +1199,11 @@ export function buildEvolveRoundCard(
       ? ` [${snap.frontierTags.slice(0, 6).join(", ")}]`
       : "";
     const kpiLines = [
-      `**Score:** ${formatEvolveScore(baseScore)} → ${formatEvolveScore(prevBest)} → **${formatEvolveScore(curBest)}** (${arrow} ${formatEvolveDelta(deltaPrev)} round · ${formatEvolveDelta(deltaBase)} vs base)`,
+      `**${snap.metric || "Score"}:** ${scaled(baseScore,snap.scoreCoord)} → ${scaled(prevBest,snap.scoreCoord)} → **${scaled(curBest,snap.scoreCoord)}** (${arrow} ${scaled(deltaPrev,snap.scoreCoord,true)} round · ${scaled(deltaBase,snap.scoreCoord,true)} vs base)`,
     ];
     if (showEndpoint) {
       kpiLines.push(
-        `**Endpoint (\`${snap.endpoint}\`):** ${formatEvolveScore(snap.baseline?.endpointScore ?? 0)} → **${formatEvolveScore(snap.best?.endpointScore ?? 0)}** (${formatEvolveDelta((snap.best?.endpointScore ?? 0) - (snap.baseline?.endpointScore ?? 0))})`
+        `**Endpoint (\`${snap.endpoint}\`):** ${scaled(snap.baseline?.endpointScore ?? 0,snap.endpointCoord)} → **${scaled(snap.best?.endpointScore ?? 0,snap.endpointCoord)}** (${scaled((snap.best?.endpointScore ?? 0) - (snap.baseline?.endpointScore ?? 0),snap.endpointCoord,true)})`
       );
     }
     if (Array.isArray(snap.best?.objectives) && snap.best.objectives.length > 1) {
@@ -1198,7 +1226,7 @@ export function buildEvolveRoundCard(
         const icon = td.status === "ADMITTED" ? "✅" : td.reason === "HARD_VETO" ? "🛡️" : td.status === "REJECTED" ? "❌" : "⚠️";
         const who = td.proposer ? `${truncateUtf8(td.proposer, 22)}/${td.intent || "evolve"}` : (td.intent || "evolve");
         const scorePart = td.scalar !== null && td.scalar !== undefined
-          ? `**${formatEvolveScore(td.scalar)}** (${formatEvolveDelta(td.deltaParent ?? 0)} vs ${td.parentTag})`
+          ? `**${scaled(td.scalar,snap.scoreCoord)}** (${scaled(td.deltaParent ?? 0,snap.scoreCoord,true)} vs ${td.parentTag})`
           : `\`${td.reason || td.status}\``;
         const objPart = td.objectives?.length > 1
           ? ` · ${td.objectives.filter((o) => o.id !== snap.combinedId).slice(0, 3).map((o) => `${o.id}=${o.display}`).join(", ")}`
@@ -1223,7 +1251,7 @@ export function buildEvolveRoundCard(
       const unitInfo = top.units?.length ? ` (${top.units.slice(0, 3).join(", ")})` : "";
       const tagLabel = top.tag ? `${top.tag} ` : "";
       perfLines.push(
-        `**Top Admitted** · ${tagLabel}\`${top.artifact.slice(0, 10)}\` · **${formatEvolveScore(top.scalar)}**${unitInfo}\n*${hyp}*`
+        `**Top Admitted** · ${tagLabel}\`${top.artifact.slice(0, 10)}\` · **${scaled(top.scalar,snap.scoreCoord)}**${unitInfo}\n*${hyp}*`
       );
     } else if (latest?.vetoReasons?.length) {
       perfLines.push(
@@ -1237,7 +1265,7 @@ export function buildEvolveRoundCard(
     if (includeHistory && snap.rounds?.length > 0) {
       elements.push({
         tag: "markdown",
-        content: `**Trajectory:** ${buildCompactTrajectory(baseScore, snap.rounds, maxTrajectoryPts)}`,
+        content: `**Trajectory:** ${buildCompactTrajectory(baseScore, snap.rounds, maxTrajectoryPts,snap.scoreCoord)}`,
       });
     }
 
@@ -1251,7 +1279,7 @@ export function buildEvolveRoundCard(
 
     return makeCard({
       header: makeHeader({
-        title: `📈 Round ${roundNum}/${maxRounds || "?"} · ${formatEvolveScore(curBest)} (${formatEvolveDelta(deltaBase)})`,
+        title: `📈 Round ${roundNum}/${maxRounds || "?"} · ${scaled(curBest,snap.scoreCoord)} (${scaled(deltaBase,snap.scoreCoord,true)})`,
         subtitle: `📁 ${snap.repoLabel || "repo"} · Run ${truncateUtf8(snap.runId, 24)} · ${snap.phase}`,
         template,
         tags,
@@ -1302,12 +1330,13 @@ export function buildEvolveAlertCard(
     hint = `Or pause permanently with \`${cmd} stop --run ${snap.runId}\`.`;
   } else if (alertType === "WAITING_VERIFIER") {
     title = "⚠️ Waiting for Verifier Panel";
+    const label=Number.isInteger(snap.activeTicket?.ordinal) ? " · C"+(snap.activeTicket.ordinal+1) : "";
     const missing =
       snap.missingEvidence === "verifier-panel"
         ? "No eligible verifier panel is currently available."
         : `Pending verifier seat \`#${snap.missingEvidence ?? 0}\` or replay evidence.`;
     body =
-      `Run \`${snap.runId}\` is waiting on verification.\n${missing}\n\n` +
+      `Run \`${snap.runId}\` is waiting on verification${label}.\n${missing}\n\n` +
       `Refresh provider readiness and continue with:\n` +
       `\`${cmd} resume --run ${snap.runId}\``;
     hint = `Check details with \`${cmd} status --run ${snap.runId}\`.`;
@@ -1316,7 +1345,7 @@ export function buildEvolveAlertCard(
     body =
       `Run \`${snap.runId}\` has consumed **${snap.budgetPct || 80}%** of its configured budget.\n` +
       `${formatBudgetLine(snap.usage, snap.limits, snap.budgetPct)}\n` +
-      `Current Best: **${formatEvolveScore(snap.best?.scalar ?? 0)}** (${formatEvolveDelta((snap.best?.scalar ?? 0) - (snap.baseline?.scalar ?? 0))} vs baseline).`;
+      `Current Best: **${scaled(scoreOf(snap,snap.best) ?? 0,snap.scoreCoord)}** (${scaled((scoreOf(snap,snap.best) ?? 0) - (scoreOf(snap,snap.baseline) ?? 0),snap.scoreCoord,true)} vs baseline).`;
     hint = `Let it finalize naturally or pause with \`${cmd} stop --run ${snap.runId}\`.`;
   }
 
@@ -1361,10 +1390,10 @@ export function buildEvolveSummaryCardWithMeta(
     { text: truncateUtf8(snap.runId, 20), color: "neutral" },
   ];
 
-  const baseScore = snap.baseline?.scalar ?? 0;
-  const finalScore = finalist ? finalist.scalar : snap.best?.scalar ?? baseScore;
+  const baseScore = scoreOf(snap,snap.baseline) ?? 0;
+  const finalScore = finalist ? scoreOf(snap,finalist) : scoreOf(snap,snap.best) ?? baseScore;
   const deltaScore = finalScore - baseScore;
-  const showEndpoint = snap.endpoint && snap.endpoint !== snap.combinedId;
+  const showEndpoint = snap.endpoint && snap.endpoint !== (snap.metric ?? snap.combinedId);
 
   const buildTier = ({ maxPaths, includeRounds, includeLessons, maxHypBytes, maxGoalBytes }) => {
     const elements = [];
@@ -1375,14 +1404,14 @@ export function buildEvolveSummaryCardWithMeta(
       kpiLines.push(`**Goal:** ${truncateUtf8(snap.goal, maxGoalBytes)}`);
     }
     kpiLines.push(
-      `**Score:** ${formatEvolveScore(baseScore)} → **${formatEvolveScore(finalScore)}** (${formatEvolveDelta(deltaScore)})` +
+      `**${snap.metric || "Score"}:** ${scaled(baseScore,snap.scoreCoord)} → **${scaled(finalScore,snap.scoreCoord)}** (${scaled(deltaScore,snap.scoreCoord,true)})` +
         ` · Rounds: ${snap.completedRounds || 0}/${snap.maxRounds || "?"} · Admitted: ${snap.totalAdmitted || 0}`
     );
     if (showEndpoint) {
       const epBase = snap.baseline?.endpointScore ?? 0;
       const epFinal = finalist ? finalist.endpointScore : snap.best?.endpointScore ?? epBase;
       kpiLines.push(
-        `**Endpoint (\`${snap.endpoint}\`):** ${formatEvolveScore(epBase)} → **${formatEvolveScore(epFinal)}** (${formatEvolveDelta(epFinal - epBase)})`
+        `**Endpoint (\`${snap.endpoint}\`):** ${scaled(epBase,snap.endpointCoord)} → **${scaled(epFinal,snap.endpointCoord)}** (${scaled(epFinal - epBase,snap.endpointCoord,true)})`
       );
     }
     if (snap.reason) {
@@ -1455,10 +1484,10 @@ export function buildEvolveSummaryCardWithMeta(
 
     // 3. Optional Round Trajectory (shrunk first under tight budgets)
     if (includeRounds && snap.rounds?.length > 0) {
-      const traj = buildCompactTrajectory(baseScore, snap.rounds, 8);
+      const traj = buildCompactTrajectory(baseScore, snap.rounds, 8,snap.scoreCoord);
       const recentRows = snap.rounds.slice(-4).map((r) => {
         const statusIcon = r.admittedCount > 0 ? "✅" : r.vetoedCount > 0 ? "🛡️" : "⚪";
-        return `**R${r.number}** · ${formatEvolveScore(r.prevBest)} → **${formatEvolveScore(r.best)}** (${formatEvolveDelta(r.deltaFromPrev)}) · ${statusIcon} ${r.admittedCount} adm`;
+        return `**R${r.number}** · ${scaled(r.prevBest,snap.scoreCoord)} → **${scaled(r.best,snap.scoreCoord)}** (${scaled(r.deltaFromPrev,snap.scoreCoord,true)}) · ${statusIcon} ${r.admittedCount} adm`;
       });
       elements.push({ tag: "hr" });
       elements.push({
@@ -1529,10 +1558,10 @@ export function buildEvolveRunPickerCard(
   const shown = runs.slice(0, 8);
   const lines = shown.map((r, i) => {
     const rCmd = evolveCmdPrefix(r.mode || mode);
-    const delta = formatEvolveDelta((r.best?.scalar ?? 0) - (r.baseline?.scalar ?? 0));
+    const delta=scaled((scoreOf(r,r.best) ?? 0)-(scoreOf(r,r.baseline) ?? 0),r.scoreCoord,true);
     return (
       `**${i + 1}.** \`${r.runId}\` · **${r.phase}** · R${r.completedRounds || 0}/${r.maxRounds || "?"} · ` +
-      `${formatEvolveScore(r.best?.scalar ?? 0)} (${delta})\n` +
+      `${scaled(scoreOf(r,r.best) ?? 0,r.scoreCoord)} (${delta})\n` +
       `   \`${rCmd} ${action} --run ${r.runId}\``
     );
   });
@@ -1553,21 +1582,31 @@ export function buildEvolveRunPickerCard(
 export function evolutionDetail(snap, command, tail = 5) {
   const p = snap.projection;
   if (command === "log") return (p?.events ?? []).slice(-tail)
-    .map(e => ["R"+(e.round+1),e.event,e.status,e.reason].filter(Boolean).join(" · ")).join("\n") || "No committed events";
-  if (command === "why") return [snap.phase, snap.reason, snap.missingEvidence, ...(p?.active ?? []).map(t=>t.reason || t.status)]
-    .filter(Boolean).join(" · ");
+    .map(e => ["R"+(e.round+1),e.event,e.ticket?.slice(0,8),e.seat!=null?"seat "+e.seat:null,e.verdict,e.status,e.reason].filter(Boolean).join(" · ")).join("\n") || "No committed events";
+  if (command === "why") {
+    const waiting=(snap.activeTickets ?? []).filter(t=>t.missingEvidence!=null);
+    const evidence=waiting.length ? waiting.map(t=>[
+      Number.isInteger(t.ordinal) ? "C"+(t.ordinal+1) : t.id.slice(0,8),
+      t.missingEvidence==="verifier-panel" ? "panel unavailable" : "seat "+t.missingEvidence,
+      t.vetoed && "veto recorded",
+    ].filter(Boolean).join(" ")) : [snap.missingEvidence!=null ? "seat "+snap.missingEvidence : null];
+    return [snap.phase,snap.reason,...evidence,...(p?.active ?? []).map(t=>t.reason || t.status)]
+      .filter(Boolean).join(" · ");
+  }
   if (command === "budget") return ["evalCalls","dispatches","activeMs","money"].map(k =>
-    k+"  "+(snap.usage[k] ?? 0)+" used + "+(p?.reserved[k] ?? 0)+" reserved / "+snap.limits[k]).join("\n");
-  return [snap.phase, "Round "+snap.round, (snap.best.tag ?? "")+" "+snap.endpoint+" "+snap.best.endpointScore,
-    "HV "+snap.best.hv, "Admitted "+snap.totalAdmitted, "Vetoed "+snap.totalVetoed].join("\n");
+    k+"  "+(snap.usage[k] ?? 0)+" used + "+(p?.reserved[k] ?? 0)+" reserved / "+snap.limits[k]+(k==="money"?" "+snap.limits.currency:""))
+    .concat(...["byProvider","byBillingPool"].map(group=>Object.entries(p?.[group] ?? {})
+      .map(([key,row])=>group+" "+key+" · "+row.money+" "+snap.limits.currency+" · "+row.dispatches+" dispatches"))).join("\n");
+  return [snap.phase, "Round "+snap.round, (snap.best.tag ?? "")+" "+snap.endpoint+" "+scaled(snap.best.endpointScore,snap.endpointCoord),
+    "HV "+formatEvolveScore(snap.best.hv), "Admitted "+snap.totalAdmitted, "Vetoed "+snap.totalVetoed].join("\n");
 }
 
 // Group updates carry labels and scores. Only an explicit apply preview may
 // disclose the paths that a user must review before confirming the bundle.
 export function groupSnapshot(snapshot, preview = false) {
   const ticket = t => t && {...t, hypothesis:"", proposer:"worker", units:[]};
-  return {...snapshot, goal:"Scored "+snapshot.mode+" run", repoLabel:"workspace",
-    recentGepaLines:[], liveProgress:null, topLessons:[], pathsHidden:!preview,
+  return {...snapshot, projection:snapshot.projection && {...snapshot.projection,byProvider:{},byBillingPool:{}}, goal:"Scored "+snapshot.mode+" run", repoLabel:"workspace",
+    recentGepaLines:[], liveProgress:null, topLessons:[], disputedRules:[], pathsHidden:!preview,
     activeTicket:ticket(snapshot.activeTicket),
     activeTickets:(snapshot.activeTickets ?? []).map(ticket),
     rounds:(snapshot.rounds ?? []).map(r=>({...r, vetoReasons:[], topAdmitted:ticket(r.topAdmitted),

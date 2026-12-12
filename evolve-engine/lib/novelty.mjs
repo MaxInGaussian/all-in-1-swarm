@@ -26,11 +26,11 @@ export function jaccard(a, b) {
 export const structuralDistance = (a, b) =>
   mul(fromQ(700000), jaccard(a.shingles, b.shingles)) + mul(fromQ(300000), jaccard(a.changes, b.changes));
 
-export function smallEdit(contents, parent, changedUnits) {
+export function smallEdit(contents, parent, changedUnits, version = 2) {
   if (changedUnits.length !== 1) return false;
   const id = changedUnits[0];
   const script = editScript(parent.get(id), contents.get(id));
-  return changedBytes(script) <= 1024 && script.filter(row => row.sign === "-").length <= 2 &&
+  return (version < 3 || changedBytes(script) <= 1024) && script.filter(row => row.sign === "-").length <= 2 &&
     script.filter(row => row.sign === "+").length <= 2;
 }
 

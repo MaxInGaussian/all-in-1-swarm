@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { simulate, variants, pairedJudge, limits } from "./ablation.mjs";
 import {
   admit, classifyAdmissionRoute, eligiblePairs, emptyArchive, endpointIncumbent, parentProbabilities,
   paretoTarget, progress, rebuild,
@@ -91,7 +92,7 @@ function runSimulation({ version, mode = "evolve", seedTag, rounds = 10, slots =
       const island = ordinal % islands;
       const parents = choice.pair ? choice.pair.parents :
         forceExploit ? [incumbent.artifact] :
-        [weightedDraw(parentProbabilities(archive, history, config, island), config.seed, id, "parent")];
+        [weightedDraw(parentProbabilities(archive, history, config, island), config.seed, id, "parent", version)];
       const parent = history[parents[0]];
       const target = forceExploit ? config.release.endpoint :
         arm.role === "pareto_explore" ? paretoTarget(archive, history, config, parent) : "total";
@@ -293,29 +294,83 @@ test("paired simulation 3 (injected evaluator failures): v2 preserves null quali
   assert.ok(v2Run.store.state().history[recovered.artifact].scalar > v1Run.store.state().history[v1Run.store.state().archive.baseline].scalar);
 });
 
-import { simulate, variants } from "./ablation.mjs";
-test("v3 production scheduler ablation under separate matched money, time and public-call caps",t=>{
-  for (const axis of ["money","time","calls"]) {
-    const means={};
-    for(const variant of variants) {
-      const samples=Array.from({length:24},(_,i)=>simulate(variant,axis,i));
-      const stats=Object.fromEntries(Object.keys(samples[0]).map(k=>[k,samples.reduce((s,x)=>s+x[k],0)/samples.length]));
-      assert.ok(Object.values(stats).every(Number.isFinite));
-      means[variant]=stats;
-    }
-    const independent=Math.max(...variants.slice(0,3).map(v=>means[v].utility));
-    const swarmGain=means.full.utility-independent;
-    t.diagnostic(JSON.stringify({axis,swarmGain,means}));
-    assert.ok(swarmGain>0,axis+" gain "+swarmGain);
-    assert.equal(means.full.falseElimination,0);
+
+test("noisy observed sign decisions have measurable errors and exact futility never changes the fixed decision",()=>{
+  let misses=0, falsePass=0, splitDisagreements=0;
+  for(let seed=0;seed<512;seed++) {
+    const base=[.5,.5], better=[.62,.5];
+    const full=pairedJudge(better,base,seed,"trial");
+    const early=pairedJudge(better,base,seed,"trial",{early:true});
+    assert.equal(early.pass,full.pass);
+    assert.ok(early.calls<=full.calls);
+    misses+=Number(!full.pass);
+    falsePass+=Number(pairedJudge(base,base,seed,"trial").pass);
+    splitDisagreements+=Number(full.pass!==pairedJudge(better,base,seed,"trial",{split:"hidden"}).pass);
   }
+  assert.ok(misses>0 && misses<512);
+  assert.ok(falsePass>0 && falsePass<512*.05);
+  assert.ok(splitDisagreements>0);
 });
 
-test("sensitivity to zero evaluator cost and latency",t=>{
-  const gain=Array.from({length:24},(_,i)=>{
-    const result=v=>simulate(v,"time",i,{callTime:0,callCost:0}).utility;
-    return result("full")-result("self");
+function mean(rows,key="utility") {
+  return rows.reduce((sum,row)=>sum+row[key],0)/rows.length;
+}
+
+function runMatched(axis,options,names,seeds=200) {
+  const samples={};
+  for(const name of names) {
+    const family=["challenger","specialist"].includes(name) ? name : "openai";
+    const variant=name==="twoFamily" ? "fidelity" : name==="noCritic" ? "full" : family==="openai" ? name : "self";
+    samples[name]=Array.from({length:seeds},(_,seed)=>{
+      const result=simulate(variant,axis,seed,{...options,family,critique:name!=="noCritic",includeSpecialist:name!=="twoFamily"});
+      assert.ok(result[axis]<=limits[axis],name+" exceeds "+axis);
+      assert.ok(Object.values(result).every(Number.isFinite));
+      return result;
+    });
+  }
+  return samples;
+}
+
+const reference=["self","challenger","specialist","independent","sequential"];
+const scenarios=[
+  ...["money","time","calls"].flatMap(axis=>["evolve","optimize"].map(mode=>({axis,mode}))),
+  {axis:"time",mode:"evolve",free:true},
+];
+for (const {axis,mode,free} of scenarios) {
+  test("production scheduler matched "+mode+" "+axis+(free?" with free evaluation":""),t=>{
+    const options=free ? {mode,callTime:0,callCost:0} : {mode};
+    const names=[...reference,"v2","fidelity","twoFamily","full","roles",...(free?[]:["noCritic"])];
+    const samples=runMatched(axis,options,names);
+    const means=Object.fromEntries(names.map(name=>[name,mean(samples[name])]));
+    const comparisons=[];
+    for(const start of [0,24]) {
+      const value=name=>mean(samples[name].slice(start));
+      const bestIndependent=Math.max(...reference.map(value));
+      const gain=value("full")-bestIndependent;
+      const delta=value("full")-value("fidelity");
+      const vsV2=value("full")-value("v2");
+      // Separate changing the roster from changing the island policy.
+      const vsTwo=value("full")-value("twoFamily");
+      comparisons.push({start,n:200-start,gain,delta,vsV2,vsTwo});
+      assert.ok(gain>0,"best independent regression "+gain);
+      assert.ok(delta>=0,"fidelity regression "+delta);
+      if(mode==="evolve" && !free) assert.ok(vsTwo>=0,"two-family fidelity regression "+vsTwo);
+      assert.ok(vsV2>=0,"v2 regression "+vsV2);
+      if(!free) assert.ok(value("noCritic")>=bestIndependent,"gain depends on critique");
+    }
+    assert.ok(mean(samples.full,"falseElimination")>0);
+    if(!free) assert.ok(mean(samples.full,"critiques")>0);
+    t.diagnostic(JSON.stringify({axis,mode,free:!!free,means,comparisons}));
   });
-  assert.ok(gain.every(Number.isFinite));
-  t.diagnostic("Free evaluator, matched wall time, mean full minus Self-MoA "+gain.reduce((a,b)=>a+b,0)/gain.length);
+}
+
+test("component ablations report paired costs, coverage, held-out utility and elimination",t=>{
+  for(const axis of ["money","time","calls"]) {
+    const rows=runMatched(axis,{mode:"evolve"},variants,24);
+    const means={};
+    for(const [name,samples] of Object.entries(rows)) {
+      means[name]=Object.fromEntries(Object.keys(samples[0]).map(k=>[k,mean(samples,k)]));
+    }
+    t.diagnostic(JSON.stringify({axis,means}));
+  }
 });

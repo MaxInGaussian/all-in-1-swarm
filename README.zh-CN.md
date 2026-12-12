@@ -150,7 +150,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 | `gemini` | 原生 | Antigravity 默认 | 搜索、编排、Shell 工蜂 |
 
 所有 Provider 都以 `@<provider>-worker` 工蜂的形式暴露给协调者。API 类 Provider 的配置从 `~/.config/coding-bridge.env`
-热加载（改完即生效，无需重启），并按凭据指纹做一次缓存式 `POST <BASE_URL>/v1/messages` 探测验证；OAuth 类 Provider
+热加载（改完即生效，无需重启），并按配置指纹缓存 `POST <BASE_URL>/v1/messages` 探测验证；OAuth 类 Provider
 则直接复用官方 CLI 的登录态（`claude-oauth` 看 `claude auth status`，`grok-oauth` 看 `grok models`，`cursor-oauth` 看 `cursor-agent status`，`devin-oauth` 看 `devin auth status`），完全不需要 API Key。
 
 ## 🇨🇳 国内 Coding Plan / Anthropic 兼容端点速查表
@@ -243,9 +243,9 @@ CORP_GW_ROLE=Internal codebase auditing and compliance verification
 **首次运行的 `/v1/messages` 缓存探测。** 启动时 `/all-in-1-swarm` 会调用
 `coding_bridge_status(verify_new: true)`：
 
-1. 每个新增或变更的 Provider —— 以 `base_url | model | api_key` 的 SHA-256 指纹为键 —— 只探测**一次**，发送 16 token 的 `POST <BASE_URL>/v1/messages`（`x-api-key` + `anthropic-version: 2023-06-01`）。
+1. 新配置和缓存过期的 API 会收到一次 16 token 的 `POST <BASE_URL>/v1/messages` 探测。缓存按服务商、认证模式、地址、模型、凭据和 CLI 版本区分。
 2. 只有返回 HTTP `200` 且响应体是合法 Anthropic Messages 结构（`type: "message"` 或 `content` 数组）的 Provider 才会进入 `ready_providers`。OpenAI 风格的 `choices` 响应、`401`、错误模型 ID 都会立刻失败并给出可操作的诊断信息。
-3. 已验证的指纹会缓存到 `~/.gemini/antigravity/plugin_data/coding-bridge/probe-cache.json`（`0600`），后续运行零探测延迟。传入 `force_verify: true` 可重新测试。
+3. 已验证的指纹会缓存到 `~/.gemini/antigravity/plugin_data/coding-bridge/probe-cache.json`（`0600`），成功记录有效期为 12 小时，失败记录为 20 秒。传入 `force_verify: true` 可重新测试。
 
 </details>
 
@@ -283,7 +283,7 @@ Antigravity 原生 Swarm 协调者（当前会话主模型）
   │
   ├── @glm-worker / @minimax-worker / @<custom>-worker   [Shell 工蜂 | workspace: "share"]
   │     └── coding-bridge  （Node.js 标准库，0 npm 依赖）
-  │           └── 隔离的 `claude --bare -p` 子进程（逐进程环境变量注入）
+  │           └── 隔离的 `claude -p` 子进程（逐进程环境变量注入）
   │                 └── 任意 Anthropic Messages API 端点（`POST <BASE_URL>/v1/messages`）
   │
   ├── @web-researcher   [原生 Antigravity | workspace: "inherit"]
@@ -305,13 +305,17 @@ Antigravity 原生 Swarm 协调者（当前会话主模型）
 `~/.local/bin/codex-bridge` 与 `~/.local/bin/coding-bridge`，由 `install.sh` 安装。每个工蜂都能以
 真正的并行度独立驱动外部模型，且不会向用户暴露任何 MCP 权限错误。
 
-**`claude --bare -p` 隔离。** API 类 Provider 一律在 `--bare` 下运行，它会忽略你的系统钥匙串、
+**`claude --bare -p` 隔离。** 只有 `api_key` 模式在 `--bare` 下运行，它会忽略你的系统钥匙串、
 Claude OAuth 会话、全局 Hook、插件、LSP、自动记忆与 `CLAUDE.md`。逐子进程注入的环境变量包括
 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_MODEL`、
 `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL`、`CLAUDE_CODE_SUBAGENT_MODEL`、
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`，同时删除 `ANTHROPIC_AUTH_TOKEN`、
 `CLAUDE_CODE_OAUTH_TOKEN` 以及 Bedrock / Vertex / Foundry 相关变量。你的个人 Claude Code 账号
 不会被污染。
+
+Bearer 模式设置 `ANTHROPIC_AUTH_TOKEN` 并清空 `ANTHROPIC_API_KEY`。Bearer 和 Claude OAuth 都省略 `--bare`，使用严格的 MCP 配置和空的 `--setting-sources`。运行不受信任的代码仍需操作系统沙箱。
+
+向 `coding-bridge status` 传入管道数据 `{"verify_new":false}` 可跳过新 API 探测。输入有延迟时请加 `--stdin`。`doctor` 默认离线。只有工作区评审包含未被忽略的未跟踪文件内容。完整评审按文件拆分，最多 16 份，每份 80,000 字节。覆盖不全时须在本地核对全部变更。
 
 **`grok -p` 隔离（`grok-oauth`）。** `coding-bridge` 把官方 `grok`（`grok-build`）CLI 直接作为本地子进程运行
 —— 零第三方 OAuth 中转 —— 形如 `grok -p <prompt> --output-format json --cwd <PATH> [-m <MODEL>] [--reasoning-effort <LEVEL>]`，
@@ -388,6 +392,8 @@ all-in-1-swarm-feishu start    # 实时监听飞书消息并推送 Swarm 卡片
 
 **实时工蜂卡片体验**
 
+以下完整内容仅在私聊展示。群聊仅展示进度与分数，隐藏工作区、任务、工蜂消息、审批内容、完整回复和超长补发。只有明确请求应用预览时才会列出待修改的路径。
+
 - **实时总览看板卡片**：原地 Patch 刷新（节流合并 + 哈希去重 + 24 KB UTF-8 体积保护），展示目标、状态色、耗时、工蜂花名册与最新看板摘要。
 - **分工蜂看板消息卡片**：按模型/角色分色（`codex`、`claude`、`grok`、`glm`、`minimax`、`verifier` 等），以话题回复归档在任务消息下（默认 `FEISHU_STREAM_BRIEFS=compact` 推送 `[done]`、审批、`@verifier`、阻塞、报错与提问，减少刷屏）。
 - **完成 / 报错汇总卡片**：展示协调者结论、耗时、Token 用量与会话短 ID；正文超卡片上限时自动补发一条 Markdown 消息。
@@ -427,6 +433,10 @@ cd all-in-1-swarm
 `~/.config/coding-bridge.env`（不覆盖已有 Key），并在存在 `agy` 时执行
 `agy plugin validate --strict` 校验。
 
+升级先在临时目录验证再替换运行时和命令入口。旧版本保存在带 `.previous-` 后缀的路径中。请保留迁移前的工作目录供已发出的任务使用。运行 `all-in-1-swarm refresh-binaries` 同步更新 MCP 配置和命令入口，再用 `all-in-1-swarm doctor` 检查。
+
+引擎的 `status --brief` 与 `status --compact` 等价。`byProvider` 和 `byBillingPool` 按合约币种统计开销。`billingPool` 仅用于归集费用，默认使用服务商名称。引擎执行全局预算和单次派发上限，不单独限制各池。
+
 **手动复制 / 软链接**
 
 ```bash
@@ -441,8 +451,10 @@ ln -sfn ~/.gemini/config/evolve-engine/bin/all-in-1-swarm-evolve.mjs ~/.local/bi
 ln -sfn "$(pwd)/skills/all-in-1-swarm" ~/.gemini/config/skills/all-in-1-swarm
 ln -sfn "$(pwd)/skills/all-in-1-swarm-evolve" ~/.gemini/config/skills/all-in-1-swarm-evolve
 ln -sfn "$(pwd)/skills/all-in-1-swarm-optimize" ~/.gemini/config/skills/all-in-1-swarm-optimize
-cp coding-bridge.env.example ~/.config/coding-bridge.env
-chmod 600 ~/.config/coding-bridge.env
+if [ ! -e ~/.config/coding-bridge.env ] && [ ! -L ~/.config/coding-bridge.env ]
+then
+  (umask 077; set -C; cat coding-bridge.env.example > ~/.config/coding-bridge.env)
+fi
 ```
 
 *在 macOS GUI 应用中，若 `/opt/homebrew/bin` 不在默认 launchd `PATH` 上，请把已安装
@@ -490,7 +502,7 @@ printf '%s\n%s\n%s\n' \
 rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge ~/.gemini/config/feishu-bridge
 rm -rf ~/.gemini/config/evolve-engine
 rm -f  ~/.gemini/config/skills/{all-in-1-swarm,all-in-1-swarm-evolve,all-in-1-swarm-optimize}
-rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve}
+rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve,all-in-1-swarm}
 # 可选：rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
 # 可选：rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.local/share/all-in-1-swarm/state/feishu
 # 可选清理演化运行记录和工蜂工作区。
@@ -505,7 +517,7 @@ foreach ($s in @('all-in-1-swarm', 'all-in-1-swarm-evolve', 'all-in-1-swarm-opti
   $p = "$env:USERPROFILE\.gemini\config\skills\$s"
   if (Test-Path $p) { [System.IO.Directory]::Delete($p) }
 }
-Remove-Item -Force "$env:USERPROFILE\.local\bin\codex-bridge.cmd", "$env:USERPROFILE\.local\bin\coding-bridge.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-feishu.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-evolve.cmd" -ErrorAction SilentlyContinue
+Remove-Item -Force "$env:USERPROFILE\.local\bin\codex-bridge.cmd", "$env:USERPROFILE\.local\bin\coding-bridge.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-feishu.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-evolve.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm.cmd" -ErrorAction SilentlyContinue
 ```
 
 </details>

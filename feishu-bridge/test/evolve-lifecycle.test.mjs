@@ -1282,3 +1282,110 @@ test("EvolveWatcher streams pre-init live_progress.json (including child-repo ru
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("B2 canonical child ownership and sibling collisions protect reads, previews and watermarks",async t=>{
+  const root=makeTempDir("owned-runs-"),repo=join(root,"Projects"),evolveStateDir=join(root,"state");
+  const child=join(repo,"a"), sibling=join(repo,"b"), runId="same";
+  for(const dir of [child,sibling]) mkdirSync(dir,{recursive:true});
+  const config=loadConfig({env:{FEISHU_ALLOWED_OPEN_IDS:"ou_owner1",FEISHU_DEFAULT_CWD:repo,
+    FEISHU_STATE_DIR:join(root,"bridge"),EVOLVE_STATE_DIR:evolveStateDir,AGY_HOME:root},homeDir:root,cwd:repo});
+  const lark=makeFakeLark();
+  let spawned=0;
+  const bridge=new FeishuBridge(config,{larkClient:lark,runAgyTurnImpl:async()=>{spawned++;}});
+  t.after(async()=>{await bridge.stop();rmSync(root,{recursive:true,force:true});});
+  const owner="default:oc_chat_a:ou_owner1", other="default:oc_chat_b:ou_owner1";
+  writeMockEvolveRun({evolveStateDir,repo:child,runId,goal:"SECRET_SENTINEL"});
+  bridge.state.registerEvolveRun(runId,{repo:child,ownerScopeKey:owner,mode:"evolve",status:"active"});
+  bridge.state.updateEvolveWatermark(owner,runId,{lastRev:20,lastVerifiedPreviewBundle:"owner-only"},child);
+  const send=async action=>{
+    await bridge.handleIncomingEvent({chat_id:"oc_chat_b",chat_type:"p2p",message_id:"m"+lark.sent.length,
+      sender_id:"ou_owner1",sender_type:"user",message_type:"text",content:"/evolve "+action+" --run same"});
+    return JSON.stringify(lark.sent.at(-1)?.card);
+  };
+  for(const action of ["status","log","report","why","budget","apply","stop","resume"]) {
+    assert.match(await send(action),/Run Not Accessible/);
+  }
+  writeMockEvolveRun({evolveStateDir,repo:sibling,runId});
+  assert.equal(readEvolveRunPublic(evolveStateDir,repo,runId).integrityError,"AMBIGUOUS_REPOSITORY");
+  assert.match(await send("status"),/Multiple repositories/);
+  assert.equal(spawned,0);
+  assert.doesNotMatch(JSON.stringify(lark.sent),/SECRET_SENTINEL/);
+  assert.equal(bridge.state.getEvolveMinRev(other,runId,sibling),-1);
+  assert.equal(bridge.state.getEvolveMinRev(owner,runId,child),20);
+});
+
+test("B3 group dashboard and final output disclose no agent or repository strings",async()=>{
+  const {groupSnapshot,buildFinalCardWithMeta}=await import("../lib/cards.mjs");
+  const marker="PRIVATE_REPO/secret-file.js";
+  const data={group:true,title:marker,goal:{title:marker},cwd:marker,permissionPrompt:marker,
+    members:{a:{name:marker}},latestEntry:{text:marker},activity:{title:marker},note:marker,
+    response:marker.repeat(3000),error:marker,usage:{summary:marker}};
+  const snap={mode:"evolve",goal:marker,repoLabel:marker,rounds:[],finalist:{files:[marker],hypothesis:marker}};
+  const dashboard=buildDashboardCard({...data,evolve:snap});
+  const final=buildFinalCardWithMeta(data);
+  assert.equal(final.responseTruncated,false);
+  assert.doesNotMatch(JSON.stringify([dashboard,final,groupSnapshot(snap)]),/PRIVATE_REPO|secret-file/);
+  assert.deepEqual(groupSnapshot(snap,true).finalist.files,[marker]);
+});
+
+test("M11–13 endpoint units, canonical duplicate owner, parallel veto seats and command pickers",async t=>{
+  const {evolutionDetail}=await import("../lib/cards.mjs");
+  const {buildCandidateTags,verifierAlerts}=await import("../lib/evolve-watcher.mjs");
+  const tickets={late:{artifact:"x",ordinal:0},first:{artifact:"x",ordinal:1}};
+  assert.equal(buildCandidateTags({},tickets,{x:{ticket:"first"}}).get("x"),"C2");
+  const coord={direction:"min",low:"0",high:"1000"};
+  const snap={metric:"latency",endpoint:"latency",combinedId:"other",scoreCoord:coord,endpointCoord:coord,
+    mode:"evolve",runId:"foo",phase:"WAITING_VERIFIER",missingEvidence:0,
+    baseline:{scalar:1000,endpointScore:600000},best:{tag:"C2",scalar:2000,endpointScore:700000},
+    usage:{money:3},limits:{money:10,currency:"CNY"},rounds:[{number:1,best:700000,prevBest:600000}]};
+  assert.match(evolutionDetail(snap,"why"),/seat 0/);
+  snap.projection={reserved:{},byProvider:{worker:{money:3,dispatches:2}}};
+  assert.match(evolutionDetail(snap,"budget"),/worker · 3 CNY · 2 dispatches/);
+  assert.match(evolutionDetail(snap,"report"),/latency 300.00/);
+  const round=JSON.stringify(buildEvolveRoundCard(snap));
+  for(const value of ["400.00","300.00","-100.00"]) assert.ok(round.includes(value),round);
+  for(const action of ["log","why","budget","report"])
+    assert.ok(JSON.stringify(buildEvolveRunPickerCard([snap],{action})).includes(action+" --run foo"));
+  const root=makeTempDir("parallel-vote-");
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const repo=join(root,"repo"),evolveStateDir=join(root,"state"),runId="parallel";
+  mkdirSync(repo);
+  const make=id=>({id,status:"VERIFYING",planEpoch:1,panel:["a","b"],bundle:"b",blindPanel:true});
+  writeMockEvolveRun({repo,evolveStateDir,runId,tickets:{a:make("a"),b:make("b")},
+    ledger:[{ticket:"a",bundle:"b",planEpoch:1,seat:0,verdict:"VETO"}]});
+  const file=join(computeEvolveProjectDir(evolveStateDir,repo).projectDir,runId,"state.json");
+  const state=JSON.parse(readFileSync(file));
+  state.activeTickets=["a","b"];
+  writeFileSync(file,JSON.stringify(state));
+  const live=readEvolveRunPublic(evolveStateDir,repo,runId).snapshot;
+  const alerts=verifierAlerts(live);
+  assert.deepEqual(alerts.map(a=>a.seat),[1,0]);
+  assert.match(evolutionDetail(live,"why"),/a seat 1 veto recorded.*b seat 0/);
+  assert.notEqual(alerts[0].key,alerts[1].key);
+});
+
+test("B3 group turn suppresses sensitive agent output including overflow",async t=>{
+  const root=makeTempDir("group-turn-"), repo=join(root,"SECRET_REPOSITORY");
+  mkdirSync(repo);
+  const config=loadConfig({env:{FEISHU_ALLOWED_OPEN_IDS:"ou_owner1",FEISHU_ALLOW_GROUPS:"true",
+    FEISHU_ALLOWED_CHAT_IDS:"oc_grp0001",FEISHU_BOT_OPEN_ID:"ou_bot999",FEISHU_DEFAULT_CWD:repo,
+    FEISHU_STATE_DIR:join(root,"state"),AGY_HOME:root},homeDir:root,cwd:repo});
+  const lark=makeFakeLark(), secret=join(repo,"secret-file.js");
+  let turns=0;
+  const bridge=new FeishuBridge(config,{larkClient:lark,includeCliTitles:false,
+    runAgyTurnImpl:async({onInit})=>{
+      turns++;
+      const conversationId="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+      onInit?.({conversationId});
+      return {conversationId,status:"SUCCESS",response:secret.repeat(2000),durationSeconds:1};
+    }});
+  t.after(async()=>{await bridge.stop();rmSync(root,{recursive:true,force:true});});
+  await bridge.handleIncomingEvent({message_id:"m_grp_new",chat_id:"oc_grp0001",chat_type:"group",
+    sender_id:"ou_owner1",sender_type:"user",message_type:"text",content:"@_user_1 /new Fix "+secret,
+    mentions:[{id:"ou_bot999",key:"@_user_1",name:"Bot"}]});
+  await Promise.all([...bridge.activeRuns.values()].map(run=>run.completionPromise));
+  assert.equal(turns,1);
+  assert.match(JSON.stringify(lark.sent),/Review the full response locally/);
+  assert.equal(lark.markdowns.length,0);
+  assert.doesNotMatch(JSON.stringify(lark),/SECRET_REPOSITORY|secret-file/);
+});

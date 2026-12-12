@@ -16,7 +16,20 @@ export async function appendCommonModelArgs(args, input) {
   if (effort != null && !VALID_REASONING_EFFORTS.includes(effort)) throw new Error("INVALID_EFFORT");
   if (speed != null && !["fast","standard"].includes(speed)) throw new Error("INVALID_SPEED");
   if (effort || speed) {
-    const m = (await catalog()).find(m => m.slug === model);
+    const models=await catalog();
+    let configured=process.env.CODEX_MODEL;
+    const file=join(process.env.CODEX_HOME || join(homedir(),".codex"),"config.toml");
+    if(!model && existsSync(file)) {
+      const sections=readFileSync(file,"utf8").split(/(?=^\s*\[)/m);
+      const section=input.profile ? sections.find(s=>s.trimStart().startsWith("[profiles."+input.profile+"]")) : sections[0];
+      configured=section?.match(/^\s*model\s*=\s*["']([^"']+)["']/m)?.[1] ?? configured;
+    }
+    const m = model || configured ? models.find(x=>x.slug===(model || configured)) :
+      models.find(x=>x.is_default) ?? models[0];
+    if (!model && m && speed) {
+      input.model=m.slug;
+      args.push("-m",m.slug);
+    }
     if (effort && (m?.supported_reasoning_efforts?.length || ["persistent","ultra"].includes(effort))
       && !m?.supported_reasoning_efforts?.includes(effort)) throw new Error("UNSUPPORTED_EFFORT");
     if (speed) {
@@ -24,8 +37,8 @@ export async function appendCommonModelArgs(args, input) {
         .map(t => typeof t === "string" ? t : t?.id);
       const selected = (speed === "fast" ? ["priority","fast"] : ["standard","default"])
         .find(t => tiers.includes(t));
-      if (!selected) throw new Error("UNSUPPORTED_SPEED");
-      args.push("-c", "service_tier="+JSON.stringify(selected));
+      if (!selected && speed==="fast") throw new Error("UNSUPPORTED_SPEED");
+      if (selected) args.push("-c", "service_tier="+JSON.stringify(selected));
     }
   }
   if (effort) args.push("-c", 'model_reasoning_effort='+JSON.stringify(effort));
@@ -318,6 +331,7 @@ export async function handleCodexGenerateImage(input) {
 }
 
 export async function handleCodexReview(input) {
+  if(input.output_schema!==undefined) throw Error("REVIEW_SCHEMA_UNSUPPORTED");
   const cwd = validateCwd(input.cwd);
   const target = input.target === undefined ? "uncommitted" : input.target;
   if (!["uncommitted","base","commit"].includes(target) ||
@@ -371,6 +385,7 @@ export async function handleCodexReview(input) {
       await appendCommonModelArgs(args, input);
       args.push("-");
 
+      if (input.dry_run) return {text:JSON.stringify({bin:resolveCodexBin(),args,cwd,dry_run:true})};
       const proc = await runProcess(resolveCodexBin(), args, {
         cwd,
         stdinText: reviewPrompt,
@@ -380,7 +395,7 @@ export async function handleCodexReview(input) {
       return formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
     }
 
-    const args = ["-a", "never", "exec", "review", "--json", "--ephemeral", "-o", lastMsgPath];
+    const args = ["-a", "never", "exec", "-s", "read-only", "review", "--json", "--ephemeral", "-o", lastMsgPath];
     if (target === "uncommitted") {
       args.push("--uncommitted");
     } else if (target === "base") {
@@ -396,6 +411,7 @@ export async function handleCodexReview(input) {
     }
     await appendCommonModelArgs(args, input);
 
+    if (input.dry_run) return {text:JSON.stringify({bin:resolveCodexBin(),args,cwd,dry_run:true})};
     const proc = await runProcess(resolveCodexBin(), args, {
       cwd,
       timeoutSec,

@@ -1,3 +1,4 @@
+import { auditState,stateMac } from "./audit.mjs";
 import { EvaluationLease, recoverLeases } from "./operations.mjs";
 import { projection } from "./projection.mjs";
 import { activeTicketIds, checkLedger, syncActive } from "./accounting.mjs";
@@ -266,8 +267,17 @@ export class Store {
   }
 
   workerDirectory() {
-    return this.directory.split(path.sep).slice(0, -2).join(path.sep) + ".workspaces" +
-      path.sep + path.basename(path.dirname(this.directory)) + path.sep + path.basename(this.directory);
+    const project=path.dirname(this.directory);
+    const marker=path.join(project,".workspace-root");
+    let root=path.dirname(project)+".workspaces";
+    const info=fs.lstatSync(marker,{throwIfNoEntry:false});
+    if(info) {
+      requireThat(info.isFile(),"UNSAFE_STATE_DIRECTORY");
+      root=fs.readFileSync(marker,"utf8");
+      requireThat(path.basename(root)==="evolve.workspaces" && fs.realpathSync(root)===root,"UNSAFE_STATE_DIRECTORY");
+    }
+    requireThat(path.isAbsolute(root) && root.endsWith(".workspaces"),"UNSAFE_STATE_DIRECTORY");
+    return path.join(root,path.basename(project),path.basename(this.directory));
   }
 
   verifyState(config, state) {
@@ -278,7 +288,7 @@ export class Store {
       if (candidate.bundle) this.bundle(candidate.bundle);
       if (candidate.eval) this.readReceipt(candidate.eval);
     }
-    for (const op of state.operations ?? []) this.readReceipt(op.receipt,op.private);
+    if (config.version===3) auditState(this,config,state,this.inputs().coordinatorKey);
     for (const vote of state.ledger) this.readReceipt(vote.receipt);
     for (const replay of state.replays) this.readReceipt(replay.evaluation);
     if (state.hiddenReceipt) this.readReceipt(state.hiddenReceipt, true);
@@ -294,6 +304,7 @@ export class Store {
   commit(config,state) {
     const view = projection(config,state);
     state.projectionHash = hash("projection",view);
+    if(config.version===3) state.authentication=stateMac(this.inputs().coordinatorKey,state);
     writeJSON(this.file("state.json"),state);
     this.publish(view,state);
   }
@@ -331,7 +342,11 @@ export class Store {
       const cached = Object.hasOwn(state.requests, requestId) ? state.requests[requestId] : null;
       if (cached) {
         requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-        this.publish(projection(config,state),state);
+        const view=projection(config,state);
+        // A retry on a legacy run may need to upgrade the projection format.
+        // Publish the matching hash with the state in that case.
+        if(hash("projection",view)!==state.projectionHash) this.commit(config,state);
+        else this.publish(view,state);
         return this.json(cached.resultHash);
       }
       const transaction = new Transaction(this, state, requestId, inputHash);
@@ -404,7 +419,7 @@ export class Transaction {
         requireThat(operation.inputHash === this.inputHash, "CONFLICT", undefined, 3);
         continue;
       }
-      this.charge(operation.actual ?? operation.need);
+      this.directCharge(operation.actual ?? operation.need,operation.receipt,operation.private);
       this.current.push(location);
       const ticket = operation.ticket && this.state.tickets[operation.ticket];
       if (ticket && activeTicketIds(this.state).includes(ticket.id)) {
@@ -426,6 +441,11 @@ export class Transaction {
       }
     }
     return recovered;
+  }
+
+  directCharge(actual,receipt=null,isPrivate=false) {
+    if(this.state.version===3) (this.state.directCharges ??= []).push({actual,receipt,private:isPrivate});
+    this.charge(actual);
   }
 
   charge(amount) {
@@ -462,7 +482,7 @@ export class Transaction {
       operation = { ...initial, actual, receipt: this.store.receipt(result, isPrivate) };
       writeJSON(file, operation);
     }
-    this.charge(operation.actual);
+    this.directCharge(operation.actual,operation.receipt,isPrivate);
     this.state.clock.observedUtcMs = Math.max(this.state.clock.observedUtcMs, operation.started);
     this.current.push(file);
     return { result: this.store.readReceipt(operation.receipt, isPrivate), receipt: operation.receipt };
@@ -486,7 +506,7 @@ export function recoverApply(store, config, candidate, manifest, optional) {
       journal = read(file);
       requireThat(journal.artifact === candidate.artifact && journal.bundle === candidate.bundle, "APPLY_CONFLICT", undefined, 3);
     } else {
-      const current = capture(config.repo, config.inventory, { optional });
+      const current = capture(config.repo, config.inventory, { version:config.version, optional });
       requireThat(current.hash === config.baseline, "BASELINE_DRIFT", undefined, 3);
       journal = { artifact: candidate.artifact, bundle: candidate.bundle, before: config.baseline,
         after: candidate.snapshot, paths: manifest.files };
@@ -494,7 +514,7 @@ export function recoverApply(store, config, candidate, manifest, optional) {
     }
     function currentVersion(delta) {
       const target = localPath(config.repo, delta.path);
-      const current = capture(config.repo, [delta.path], { optional: [delta.path] }).entries[0];
+      const current = capture(config.repo, [delta.path], { version:config.version, optional: [delta.path] }).entries[0];
       return { target, digest: current?.[3] ?? null, mode: current?.[1] ?? null };
     }
     const isBefore = (current, delta) => current.digest === delta.before && current.mode === delta.modeBefore;
@@ -505,7 +525,7 @@ export function recoverApply(store, config, candidate, manifest, optional) {
     }
     const changing = new Set(journal.paths.map(delta => delta.path));
     const unchanged = config.inventory.filter(relative => !changing.has(relative));
-    requireThat(capture(config.repo, unchanged, { optional }).hash ===
+    requireThat(capture(config.repo, unchanged, { version:config.version, optional }).hash ===
       snapshotHash(store.snapshot(config.baseline).filter(([relative]) => !changing.has(relative))),
     existed ? "APPLY_CONFLICT" : "BASELINE_DRIFT", undefined, 3);
     for (const delta of journal.paths) {
@@ -517,7 +537,7 @@ export function recoverApply(store, config, candidate, manifest, optional) {
         syncDir(path.dirname(current.target));
       } else atomicWrite(current.target, store.blob(delta.after), delta.modeAfter);
     }
-    requireThat(capture(config.repo, config.inventory, { optional }).hash === candidate.snapshot, "APPLY_CONFLICT", undefined, 3);
+    requireThat(capture(config.repo, config.inventory, { version:config.version, optional }).hash === candidate.snapshot, "APPLY_CONFLICT", undefined, 3);
     return { artifact: candidate.artifact, bundle: candidate.bundle, before: config.baseline,
       after: candidate.snapshot, journal: store.putJSON(journal) };
   });

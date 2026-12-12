@@ -1,3 +1,4 @@
+import { resolveProviderConfig } from "./config.mjs";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -5,6 +6,21 @@ import { join, isAbsolute } from "node:path";
 
 const root = join(process.env.PLUGIN_DATA || join(homedir(), ".local","state"), "coding-bridge","sessions");
 const file = id => join(root,createHash("sha256").update(id).digest("hex")+".json");
+
+function fingerprint(input) {
+  const cfg=resolveProviderConfig(input.provider);
+  const files=[join(homedir(),".claude","settings.json"),join(input.cwd,".claude","settings.json"),
+    join(input.cwd,".claude","settings.local.json")];
+  const defaults=[cfg.provider,cfg.defaultModel,cfg.defaultEffort,cfg.baseUrl,cfg.authMode,
+    process.env.ANTHROPIC_MODEL,process.env.CLAUDE_CODE_EFFORT_LEVEL];
+  const hash=createHash("sha256").update(JSON.stringify(defaults));
+  for (const file of files) {
+    hash.update(file);
+    try { hash.update(readFileSync(file)); }
+    catch(error) { if (error.code!=="ENOENT") throw error; }
+  }
+  return hash.digest("hex");
+}
 
 export async function inSession(input, reply, invoke) {
   const idKey = "session_id";
@@ -25,21 +41,24 @@ export async function inSession(input, reply, invoke) {
     let saved;
     try { saved = JSON.parse(readFileSync(file(id),"utf8")); } catch { throw new Error("UNKNOWN_SESSION"); }
     for (const [field,value] of Object.entries(saved)) {
+      if (field==="fingerprint") continue;
       const requested = input[field] === undefined ? value : input[field];
       if (field === key ? ranks.indexOf(requested) > ranks.indexOf(value) :
           field === "allow_web_search" ? requested && !value : requested !== value)
         throw new Error("SESSION_MISMATCH " + field);
       input[field] = requested;
     }
+    if (!saved.fingerprint || fingerprint(input)!==saved.fingerprint) throw Error("SESSION_MISMATCH defaults");
     input[idKey] = id;
   }
   if (!input.cwd) throw new Error("ABSOLUTE_CWD_REQUIRED");
+  const identity=fingerprint(input);
   const result = await invoke(input);
   if (result.isError || input.ephemeral || input.dry_run) return result;
   const payload = JSON.parse(result.text);
   const session = payload[idKey] || id;
   if (session) {
-    const saved = {cwd:input.cwd, [key]:input[key] ?? ranks[0],
+    const saved = {fingerprint:identity,cwd:input.cwd, [key]:input[key] ?? ranks[0],
       allow_web_search:input.allow_web_search ?? false, model:input.model ?? payload.model ?? null,
       provider:input.provider ?? payload.provider,effort:input.effort ?? payload.effort ?? null};
     if (saved.model?.startsWith("(")) saved.model = null;

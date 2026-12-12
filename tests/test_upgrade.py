@@ -133,3 +133,167 @@ else if(args.includes("exec")){
         result = subprocess.run(["bash", str(ROOT/"install.sh")], env=env, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(legacy.read_text(), "saved")
+
+    def bridge(self, name, *args, data="", **env):
+        script = ROOT / "plugins" / (name+"-bridge") / "scripts" / (name+"-mcp-server.mjs")
+        return subprocess.run(["node", str(script), *args], env=dict(self.env, **env),
+                              input=data, capture_output=True, text=True, timeout=30)
+
+    def test_visible_catalog_and_piped_large_responses(self):
+        self.vendor.write_text(self.vendor.read_text().replace('slug:"m"', """
+            slug:"hidden",visibility:"hide"},{slug:"m",instructions:"PRIVATE".repeat(50000)"""))
+        status = self.bridge("codex", "--cli", "status", "--json")
+        self.assertLess(len(status.stdout), 8000)
+        self.assertNotIn("PRIVATE", status.stdout)
+        self.assertEqual([m["slug"] for m in json.loads(status.stdout)["available_models"]], ["m"])
+        def rpc(i, tool, args):
+            return json.dumps(dict(jsonrpc="2.0", method="tools/call", id=i,
+                                   params=dict(name=tool, arguments=args)))+"\n"
+        for count in (1, 3):
+            output = self.bridge("codex", data="".join(rpc(i,"codex_status",{}) for i in range(count)))
+            self.assertNotIn("PRIVATE", output.stdout)
+            messages = [json.loads(line) for line in output.stdout.splitlines()]
+            self.assertEqual(len(messages), count)
+            for msg in messages:
+                self.assertEqual(len(json.loads(msg["result"]["content"][0]["text"])["available_models"]), 1)
+        self.vendor.write_text(self.vendor.read_text().replace('"answer"', '"文".repeat(50000)'))
+        for name, tool in [("codex","codex_run"), ("coding","coding_agent_run")]:
+            args = dict(self.input, provider="glm")
+            self.assertGreater(len(self.invoke(name,"run",args)["final_message"].encode()), 65536)
+            output = self.bridge(name, data=rpc(1,tool,args))
+            payload=json.loads(output.stdout)["result"]["content"][0]["text"]
+            self.assertGreater(len(json.loads(payload)["final_message"].encode()), 65536)
+
+    def test_optional_stdin_and_limited_dispatch(self):
+        hook=self.home/"deny.cjs"
+        hook.write_text("global.fetch=async()=>({ok:false,status:429,text:async()=>''});")
+        env=dict(NODE_OPTIONS="--require="+str(hook))
+        def status(data):
+            return self.bridge("coding","status","--json",data=data,**env)
+        self.assertNotEqual(status("{invalid").returncode,0)
+        self.assertNotEqual(self.bridge("coding","status","--brief",data="{invalid").returncode,0)
+        self.assertNotEqual(self.bridge("coding","status","--args").returncode,0)
+        self.assertEqual(json.loads(status('{"verify_new":false}').stdout)["providers"]["glm"]["state"],"CONFIGURED")
+        self.assertEqual(json.loads(status('{"force_verify":true}').stdout)["providers"]["glm"]["state"],"LIMITED")
+        result=self.invoke("coding","run",dict(self.input,provider="glm"))
+        self.assertIn("LIMITED",result["error"])
+        hook.write_text("global.fetch=async()=>({ok:false,status:401,text:async()=>''});")
+        self.assertEqual(json.loads(status('{"force_verify":true}').stdout)["providers"]["glm"]["state"],"BLOCKED")
+        self.assertIn("BLOCKED",self.invoke("coding","run",dict(self.input,provider="glm"))["error"])
+        self.assertIn("DISABLED",self.invoke("coding","run",dict(self.input,provider="claude-oauth"))["error"])
+        self.assertFalse(self.bridge("coding","doctor").returncode)
+
+    def test_oauth_cache_and_implicit_defaults(self):
+        config=Path(self.env["CODING_BRIDGE_ENV"])
+        config.write_text(config.read_text().replace("CLAUDE_OAUTH_ENABLED=false","CLAUDE_OAUTH_ENABLED=true"))
+        self.vendor.write_text(self.vendor.read_text().replace("if (args[0]==='--version')",
+            """if(args[0]==='auth') console.log('{"loggedIn":true}');
+else if (args[0]==='--version')"""))
+        self.invoke("coding","status",dict(verify_new=False))
+        args=dict(self.input,provider="claude-oauth")
+        self.assertTrue(self.invoke("coding","run",args)["ok"])
+        reply=dict(args,session_id="session-1")
+        self.assertTrue(self.invoke("coding","reply",reply)["ok"])
+        self.assertEqual(self.log.read_text().count('"auth"'),1)
+        config.write_text(config.read_text()+"CLAUDE_OAUTH_MODEL=changed\n")
+        self.assertIn("MISMATCH",self.invoke("coding","reply",reply)["error"])
+        self.assertTrue(self.invoke("codex","run",self.input)["ok"])
+        (self.home/".codex").mkdir(exist_ok=True)
+        (self.home/".codex/config.toml").write_text('model = "changed"\n')
+        self.assertIn("MISMATCH",self.invoke("codex","reply",dict(self.input,thread_id="thread-1"))["error"])
+
+    def test_standard_default_and_read_only_dry_review(self):
+        self.vendor.write_text(self.vendor.read_text().replace(',{id:"standard"}',''))
+        for speed in ["fast","standard"]:
+            for prompt in ("","inspect"):
+                result=self.bridge("codex","review","--dry-run",data=json.dumps(
+                    dict(self.input,target="uncommitted",prompt=prompt,speed=speed)))
+                argv=json.loads(result.stdout)["args"]
+                self.assertIn("read-only",argv)
+                self.assertIn("m",argv)
+                self.assertEqual('service_tier="priority"' in argv,speed=="fast")
+        self.assertNotIn('"exec"',self.log.read_text())
+        self.assertIn("UNSUPPORTED",self.invoke("codex","review",dict(self.input,output_schema="no"))["error"])
+
+    def test_large_review_partition(self):
+        patch="".join("diff --git a/f%d b/f%d\n+%s\n"%(i,i,"x"*7600) for i in range(85))
+        git=self.home/"git"
+        (self.home/"patch").write_text(patch)
+        git.write_text('#!/bin/sh\ncat "$HOME/patch"\n')
+        git.chmod(0o755)
+        result=self.invoke("coding","review",dict(self.input,provider="glm",target="range",
+            base_sha="a"*40,head_sha="b"*40,expected_diff_sha256=hashlib.sha256(patch.encode()).hexdigest()))
+        self.assertTrue(result["complete"],result)
+        self.assertEqual(result["bytes_examined"],len(patch))
+        self.assertEqual(sum(p["files"] for p in result["reviews"]),85)
+        self.assertGreater(len(result["reviews"]),1)
+
+    def test_manual_upgrade_validation_migration_and_refresh(self):
+        bin_dir=self.home/".local/bin"
+        bin_dir.mkdir(parents=True)
+        entry=self.home/"manual.mjs"
+        entry.write_text("console.log('original');")
+        link=bin_dir/"all-in-1-swarm-evolve"
+        link.symlink_to(entry)
+        creds=self.home/".config/coding-bridge.env"
+        creds.parent.mkdir()
+        creds.write_text("GLM_API_KEY=preserve\n")
+        legacy=self.home/".local/share/all-in-1-swarm"
+        project="a"*64
+        original=legacy/"evolve"/project/"run"
+        original.mkdir(parents=True)
+        (original/"data").write_text("retained")
+        work=legacy/"evolve.workspaces"/project/"run"
+        work.mkdir(parents=True)
+        (work/"edit").write_text("in flight")
+        base=self.home/"xdg/all-in-1-swarm"
+        env=dict(self.env,XDG_DATA_HOME=str(base.parent))
+        def install():
+            return subprocess.run(["bash",str(ROOT/"install.sh")],env=env,capture_output=True,text=True)
+        agy=self.home/"agy"
+        agy.write_text("#!/bin/sh\nexit 1\n")
+        agy.chmod(0o755)
+        self.assertNotEqual(install().returncode,0)
+        self.assertTrue(link.is_symlink())
+        agy.write_text("#!/bin/sh\nexit 0\n")
+        self.assertEqual(install().returncode,0)
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(entry.read_text(),"console.log('original');")
+        self.assertEqual(creds.read_text(),"GLM_API_KEY=preserve\n")
+        migrated=base/"state/evolve"/project/"run"
+        self.assertEqual((migrated/"data").read_text(),"retained")
+        script='import {Store} from "./evolve-engine/lib/store.mjs"; console.log(new Store(process.argv[1]).workerDirectory())'
+        got=subprocess.check_output(["node","--input-type=module","-e",script,str(migrated)],cwd=ROOT,text=True)
+        self.assertEqual(Path(got.strip()),work.resolve())
+        admin=bin_dir/"all-in-1-swarm"
+        subprocess.run([admin,"--help"],env=env,capture_output=True,check=True)
+        link.write_text("broken")
+        self.assertNotEqual(subprocess.run([admin,"doctor"],env=env,capture_output=True).returncode,0)
+        moved=self.home/"new-bin/codex"
+        moved.parent.mkdir()
+        moved.write_bytes(self.vendor.read_bytes())
+        moved.chmod(0o755)
+        env["PATH"]=str(moved.parent)+os.pathsep+env["PATH"]
+        subprocess.run([admin,"refresh-binaries"],env=env,capture_output=True,check=True)
+        self.assertIn(str(moved),(bin_dir/"codex-bridge").read_text())
+        config=json.loads((self.home/".gemini/config/plugins/codex-bridge/mcp_config.json").read_text())
+        self.assertEqual(config["mcpServers"]["codex"]["env"]["CODEX_BIN"],str(moved))
+        subprocess.run([admin,"doctor"],env=env,capture_output=True,check=True)
+        subprocess.run([link,"doctor"],env=env,capture_output=True,check=True)
+
+    def test_documented_review_isolation_and_upgrade(self):
+        for name in ("README.md", "README.zh-CN.md", "plugins/coding-bridge/README.md"):
+            text=(ROOT/name).read_text()
+            self.assertIn("ANTHROPIC_AUTH_TOKEN",text)
+            self.assertIn("80,000",text)
+            self.assertRegex(text,r"12[- ](?:hour|小时)")
+            self.assertRegex(text,r"20 (?:seconds|秒)")
+            self.assertNotIn("untracked file contents are not included",text)
+            if name.startswith("README"):
+                self.assertNotIn("cp coding-bridge.env.example",text)
+                self.assertIn("all-in-1-swarm-evolve,all-in-1-swarm}",text)
+                self.assertIn("all-in-1-swarm.cmd",text)
+                self.assertIn("billingPool",text)
+        worker=(ROOT/"skills/all-in-1-swarm-evolve/references/worker-briefs.md").read_text()
+        for needle in ("unsigned","codex-bridge run","coding-bridge run","predictedGain","signDispatch"):
+            self.assertIn(needle,worker)

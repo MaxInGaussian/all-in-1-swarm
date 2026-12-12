@@ -5,11 +5,11 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { fixture,proposer,veto } from "./fixtures.mjs";
+import { fixture,proposer,reviewer,veto } from "./fixtures.mjs";
 import { hash,parseJSON,executionKey } from "../lib/canonical.mjs";
 import { parseConfig } from "../lib/scope.mjs";
 import { editScript,edits } from "../lib/diff.mjs";
-import { init,selectBatch,submit,runLog,openRun,resume } from "../lib/machine.mjs";
+import { init,selectBatch,submit,runLog,openRun,resume,retryEval } from "../lib/machine.mjs";
 import { checkLedger } from "../lib/accounting.mjs";
 import { formatCoordDelta,shortCandidateTag } from "../lib/logger.mjs";
 import { sequential,criticalWins,tauB,promote } from "../lib/fidelity.mjs";
@@ -111,7 +111,14 @@ test("immutable labels, committed tails, signed critique, excluded principals an
   const revision=submit(f.store,{...f.request(),ticket:b.ticket.id,critique,
     dispatchReceipt:f.signed(result.operation,result.critic,{critique})});
   f.edit(revision,"score 71\n");
-  result=f.submit(revision);
+  f.setEvalFailure({purpose:"validation",remaining:1});
+  const failed=f.submit(revision);
+  assert.equal(failed.status,"INCOMPLETE");
+  const critic=result.critic.principal;
+  resume(f.store,{...f.request(),preflight:{...f.preflight,
+    reviewers:[reviewer("candidate",0,false,critic),...f.preflight.reviewers]}});
+  result=retryEval(f.store,{...f.request(),ticket:failed.ticket});
+  assert.ok(!f.store.state().tickets[failed.ticket].panel.includes(critic));
   assert.equal(result.status,"VERIFYING");
   assert.equal(shortCandidateTag(f.store.state(),result.artifact),"C2");
   assert.equal(a.workerBrief.split("\n").length,8);
@@ -149,7 +156,7 @@ test("two stale operations reconcile from statuses even with singular pointer dr
 });
 
 test("independent CLI evaluators execute concurrently and settle against the newest revision",async t=>{
-  const f=fixture(t,{version:3,profile:{slots:2}});
+  const f=fixture(t,{version:3,tier:"noisy-statistical",profile:{slots:2}});
   const {selected}=selectBatch(f.store,f.request());
   const cli=fileURLToPath(new URL("../bin/all-in-1-swarm-evolve.mjs",import.meta.url));
   const done=selected.map((s,i)=>{
@@ -172,12 +179,16 @@ test("independent CLI evaluators execute concurrently and settle against the new
   const state=f.store.state();
   checkLedger(f.store.config(),state);
   assert.equal(state.operations.length,2);
+  const baseline=state.history[state.archive.baseline];
+  assert.deepEqual(baseline.samples,Array(5).fill(200000));
+  assert.equal(baseline.bounds.n,5);
+  f.store.verifyState(f.store.config(),state);
   assert.equal(Object.keys(state.leases).length,0);
 });
 
 test("disjoint specialists reach deterministic union before integration and verified attribution",t=>{
   const arms=[proposer(),proposer("combine","integrator")];
-  const f=fixture(t,{version:3,arms,profile:{slots:2,rolePriors:{
+  const f=fixture(t,{version:3,arms,reflectionOffset:5,profile:{slots:2,rolePriors:{
     reflective_diff:1000,structural_rewrite:0,pareto_explore:0,combine:300000,research:0}}});
   const [left,right]=selectBatch(f.store,f.request()).selected;
   f.edit(left,"score 50\n");
@@ -198,10 +209,26 @@ test("disjoint specialists reach deterministic union before integration and veri
   assert.equal(joint.cross.score,500000);
   assert.match(fs.readFileSync(joint.workspaceSeed+"/beta.txt","utf8"),/80/);
   f.edit(joint,"score 60\n");
-  const result=admit(joint);
+  assert.equal(joint.cross.basis,"validation");
+  f.setEvalFailure({purpose:"validation",remaining:1});
+  const failed=f.submit(joint);
+  assert.equal(failed.status,"INCOMPLETE");
+  assert.equal(f.store.state().archive.pairStates[joint.ticket.pairKey],"ELIGIBLE");
+  const excluded=reviewer("openai",0,false,arms[0].principal);
+  resume(f.store,{...f.request(),preflight:{...f.preflight,reviewers:[excluded,...f.preflight.reviewers]}});
+  let result=retryEval(f.store,{...f.request(),ticket:failed.ticket});
+  assert.ok(!result.panel.includes(excluded.principal));
+  assert.equal(f.store.state().archive.pairStates[joint.ticket.pairKey],"RESERVED");
+  while(result.status==="VERIFYING") result=f.vote(f.verify(result),"PASS");
+  assert.equal(result.status,"ADMITTED");
   const state=f.store.state();
   const ticket=state.tickets[result.ticket];
   assert.equal(ticket.credit.integration,100000);
+  for(const [i,id] of ticket.parents.entries()) {
+    const source=state.dispatches.find(d=>d.ticket===state.history[id].ticket);
+    assert.equal(source.attributions[0].phi,i===0 ? ticket.credit.phiA : ticket.credit.phiB);
+  }
+  f.store.verifyState(f.store.config(),state);
   assert.equal(state.archive.pairStates[ticket.pairKey],"EVALUATED");
   assert.ok(state.archive.releaseCandidates.includes(result.artifact));
 });

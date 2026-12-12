@@ -1,5 +1,5 @@
 import { sequential,promote } from "./fidelity.mjs";
-import { behaviorCell,bounds,replacement } from "./descriptors.mjs";
+import { behaviorCell,qdBounds,replacement } from "./descriptors.mjs";
 import { gradients,retrieve } from "./evidence.mjs";
 import { validateInputs } from "./contract.mjs";
 import fs from "node:fs";
@@ -206,7 +206,7 @@ function runProcess(store, config, inputs, runner, invocation) {
       fs.mkdirSync(cwd, { mode: 0o700 });
       const entries = store.snapshot(snapshot);
       materialize(cwd, entries, digest => store.blob(digest));
-      requireThat(capture(cwd, entries.map(([file]) => file), { strict: true }).hash === snapshot &&
+      requireThat(capture(cwd, entries.map(([file]) => file), { strict: true, version:config.version }).hash === snapshot &&
         artifactHash(config.baseline, snapshot) === artifact, "RECONSTRUCTION_MISMATCH", undefined, 3);
       return cwd;
     });
@@ -268,6 +268,7 @@ export function evaluationContext(store, config, inputs, tx, ticket = null) {
   const privateCache = new Map();
   return {
     config, inputs, store,
+    ordinal: id => config.version === 3 ? tx.state.tickets[id].ordinal : id,
     invoke(candidates, { purpose, split, cases, seed, block = null, panel = false, runner = evaluation.runner,
       slot = "", fresh = false }) {
       const isPrivate = purpose === "hidden";
@@ -393,7 +394,7 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
     const block = `block-${index}`;
     const seed = paired ? hash("trial-seed", [(config.experimentKey ?? config.seed), purpose, ticket, block]) :
       hash("public-seed", [(config.experimentKey ?? config.seed), purpose]);
-    const reversed = paired && (parseInt(hash("trial-order", [(config.experimentKey ?? config.seed), ticket, block]).at(-1), 16) & 1) === 1;
+    const reversed = paired && (parseInt(hash("trial-order", config.version===3 ? [config.experimentKey,purpose,ticket,block] : [config.seed,ticket,block]).at(-1), 16) & 1) === 1;
     const plan = options(ctx, purpose, split, split.cases, seed, { block, fresh: paired, ...(slot ? { slot } : {}) });
     const outcome = trial(ctx, candidate, control, plan, reversed, receipts);
     if (outcome.error) {
@@ -447,6 +448,20 @@ function confirm(ctx, candidate, control, { ticket, purpose, split, endpoint, pa
     asi: observations.flatMap(item => item.asi) };
 }
 
+// One fixed public validation block shared by O, A, B, U and M. For
+// deterministic contracts this is exactly the normal validation score.
+export function attributionBlock(ctx, candidate) {
+  const e=ctx.config.evaluation;
+  const receipts=[];
+  const plan=options(ctx,"validation",e.validation,e.validation.cases,
+    hash("public-seed",[ctx.config.experimentKey,"validation"]),{block:"block-0",fresh:true,slot:"attribution"});
+  const out=trial(ctx,candidate,null,plan,false,receipts);
+  if (out.error) return {error:out.error,receipts};
+  const row=out.candidate;
+  return {score:row.vector[combinedId(ctx.config)],correct:floorsPass(row,ctx.config),
+    checks:row.checks, failures:row.asi, receipts};
+}
+
 export function evaluateBaseline(ctx, candidate, onProgress = null) {
   const { config } = ctx;
   const e = config.evaluation;
@@ -466,7 +481,7 @@ export function evaluateBaseline(ctx, candidate, onProgress = null) {
     split: e.validation, endpoint: combinedId(config), paired: false });
   onProgress?.("baseline_validation_done", { decision: full.decision, scalar: full.scalar, vector: full.vector, cases: e.validation.cases });
   return resultFor(ctx, candidate, { ...full, ...(config.version===3 ? {instances:instances ?? {},
-    ...(statistical(e)?{bounds:bounds(full.samples)}:{})}:{}),anchor: anchorVector(early.results[0], e.anchors, e.coords),
+    ...(statistical(e) && full.samples?.length ? {bounds:qdBounds(full.samples,config)} : {})}:{}),anchor: anchorVector(early.results[0], e.anchors, e.coords),
     receipts: [receipt, ...full.receipts] });
 }
 
@@ -543,24 +558,34 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
   } else if (!improved && !small && ticket.ordinal % 4 !== 0) return fail("MINIBATCH_NO_GAIN", fields);
   onProgress?.("validation_start", { cases: e.validation.cases, minibatch: stages.minibatch });
   const paired = statistical(e);
+  // Freeze the estimand before screening. The arm target steers proposals only.
+  const endpoint = config.version===3 && paired ? config.release.endpoint : ticket.target;
   const { asi: fullASI, instances: fullInstances, ...full } = confirm(ctx, candidate, paired ? control : e.rubric ? parent : null, {
-    ticket: ticket.id, purpose: "validation", split: e.validation, endpoint: ticket.target, paired, slot: retrySlot,
+    ticket: config.version===3 ? ticket.ordinal : ticket.id, purpose: "validation", split: e.validation, endpoint, paired, slot: retrySlot,
   });
   if(config.version===3) {
+    if (ticket.cross?.union && full.decision==="PASS" && e.tier!=="deterministic") {
+      const measured=attributionBlock(ctx,candidate);
+      full.receipts.push(...measured.receipts);
+      if(measured.error) full.decision=measured.error;
+      else full.attributionScore=measured.score;
+    }
     full.instances=fullInstances ?? {};
     full.gradients=retrieve([...diagnostics,...(full.gradients ?? [])]);
     full.fidelity=fidelity;
     if(paired && full.decision==="PASS") {
-      full.bounds=bounds(full.samples);
+      full.bounds=qdBounds(full.samples,config);
+      full.pairedGain=full.effect;
       const archive=ctx.archive;
       const base=ctx.history[archive.baseline];
       const key=behaviorCell({...candidate,...full},base,config);
       const incumbent=ctx.history[archive.behavioralArchive[key]?.winner ?? archive.front[0]];
       if(incumbent?.bounds && (archive.behavioralArchive[key] || full.scalar>=incumbent.scalar)) {
-        const other=[...(ctx.store.readReceipt(incumbent.eval).samples ?? [incumbent.scalar])];
-        for(let i=0;i<config.profile.resamples && replacement(full.bounds,bounds(other))==="resample";i++) {
+        const other=[...incumbent.samples];
+        const extraSamples=[];
+        for(let i=0;i<config.profile.resamples && replacement(full.bounds,qdBounds(other,config))==="resample";i++) {
           const block="qd-"+i;
-          const plan=options(ctx,"validation",e.validation,e.validation.cases,hash("qd",[config.experimentKey,ticket.ordinal,i]),{block,fresh:true});
+          const plan=options(ctx,"validation",e.validation,e.validation.cases,hash("qd",[config.experimentKey,ticket.ordinal,retrySlot,i]),{block,fresh:true});
           const extra=trial(ctx,candidate,incumbent,plan,i%2===1,full.receipts);
           if(extra.error || !floorsPass(extra.candidate,config) || !extra.control.correct) {
             full.decision=extra.error ?? "PUBLIC_INVARIANT_FAILED";
@@ -568,8 +593,9 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
           }
           full.samples.push(extra.candidate.vector[config.release.endpoint]);
           other.push(extra.control.vector[config.release.endpoint]);
-          full.bounds=bounds(full.samples);
-          full.resampled={artifact:incumbent.artifact,bounds:bounds(other)};
+          extraSamples.push(other.at(-1));
+          full.bounds=qdBounds(full.samples,config);
+          full.resampled={artifact:incumbent.artifact,samples:extraSamples};
         }
       }
     }
@@ -583,7 +609,7 @@ export function evaluateCandidate(ctx, candidate, parent, control, ticket, novel
     effect: full.effect ?? null,
   };
   onProgress?.("validation_done", { decision: full.decision, stages });
-  return { evaluation: resultFor(ctx, candidate, { ...full, anchor: anchorScores, endpoint: ticket.target,
+  return { evaluation: resultFor(ctx, candidate, { ...full, anchor: anchorScores, endpoint,
     control: (paired ? control : e.rubric ? parent : null)?.artifact ?? null, receipts: [...receipts, ...full.receipts] }),
   asi: [...asi, ...fullASI], stages };
 }
@@ -592,7 +618,7 @@ export function evaluateRelease(ctx, candidate, baseline) {
   validateInputs(ctx.config,ctx.inputs);
   validateRunners(ctx.config.repo,ctx.config,ctx.inputs);
   const { config } = ctx;
-  const { asi, instances, ...full } = confirm(ctx, candidate, baseline, { ticket: candidate.ticket, purpose: "hidden",
+  const { asi, instances, ...full } = confirm(ctx, candidate, baseline, { ticket: ctx.ordinal(candidate.ticket), purpose: "hidden",
     split: ctx.inputs.hidden.split, endpoint: config.release.endpoint, paired: statistical(config.evaluation),
     releaseFloors: config.release.floors });
   return resultFor(ctx, candidate, { ...full, endpoint: config.release.endpoint, control: baseline.artifact });
@@ -655,7 +681,7 @@ export function verifyEvaluation(ctx, candidate, bundle, planEpoch, seat) {
   const e = config.evaluation;
   const deterministic = e.tier === "deterministic";
   const seed = deterministic ? hash("public-seed", [(config.experimentKey ?? config.seed), "validation"]) :
-    hash("replay-seed", [(config.experimentKey ?? config.seed), candidate.ticket, planEpoch, seat]);
+    hash("replay-seed", [(config.experimentKey ?? config.seed), ctx.ordinal(candidate.ticket), planEpoch, seat]);
   const execution = ctx.invoke([candidate], options(ctx, "replay", e.validation, e.validation.cases, seed, {
     runner: e.verifierRunner, block: deterministic ? "block-0" : `replay-${seat}`, fresh: true,
   }));

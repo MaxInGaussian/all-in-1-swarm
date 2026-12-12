@@ -167,15 +167,25 @@ export function admissionRoute(archive, history, config, candidate, parent) {
   return classifyAdmissionRoute(archive, history, config, candidate, parent) !== "none";
 }
 
-export function endpointIncumbent(archive,history,config) {
-  return selectIncumbent(archive,history,config) ?? history[archive.baseline];
+export function endpointIncumbent(archive, history, config) {
+  if (config.version >= 3) return selectIncumbent(archive,history,config) ?? history[archive.baseline];
+  const endpoint = config.release?.endpoint ?? combinedId(config);
+  const scalarId = combinedId(config);
+  const ids = archive.front.length ? archive.front : [archive.baseline];
+  const candidates = ids.map(id => history[id]).filter(item => isAdmittable(item, config));
+  if (!candidates.length) return history[archive.baseline];
+  const scalarFloor = endpoint === scalarId ? 0 : (config.release?.floors?.[scalarId] ?? 0);
+  const eligible = candidates.filter(item => item.scalar >= scalarFloor);
+  const pool = eligible.length ? eligible : candidates;
+  return [...pool].sort((a, b) =>
+    (b.vector[endpoint] - a.vector[endpoint]) || eliteOrder(a, b))[0];
 }
 
 export function paretoTarget(archive, history, config, parent) {
   const coords = config.evaluation.coords;
   const maxAdmitted = id => Math.max(...archive.admitted.map(key => history[key].vector[id]));
   const gap = id => maxAdmitted(id) - parent.vector[id];
-  if (config.version !== 2) {
+  if (!(config.version >= 2)) {
     return [...coords].sort((a, b) => gap(b.id) - gap(a.id) || compare(a.id, b.id))[0].id;
   }
   const positive = coords.filter(coord => gap(coord.id) > 0);
@@ -308,11 +318,41 @@ export function projected(candidate, config) {
   return Object.entries(weights).reduce((sum, [key, weight]) => sum + mul(weight, fromQ(candidate.vector[key])), 0n);
 }
 
-export const progress = measureProgress;
+export function progress(archive, history, config) {
+  if (config.version >= 3) return measureProgress(archive,history,config);
+  const points = archive.admitted.map(id => history[id]).map(candidate =>
+    ({ score: candidate.scalar, quality: projected(candidate, config) }));
+  points.sort((a, b) => b.score - a.score || (a.quality > b.quality ? -1 : a.quality < b.quality ? 1 : 0));
+  let highest = -1n;
+  const skyline = points.filter(point => {
+    if (point.quality <= highest) return false;
+    highest = point.quality;
+    return true;
+  });
+  let previous = 0;
+  let sum = 0n;
+  for (const point of skyline.reverse()) {
+    sum += mul(fromQ(point.score - previous), point.quality);
+    previous = point.score;
+  }
+  return { best: points[0].score, hv: toQ(sum) };
+}
 
-export function finalist(archive,history,config) {
-  const x = selectIncumbent(archive,history,config);
-  return x && utility(x,config) > utility(history[archive.baseline],config) ? x : null;
+export function finalist(archive, history, config) {
+  if (config.version >= 3) {
+    const x = selectIncumbent(archive,history,config);
+    const base = history[archive.baseline];
+    return x && x !== base && (x.pairedGain != null ? x.pairedGain > 0 : utility(x,config) > utility(base,config)) ? x : null;
+  }
+  const baseline = history[archive.baseline];
+  const endpoint = config.release.endpoint;
+  const scalarId = combinedId(config);
+  return archive.admitted.filter(id => id !== baseline.artifact).map(id => history[id])
+    .filter(candidate => candidate.vector[endpoint] > baseline.vector[endpoint] &&
+      (endpoint === scalarId || candidate.scalar >= (config.release.floors[scalarId] ?? 0)))
+    .sort((a, b) => b.vector[endpoint] - a.vector[endpoint] ||
+      (projected(a, config) > projected(b, config) ? -1 : projected(a, config) < projected(b, config) ? 1 : 0) ||
+      a.changedBytes - b.changedBytes || compare(a.artifact, b.artifact))[0] ?? null;
 }
 
 export function envelope(parents, baseline, coords) {

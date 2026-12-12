@@ -59,7 +59,7 @@ export function recoverLeases(tx,exited) {
     if (!exited(lease.owner)) continue;
     recovered=true;
     const ticket=s.tickets[id];
-    tx.charge(lease.need);
+    tx.directCharge(lease.need);
     if (ticket) {
       tx.release(ticket.reservation);
       Object.assign(ticket,{reservation:zeroBudget(),status:"INCOMPLETE",reason:"INTERRUPTED_OPERATION"});

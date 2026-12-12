@@ -84,6 +84,20 @@ export function resolveCodexBin() {
   return findExecutableInDirs(["codex"], dirs) || "codex";
 }
 
+const names = list => Array.isArray(list) ? list.map(x=>typeof x==="string" ? x : x?.effort ?? x?.id)
+  .filter(x=>typeof x==="string" && x.length<=80) : [];
+
+export function visibleModels(models) {
+  return models.filter(m=>typeof m?.slug==="string" && m.slug && !m.hidden &&
+    [undefined,null,"list","visible","show"].includes(m.visibility)).map(m=>({
+    slug:m.slug, display_name:typeof m.display_name==="string" ? m.display_name.slice(0,128) : m.slug,
+    default_reasoning_level:typeof m.default_reasoning_level==="string" ? m.default_reasoning_level : null,
+    supported_reasoning_efforts:names(m.supported_reasoning_levels ?? m.supported_reasoning_efforts),
+    additional_speed_tiers:names(m.additional_speed_tiers), service_tiers:names(m.service_tiers),
+    is_default:m.is_default===true,
+  }));
+}
+
 export function readCachedCodexModels() {
   const codexHome = process.env.CODEX_HOME || join(homedir(), ".codex");
   const cachePath = join(codexHome, "models_cache.json");
@@ -91,16 +105,7 @@ export function readCachedCodexModels() {
   try {
     const raw = JSON.parse(readFileSync(cachePath, "utf8"));
     const models = Array.isArray(raw?.models) ? raw.models : [];
-    return models
-      .filter((m) => m && m.visibility !== "hide" && m.slug)
-      .map((m) => ({
-        slug: m.slug, additional_speed_tiers:m.additional_speed_tiers ?? [], service_tiers:m.service_tiers ?? [],
-        display_name: m.display_name || m.slug,
-        default_reasoning_level: m.default_reasoning_level || null,
-        supported_reasoning_efforts: Array.isArray(m.supported_reasoning_levels)
-          ? m.supported_reasoning_levels.map((r) => r.effort).filter(Boolean)
-          : [],
-      }));
+    return visibleModels(models);
   } catch {
     return [];
   }
@@ -112,8 +117,7 @@ export async function catalog() {
   try {
     if (res.exitCode !== 0) throw new Error();
     const data = JSON.parse(res.stdout);
-    return (data.models ?? data).map(m => ({...m, supported_reasoning_efforts:
-      (m.supported_reasoning_levels ?? m.supported_reasoning_efforts ?? []).map(x => x.effort ?? x)}));
+    return visibleModels(data.models ?? data);
   } catch { return readCachedCodexModels(); }
 }
 

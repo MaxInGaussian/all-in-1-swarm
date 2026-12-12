@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PROBE_TIMEOUT_SEC, runProcess } from "./process.mjs";
@@ -40,6 +40,11 @@ export async function pingEndpoint(baseUrl) {
   }
 }
 
+function dispatchFingerprint(cfg,bin) {
+  const stat=bin && statSync(bin,{throwIfNoEntry:false});
+  return configFingerprint({...cfg,cliVersion:[bin,stat?.mtimeMs,stat?.size]});
+}
+
 export async function handleBridgeStatus(input) {
   const claudeBin = resolveClaudeBin();
   const grokBin = resolveGrokBin();
@@ -70,6 +75,7 @@ export async function handleBridgeStatus(input) {
     if (!enabled || version.exitCode !== 0) return [version,{logged_in:false},[]];
     const fp = configFingerprint({...cfg,cliVersion:[bin,version.stdout,version.stderr]});
     const status = await cached(slug,fp,()=>auth(bin),45000,x=>x.logged_in);
+    cache[slug].dispatch=dispatchFingerprint(cfg,bin);
     const models = list && status.logged_in ? await cached(slug+"-models",fp,()=>list(bin),1800000,x=>x.length) : [];
     return [version,status,models];
   }
@@ -177,7 +183,7 @@ export async function handleBridgeStatus(input) {
         } else if (verifyNew || forceVerify) {
           const probe = await probeAnthropicEndpoint(cfg);
           anthropicCheck = { ...probe, cached: false };
-          cache[cfg.provider] = {fingerprint:fp,result:probe,expires:Date.now()+(probe.ok ? 43200000 : 20000)};
+          cache[cfg.provider] = {fingerprint:fp,result:probe,dispatch:dispatchFingerprint(cfg,claudeBin),expires:Date.now()+(probe.ok ? 43200000 : 20000)};
           cacheDirty = true;
         } else {
           anthropicCheck = {
@@ -263,33 +269,24 @@ export async function handleBridgeStatus(input) {
 
 export async function assertProviderReady(cfg) {
   if (cfg.disabledByConfig) throw new Error("PROVIDER_DISABLED");
-  if (cfg.authMode === "oauth") {
-    if (cfg.disabledByConfig) {
-      throw new Error(
-        `Provider "${cfg.provider}" is disabled via ${cfg.envPrefix}_ENABLED=false in ${cfg.envFile}.`
-      );
-    }
-    if (cfg.provider === "grok-oauth") {
-      const status = await checkGrokOAuthStatus(resolveGrokBin());
-      if (!status.logged_in) throw new Error(`Grok OAuth ${status.status}. ${status.instructions}${status.error ? ` ${status.error}` : ""}`);
-      return;
-    }
-    if (cfg.provider === "cursor-oauth") {
-      const status = await checkCursorOAuthStatus(resolveCursorBin());
-      if (!status.logged_in) throw new Error(`Cursor OAuth ${status.status}. ${status.instructions}${status.error ? ` ${status.error}` : ""}`);
-      return;
-    }
-    if (cfg.provider === "devin-oauth") {
-      const status = await checkDevinOAuthStatus(resolveDevinBin());
-      if (!status.logged_in) throw new Error(`Devin OAuth ${status.status}. ${status.instructions}${status.error ? ` ${status.error}` : ""}`);
-      return;
-    }
-    const status = await checkClaudeOAuthStatus(resolveClaudeBin());
-    if (!status.logged_in) {
-      throw new Error(
-        `Claude Code is not signed in via OAuth. Run \`claude login\` first, or use \`provider: "anthropic"\` with an API key.`
-      );
-    }
+  const [bin,auth] = ({
+    "grok-oauth":[resolveGrokBin,checkGrokOAuthStatus],
+    "cursor-oauth":[resolveCursorBin,checkCursorOAuthStatus],
+    "devin-oauth":[resolveDevinBin,checkDevinOAuthStatus],
+  })[cfg.provider] ?? [resolveClaudeBin,checkClaudeOAuthStatus];
+  const path=bin(), dispatch=dispatchFingerprint(cfg,path);
+  const cache=readProbeCache(), entry=cache[cfg.provider];
+  if (entry?.dispatch===dispatch && entry.expires>Date.now()) {
+    const result=entry.result;
+    if(result.http_status===429) throw Error("PROVIDER_LIMITED");
+    if(!(cfg.authMode==="oauth" ? result.logged_in : result.ok)) throw Error("PROVIDER_BLOCKED");
+    return;
+  }
+  if(cfg.authMode==="oauth") {
+    const result=await auth(path);
+    cache[cfg.provider]={dispatch,result,expires:Date.now()+(result.logged_in?45000:20000)};
+    writeProbeCache(cache);
+    if(!result.logged_in) throw Error("PROVIDER_BLOCKED "+(result.status ?? "not logged in"));
     return;
   }
 

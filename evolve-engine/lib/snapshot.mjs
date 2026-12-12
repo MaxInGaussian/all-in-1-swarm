@@ -42,7 +42,8 @@ export function inventoryPaths(values) {
   return paths;
 }
 
-export const modeOf = stat => stat.mode & 0o777;
+export const modeOf = (stat, version = 2) => version >= 3 ? stat.mode & 0o777 :
+  stat.mode & 0o111 ? 0o755 : 0o644;
 export const snapshotHash = entries => hash("snapshot", entries);
 export const artifactHash = (baseline, result) => hash("artifact", [baseline, result]);
 
@@ -62,7 +63,7 @@ export function walk(root) {
   return inventoryPaths(found);
 }
 
-export function capture(root, inventory, { optional = [], strict = false } = {}) {
+export function capture(root, inventory, { optional = [], strict = false, version = 2 } = {}) {
   const absolute = fs.realpathSync(root);
   requireThat(fs.statSync(absolute).isDirectory(), "INVALID_DIRECTORY", root);
   const files = inventoryPaths(inventory);
@@ -87,7 +88,7 @@ export function capture(root, inventory, { optional = [], strict = false } = {})
       requireThat(before.isFile() && before.size === BigInt(bytes.length) &&
         before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs, "SNAPSHOT_DRIFT", file, 3);
       const digest = sha256(bytes);
-      entries.push([file, modeOf(stat), bytes.length, digest]);
+      entries.push([file, modeOf(stat,version), bytes.length, digest]);
       blobs.set(digest, bytes);
     } finally {
       fs.closeSync(fd);

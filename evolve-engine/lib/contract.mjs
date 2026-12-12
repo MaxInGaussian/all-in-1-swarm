@@ -253,7 +253,7 @@ export function validateConfig(config) {
   requireThat(hash("contract", body) === contractHash && config.repoHash === hash("repo", config.repo), "CONTRACT_DRIFT", undefined, 3);
   if (config.version===3) {
     requireThat(config.experimentKey===experimentKey(config),"EXPERIMENT_DRIFT");
-    requireThat(config.interview.every(i=>!i.halfPoints || i.evidence.some(x=>/^[\w./:-]{3,}$/.test(x) && /[.:/-]/.test(x))),"UNPINNED_EVIDENCE");
+    requireThat(config.interview.every(i=>!i.halfPoints || i.evidence.some(x=>isHash(x) || /^[\w./:-]{3,}$/.test(x) && /[.:/-]/.test(x))),"UNPINNED_EVIDENCE");
     requireThat([config.evaluation.alphaPublic,config.evaluation.alphaHidden].every(a=>a>0 && a<1000000),"INVALID_ALPHA");
     requireThat(config.mode==="optimize" ? config.profile.islands===1 :
       config.profile.islands>=2 && config.profile.islands<=4,"INVALID_ISLAND_COUNT");
@@ -394,12 +394,16 @@ export function publicCalls(config) {
   return 4+fullCalls(e)+(config.version===3 ? 1+(statistical(e)?2*config.profile.resamples:0) : 0);
 }
 
+export function eligibleProposer(config,arm,escape=false) {
+  return arm.role!=="research" && (config.mode!=="optimize" || escape || arm.role==="reflective_diff");
+}
+
 function checkFunding(c,ready) {
   const e=c.evaluation;
   const calls=(e.rubric ? 3 : 2)+publicCalls(c);
   const fixed=budgetAdd(c.limits.hiddenReserve,{evalCalls:calls,activeMs:product(calls,e.runner.timeoutMs)});
   const feasible=ready.arms.some(arm=>{
-    if (["combine","research"].includes(arm.role) || c.mode==="optimize" && arm.role!=="reflective_diff") return false;
+    if (arm.role==="combine" || !eligibleProposer(c,arm)) return false;
     const initial=budgetAdd(fixed,{dispatches:1,activeMs:arm.maxMs,money:arm.maxMoney});
     return selectPanel(ready.reviewers,arm,panel=>fits(budgetAdd(initial,panelBudget(panel,e.verifierRunner.timeoutMs)),c.limits)).panel.length>0;
   });

@@ -44,14 +44,40 @@ export async function collectReviewDiff(cwd, target, input, label = "Grok") {
     files_examined:offsets.filter((start,i) => (offsets[i+1] ?? diff.length) <= prefix.length &&
       !/^Binary files .* differ$/m.test(diff.slice(start,offsets[i+1]))).length,
     bytes_expected:bytes.length,bytes_examined:Buffer.byteLength(prefix),complete};
-  return {prefix,coverage};
+  const partitions=[];
+  if(!complete && offsets.length>1 && !/^Binary files .* differ$/m.test(diff)) {
+    let chunk="";
+    for (let i=0;i<offsets.length;i++) {
+      const part=diff.slice(i===0 ? 0 : offsets[i],offsets[i+1]);
+      if(Buffer.byteLength(part)>80000) return {prefix,coverage,partitions:[]};
+      if(Buffer.byteLength(chunk+part)>80000) { partitions.push(chunk); chunk=""; }
+      chunk+=part;
+    }
+    if(chunk) partitions.push(chunk);
+  }
+  return {prefix,coverage,partitions};
 }
 
 export async function handleAgentReview(input) {
   const target = input.target ?? "uncommitted";
   if (!["range","uncommitted","base","commit"].includes(target) ||
     (target === "base" && !input.base_branch) || (target === "commit" && !input.commit_sha)) throw new Error("INVALID_TARGET");
-  const {prefix,coverage} = await collectReviewDiff(validateCwd(input.cwd),target,input);
+  const {prefix,coverage,partitions} = await collectReviewDiff(validateCwd(input.cwd),target,input);
+  const instruction="Review only this Git evidence in read-only mode. Report severity, file and line.";
+  if (!coverage.complete && input.require_complete!==false && partitions.length && partitions.length<=16) {
+    const reviews=[];
+    for(const [index,part] of partitions.entries()) {
+      const prompt=[instruction,"Part "+(index+1)+" of "+partitions.length,input.prompt ?? "",part].join("\n");
+      const result=await handleAgentRun({...input,mode:"readonly",prompt,allow_web_search:false});
+      if(result.isError) return {isError:true,text:JSON.stringify({...coverage,ok:false,error:"INCOMPLETE_REVIEW",
+        failed_part:index+1,bytes_examined:partitions.slice(0,index).reduce((n,s)=>n+Buffer.byteLength(s),0),
+        files_examined:reviews.reduce((n,x)=>n+x.files,0),reviews})};
+      reviews.push({part:index+1,files:[...part.matchAll(/^diff --git /gm)].length,
+        sha256:createHash("sha256").update(part).digest("hex"),result:JSON.parse(result.text)});
+    }
+    return {isError:false,text:JSON.stringify({...coverage,ok:true,complete:true,bytes_examined:coverage.bytes_expected,
+      files_examined:coverage.files_expected,reviews})};
+  }
   if (!coverage.complete && input.require_complete !== false)
     return {isError:true,text:JSON.stringify({ok:false,error:"INCOMPLETE_REVIEW",...coverage})};
   const prompt = ["Independently review only the following Git evidence. Do not edit files. Report severity, file and line.",

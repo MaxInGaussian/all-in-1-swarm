@@ -818,7 +818,7 @@ export class StateStore {
     const key=this.evolveRunKey(runId,repo);
     const legacy=this.data.evolveRuns[runId];
     if (legacy?.runId===runId) {
-      if (!legacy.repo || this.evolveRunKey(runId,legacy.repo)===key) return runId;
+      if (legacy.repo && this.evolveRunKey(runId,legacy.repo)===key) return runId;
     }
     return key;
   }
@@ -831,7 +831,8 @@ export class StateStore {
   #evolveWatermarkKey(scopeKey, runId, repo = "") {
     const key=this.#runKey(runId,repo || this.#scopeRepo(scopeKey,runId));
     const old=scopeKey+":"+runId;
-    if(this.data.evolveWatermarks[old] && old!==scopeKey+":"+key && !this.data.evolveRuns[runId]) {
+    if(this.data.evolveWatermarks[old] && old!==scopeKey+":"+key &&
+        this.data.evolveWatermarks[old].runKey===key) {
       this.data.evolveWatermarks[scopeKey+":"+key] ??= this.data.evolveWatermarks[old];
       delete this.data.evolveWatermarks[old];
     }
@@ -1102,6 +1103,11 @@ export class StateStore {
       this.data.evolveRunsOverflowed = prevOverflowed;
       throw err;
     }
+  }
+
+  hasUnboundEvolveOwner(runId) {
+    const legacy=this.data.evolveRuns[runId];
+    return Boolean(legacy?.runId===runId && !legacy.repo && legacy.ownerScopeKey);
   }
 
   getEvolveRun(runId,repo="") {

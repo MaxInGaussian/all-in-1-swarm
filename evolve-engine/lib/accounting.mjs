@@ -1,4 +1,4 @@
-import { requireThat } from "./canonical.mjs";
+import { requireThat, record } from "./canonical.mjs";
 import { BUDGET_KEYS, budgetAdd, fits, zeroBudget } from "./contract.mjs";
 
 export function activeTicketIds(state) {
@@ -21,4 +21,30 @@ export function checkLedger(config, state) {
   const reserved = activeTicketIds(state).reduce((acc,id) => budgetAdd(acc,state.tickets[id].reservation), hidden);
   requireThat(BUDGET_KEYS.every(k => reserved[k] === state.reserved[k] && state.usage[k] >= 0)
     && fits(budgetAdd(reserved,state.usage), config.limits), "RESERVATION_DRIFT", undefined, 3);
+}
+
+export function spending(state) {
+  const byProvider=record(),byBillingPool=record();
+  function add(worker,charge) {
+    for(const [table,key] of [[byProvider,worker.provider],[byBillingPool,worker.billingPool || worker.provider]]) {
+      const row=table[key] ??= {dispatches:0,money:0,activeMs:0};
+      row.dispatches++;
+      row.money+=charge.money ?? 0;
+      row.activeMs+=charge.ms ?? 0;
+    }
+  }
+  for(const d of state.dispatches) {
+    if(d.status==="pending" || state.version===3 && !d.proof && !d.cancelledCharge) continue;
+    add(state.readiness.find(r=>r.epoch===d.epoch).arms.find(a=>a.id===d.arm),d);
+  }
+  for(const vote of state.ledger) {
+    const worker=state.readiness.find(r=>r.epoch===vote.planEpoch)?.reviewers.find(w=>w.principal===vote.principal);
+    if(worker && vote.money!=null) add(worker,vote);
+  }
+  // Older receipts didn't persist per-seat spending.
+  const rows=Object.values(byProvider);
+  const money=state.usage.money-rows.reduce((s,x)=>s+x.money,0);
+  const dispatches=state.usage.dispatches-rows.reduce((s,x)=>s+x.dispatches,0);
+  if(money>0 || dispatches>0) byProvider.unattributed=byBillingPool.unattributed={money,dispatches,activeMs:0};
+  return {byProvider,byBillingPool};
 }

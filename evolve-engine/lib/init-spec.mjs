@@ -35,7 +35,7 @@ const config = object("goal inventory scope mode interview limits release evalua
 });
 export const initSchema = {
   $schema:"https://json-schema.org/draft/2020-12/schema",
-  ...object("requestId config preflight", {requestId:text, config, inputs,
+  ...object("requestId config preflight", {requestId:{...text,maxLength:200}, config, inputs,
     preflight:object("arms reviewers preflight", {preflight:digest,
       arms:array(object("id provider family model principal role transport estimateMs estimateMoney maxMs maxMoney")),
       reviewers:array(object("provider family model principal native transport estimateMs estimateMoney maxMs maxMoney")),
@@ -59,7 +59,7 @@ export function example(mode) {
   const identity=family=>({provider:family,family,model:family+"-model",principal:family+"-principal",
     transport:"native",estimateMs:30000,maxMs:120000,estimateMoney:0,maxMoney:0});
   const arm={...identity("example"),role:"reflective_diff"};
-  return {requestId:"init-1",config:{schema_version:3,mode,goal:mode==="optimize"?"Reduce latency":"Discover a faster algorithm",
+  return {requestId:"init-"+randomBytes(12).toString("hex"),config:{schema_version:3,mode,goal:mode==="optimize"?"Reduce latency":"Discover a faster algorithm",
     inventory:["main.js"],scope:[{id:"main",path:"main.js",kind:"file",media:"code",block:null,key:null,operations:["replace"]}],
     interview:["G","S","E","I"].flatMap(dimension=>[0,1,2,3].map(item=>({dimension,item,halfPoints:0,evidence:[],answer:""}))),
     environment:hash("environment","replace"),profile,

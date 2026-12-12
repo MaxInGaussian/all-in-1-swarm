@@ -351,32 +351,27 @@ async function runCliMode(cliArgs) {
   if (!toolName || toolName === "--help" || toolName === "-h") {
     process.stdout.write(
       [
-        "Usage: coding-bridge <status|run|reply|review> [--args '<json>' | --args-file <path> | stdin JSON]",
+        "Usage: coding-bridge <status [--brief|--json] [--stdin]|doctor [--offline]|run|reply|review> [--args '<json>' | --args-file <path> | stdin JSON]",
         "Also accepts full MCP tool names: coding_bridge_status, coding_agent_run, coding_agent_reply, coding_agent_review.",
       ].join("\n") + "\n"
     );
-    process.exit(0);
+    return void (process.exitCode = 0);
   }
 
-  if ((toolName === "doctor" || toolName === "status") && (cliArgs.includes("--brief") || cliArgs.includes("--offline"))) {
-    const { discoverAllProviders } = await import("./lib/config.mjs");
-    const providers = [...discoverAllProviders().values()].map(c => [c.provider,
-      c.disabledByConfig ? "BLOCKED" : c.configured ? "CONFIGURED" : "UNKNOWN"]);
-    console.log(cliArgs.includes("--json") ? JSON.stringify(Object.fromEntries(providers)) :
-      providers.map(row => row.join("  ")).join("\n"));
-    return;
-  }
   let rawJson = "";
   const argsIdx = cliArgs.indexOf("--args");
   const fileIdx = cliArgs.indexOf("--args-file");
-  const isOptionalArgsTool = toolName === "coding_bridge_status" || toolName === "status";
+  const isOptionalArgsTool = ["coding_bridge_status","status","doctor"].includes(toolName);
+  if ((argsIdx!==-1 && fileIdx!==-1) || (argsIdx!==-1 && !cliArgs[argsIdx+1]?.trim()) ||
+      (fileIdx!==-1 && !cliArgs[fileIdx+1]) || (cliArgs.includes("--stdin") && (argsIdx!==-1 || fileIdx!==-1)))
+    throw Error("Provide one JSON input via --args, --args-file or stdin");
   if (argsIdx !== -1 && cliArgs[argsIdx + 1] !== undefined) {
     rawJson = cliArgs[argsIdx + 1];
   } else if (fileIdx !== -1 && cliArgs[fileIdx + 1]) {
     rawJson = readFileSync(cliArgs[fileIdx + 1], "utf8");
-  } else if (!process.stdin.isTTY) {
+  } else if (!process.stdin.isTTY && toolName!=="doctor") {
     if (isOptionalArgsTool) {
-      if (cliArgs.includes("--stdin")) rawJson = await readOptionalStdin();
+      rawJson = await readOptionalStdin(cliArgs.includes("--stdin") ? 5000 : 75);
     } else {
       const chunks = [];
       for await (const chunk of process.stdin) {
@@ -386,33 +381,43 @@ async function runCliMode(cliArgs) {
     }
   }
 
+  if(cliArgs.includes("--stdin") && !rawJson.trim()) throw Error("Expected JSON on stdin");
   let parsedArgs = {};
   if (rawJson.trim()) {
     try {
       parsedArgs = JSON.parse(rawJson);
+      if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) throw Error("Expected object");
     } catch (err) {
       process.stdout.write(
         JSON.stringify({ ok: false, error: `Invalid JSON arguments: ${err.message}` }, null, 2) + "\n"
       );
-      process.exit(1);
+      return void (process.exitCode = 1);
     }
   }
 
+  if (toolName === "doctor" || ["status","coding_bridge_status"].includes(toolName) && (cliArgs.includes("--brief") || cliArgs.includes("--offline"))) {
+    const { discoverAllProviders } = await import("./lib/config.mjs");
+    const providers = [...discoverAllProviders().values()].map(c => [c.provider,
+      c.disabledByConfig ? "BLOCKED" : c.configured ? "CONFIGURED" : "UNKNOWN"]);
+    console.log(cliArgs.includes("--json") ? JSON.stringify(Object.fromEntries(providers)) :
+      providers.map(row => row.join("  ")).join("\n"));
+    return;
+  }
   try {
     const res = await dispatchTool(toolName, parsedArgs);
     if (!res) {
       process.stdout.write(
         JSON.stringify({ ok: false, error: `Unknown tool: ${toolName}` }, null, 2) + "\n"
       );
-      process.exit(1);
+      return void (process.exitCode = 1);
     }
     process.stdout.write(`${res.text}\n`);
-    process.exit(res.isError ? 1 : 0);
+    return void (process.exitCode = res.isError ? 1 : 0);
   } catch (err) {
     process.stdout.write(
       JSON.stringify({ ok: false, error: err.message || String(err) }, null, 2) + "\n"
     );
-    process.exit(1);
+    return void (process.exitCode = 1);
   }
 }
 
@@ -421,7 +426,7 @@ if (process.argv[2]) {
     process.stdout.write(
       JSON.stringify({ ok: false, error: err.message || String(err) }, null, 2) + "\n"
     );
-    process.exit(1);
+    return void (process.exitCode = 1);
   });
 } else {
   const rl = createInterface({
@@ -429,15 +434,7 @@ if (process.argv[2]) {
     crlfDelay: Infinity,
   });
 
-  let inFlight = 0;
-  let stdinEnded = false;
-
-  function maybeExit() {
-    if (stdinEnded && inFlight === 0) {
-      process.exit(0);
-    }
-  }
-
+  // Natural shutdown lets pending requests and stdout writes drain.
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -448,19 +445,9 @@ if (process.argv[2]) {
       sendError(null, -32700, `Parse error: ${err.message}`);
       return;
     }
-    inFlight++;
     handleRequest(msg)
       .catch((err) => {
         process.stderr.write(`[coding-bridge] unhandled error: ${err.stack || err}\n`);
-      })
-      .finally(() => {
-        inFlight--;
-        maybeExit();
       });
-  });
-
-  rl.on("close", () => {
-    stdinEnded = true;
-    maybeExit();
   });
 }

@@ -7,6 +7,7 @@ export function workerBrief(config,ticket,arm,scope) {
     "Parents "+ticket.parents.join(","),
     "Edit only "+scope.map(u=>u.id).join(",")+" in workspaceSeed",
     "Preserve "+config.evaluation.invariants.map(x=>x.id).join(",")+" / no commits or extra files",
-    "Return the workspace path, hypothesis and signed dispatch receipt",
-  ].map(line=>line.replace(/\s+/g," ").slice(0,384)).join("\n");
+    "Return workspace and hypothesis"+((config.version ?? config.schema_version)===3 && config.mode==="optimize" ?
+      ", predictedGain (positive normalized millionths)" : "")+" and evidence unsigned. Coordinator signs.",
+  ].map(line=>line.replace(/\s+/g," ")).join("\n");
 }

@@ -5,26 +5,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
-function Write-Utf8NoBom {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Content
-    )
-    $parent = Split-Path -Parent $Path
-    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
-        New-Item -ItemType Directory -Path $parent -Force | Out-Null
-    }
-    [System.IO.File]::WriteAllText($Path, $Content, $Utf8NoBom)
-}
-
-function Escape-BatchValue {
-    param([string]$Value)
-    if ($null -eq $Value) { return '' }
-    return $Value.Replace('%', '%%')
-}
-
 function Invoke-NativeCommand {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -34,22 +14,6 @@ function Invoke-NativeCommand {
     $ErrorActionPreference = 'Continue'
     try {
         & $FilePath @Arguments | Out-Host
-        return [int]$LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prev
-    }
-}
-
-function Invoke-NativeWithStdin {
-    param(
-        [Parameter(Mandatory = $true)][string]$FilePath,
-        [Parameter(Mandatory = $true)][string]$StdinText,
-        [string[]]$Arguments = @()
-    )
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $StdinText | & $FilePath @Arguments | Out-Host
         return [int]$LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prev
@@ -164,23 +128,6 @@ function Remove-PathSafely {
     }
 }
 
-function Sync-Directory {
-    param(
-        [Parameter(Mandatory = $true)][string]$Source,
-        [Parameter(Mandatory = $true)][string]$Destination
-    )
-    try {
-        Remove-PathSafely -Path $Destination
-        Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
-    } catch {
-        # On Windows, an active MCP process may hold a directory handle; overwrite files in place.
-        if (-not (Test-Path -LiteralPath $Destination)) {
-            New-Item -ItemType Directory -Path $Destination -Force | Out-Null
-        }
-        Copy-Item -Path (Join-Path $Source '*') -Destination $Destination -Recurse -Force
-    }
-}
-
 function Protect-PrivateFile {
     param([Parameter(Mandatory = $true)][string]$Path)
     try {
@@ -210,7 +157,7 @@ function Initialize-EnvFile {
         if ($parent -and -not (Test-Path -LiteralPath $parent)) {
             New-Item -ItemType Directory -Path $parent -Force | Out-Null
         }
-        Copy-Item -LiteralPath $ExampleFile -Destination $TargetFile
+        [System.IO.File]::Copy($ExampleFile, $TargetFile, $false)
         Protect-PrivateFile -Path $TargetFile
         Write-Host "==> Created $TargetFile. $CreateMessage"
     }
@@ -230,7 +177,7 @@ if ($ScriptDir -and
     (Test-Path -LiteralPath (Join-Path $ScriptDir 'plugins\codex-bridge') -PathType Container) -and
     (Test-Path -LiteralPath (Join-Path $ScriptDir 'skills\all-in-1-swarm') -PathType Container)) {
     $RepoDir = $ScriptDir
-    $DataDir = if ($env:ALL_IN_1_SWARM_DIR) { $env:ALL_IN_1_SWARM_DIR } else { Join-Path $HomeDir '.local\share\all-in-1-swarm' }
+    $DataDir = if ($env:ALL_IN_1_SWARM_DIR) { $env:ALL_IN_1_SWARM_DIR } elseif ($env:XDG_DATA_HOME) { Join-Path $env:XDG_DATA_HOME 'all-in-1-swarm' } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'all-in-1-swarm' } else { Join-Path $HomeDir '.local\share\all-in-1-swarm' }
 } else {
     $GitBin = Find-Binary -Name 'git'
     if (-not $GitBin) {
@@ -239,6 +186,8 @@ if ($ScriptDir -and
 
     $InstallDir = if ($env:ALL_IN_1_SWARM_DIR) {
         $env:ALL_IN_1_SWARM_DIR
+    } elseif ($env:XDG_DATA_HOME) {
+        Join-Path $env:XDG_DATA_HOME 'all-in-1-swarm'
     } elseif ($env:LOCALAPPDATA) {
         Join-Path $env:LOCALAPPDATA 'all-in-1-swarm'
     } else {
@@ -382,157 +331,6 @@ foreach ($dir in @($PluginsDir, $SkillsDir, $ConfigDir, $BinDir)) {
     }
 }
 
-# 1. Install codex-bridge plugin and pin binary paths in mcp_config.json
-$CodexPluginDest = Join-Path $PluginsDir 'codex-bridge'
-Sync-Directory -Source (Join-Path $RepoDir 'plugins\codex-bridge') -Destination $CodexPluginDest
-
-$pinCodexScript = @'
-import { readFileSync, writeFileSync } from "node:fs";
-const { cfgPath, nodeBin, codexBin } = JSON.parse(process.env.ALL_IN_1_PIN_JSON);
-const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
-cfg.mcpServers.codex.command = nodeBin;
-if (codexBin) {
-  cfg.mcpServers.codex.env = { ...(cfg.mcpServers.codex.env || {}), CODEX_BIN: codexBin };
-}
-writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
-'@
-$env:ALL_IN_1_PIN_JSON = (@{
-    cfgPath  = (Join-Path $CodexPluginDest 'mcp_config.json')
-    nodeBin  = $NodeBin
-    codexBin = $(if ($CodexBin) { $CodexBin } else { '' })
-} | ConvertTo-Json -Compress)
-try {
-    $pinCodexCode = Invoke-NativeWithStdin -FilePath $NodeBin -StdinText $pinCodexScript -Arguments @('--input-type=module', '-')
-} finally {
-    Remove-Item Env:ALL_IN_1_PIN_JSON -ErrorAction SilentlyContinue
-}
-if ($pinCodexCode -ne 0) { throw 'Failed to patch codex-bridge mcp_config.json.' }
-
-# 2. Install coding-bridge plugin and pin binary paths in mcp_config.json
-$CodingPluginDest = Join-Path $PluginsDir 'coding-bridge'
-Sync-Directory -Source (Join-Path $RepoDir 'plugins\coding-bridge') -Destination $CodingPluginDest
-
-$pinCodingScript = @'
-import { readFileSync, writeFileSync } from "node:fs";
-const { cfgPath, nodeBin, claudeBin, envFile, grokBin, cursorBin, devinBin } = JSON.parse(process.env.ALL_IN_1_PIN_JSON);
-const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
-cfg.mcpServers.models.command = nodeBin;
-cfg.mcpServers.models.env = {
-  ...(cfg.mcpServers.models.env || {}),
-  CODING_BRIDGE_ENV: envFile,
-  ...(claudeBin ? { CLAUDE_BIN: claudeBin } : {}),
-  ...(grokBin ? { GROK_BIN: grokBin } : {}),
-  ...(cursorBin ? { CURSOR_BIN: cursorBin } : {}),
-  ...(devinBin ? { DEVIN_BIN: devinBin } : {}),
-};
-writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
-'@
-$env:ALL_IN_1_PIN_JSON = (@{
-    cfgPath   = (Join-Path $CodingPluginDest 'mcp_config.json')
-    nodeBin   = $NodeBin
-    claudeBin = $(if ($ClaudeBin) { $ClaudeBin } else { '' })
-    envFile   = $EnvFile
-    grokBin   = $(if ($GrokBin) { $GrokBin } else { '' })
-    cursorBin = $(if ($CursorBin) { $CursorBin } else { '' })
-    devinBin  = $(if ($DevinBin) { $DevinBin } else { '' })
-} | ConvertTo-Json -Compress)
-try {
-    $pinCodingCode = Invoke-NativeWithStdin -FilePath $NodeBin -StdinText $pinCodingScript -Arguments @('--input-type=module', '-')
-} finally {
-    Remove-Item Env:ALL_IN_1_PIN_JSON -ErrorAction SilentlyContinue
-}
-if ($pinCodingCode -ne 0) { throw 'Failed to patch coding-bridge mcp_config.json.' }
-
-# 3. Install dual-mode Windows .cmd shims into ~/.local/bin
-$codexShimLines = @(
-    '@echo off',
-    'setlocal',
-    "if not defined CODEX_BIN set `"CODEX_BIN=$(Escape-BatchValue $(if ($CodexBin) { $CodexBin } else { 'codex' }))`"",
-    "`"$(Escape-BatchValue $NodeBin)`" `"$(Escape-BatchValue (Join-Path $CodexPluginDest 'scripts\codex-mcp-server.mjs'))`" --cli %*",
-    'exit /b %ERRORLEVEL%'
-)
-Write-Utf8NoBom -Path (Join-Path $BinDir 'codex-bridge.cmd') -Content (($codexShimLines -join "`r`n") + "`r`n")
-
-$codingShimLines = @(
-    '@echo off',
-    'setlocal',
-    "if not defined CLAUDE_BIN set `"CLAUDE_BIN=$(Escape-BatchValue $(if ($ClaudeBin) { $ClaudeBin } else { 'claude' }))`"",
-    "if not defined GROK_BIN set `"GROK_BIN=$(Escape-BatchValue $(if ($GrokBin) { $GrokBin } else { 'grok' }))`""
-)
-if ($CursorBin) {
-    $codingShimLines += "if not defined CURSOR_BIN set `"CURSOR_BIN=$(Escape-BatchValue $CursorBin)`""
-}
-if ($DevinBin) {
-    $codingShimLines += "if not defined DEVIN_BIN set `"DEVIN_BIN=$(Escape-BatchValue $DevinBin)`""
-}
-$codingShimLines += @(
-    "if not defined CODING_BRIDGE_ENV set `"CODING_BRIDGE_ENV=$(Escape-BatchValue $EnvFile)`"",
-    "`"$(Escape-BatchValue $NodeBin)`" `"$(Escape-BatchValue (Join-Path $CodingPluginDest 'scripts\coding-mcp-server.mjs'))`" --cli %*",
-    'exit /b %ERRORLEVEL%'
-)
-Write-Utf8NoBom -Path (Join-Path $BinDir 'coding-bridge.cmd') -Content (($codingShimLines -join "`r`n") + "`r`n")
-
-# 3b. Install Feishu mobile IM bridge runtime + all-in-1-swarm-feishu.cmd shim
-$FeishuSrc = Join-Path $RepoDir 'feishu-bridge'
-if (Test-Path -LiteralPath $FeishuSrc -PathType Container) {
-    Remove-PathSafely -Path $FeishuBridgeDir
-    New-Item -ItemType Directory -Path $FeishuBridgeDir -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $FeishuSrc 'bin') -Destination (Join-Path $FeishuBridgeDir 'bin') -Recurse -Force
-    Copy-Item -LiteralPath (Join-Path $FeishuSrc 'lib') -Destination (Join-Path $FeishuBridgeDir 'lib') -Recurse -Force
-    if (Test-Path -LiteralPath (Join-Path $RepoDir 'setup_feishu.sh') -PathType Leaf) {
-        Copy-Item -LiteralPath (Join-Path $RepoDir 'setup_feishu.sh') -Destination (Join-Path $FeishuBridgeDir 'setup_feishu.sh') -Force
-    }
-    if (Test-Path -LiteralPath (Join-Path $RepoDir 'feishu-bridge.env.example') -PathType Leaf) {
-        Copy-Item -LiteralPath (Join-Path $RepoDir 'feishu-bridge.env.example') -Destination (Join-Path $FeishuBridgeDir 'feishu-bridge.env.example') -Force
-    }
-
-    $feishuShimLines = @(
-        "@set `"ALL_IN_1_SWARM_DIR=$(Escape-BatchValue $DataDir)`"",
-        '@echo off',
-        'setlocal',
-        "if not defined FEISHU_DEFAULT_AGY_BIN set `"FEISHU_DEFAULT_AGY_BIN=$(Escape-BatchValue $(if ($AgyBin) { $AgyBin } else { 'agy' }))`"",
-        "if not defined FEISHU_DEFAULT_LARK_BIN set `"FEISHU_DEFAULT_LARK_BIN=$(Escape-BatchValue $(if ($LarkBin) { $LarkBin } else { 'lark-cli' }))`"",
-        "if not defined FEISHU_BRIDGE_ENV set `"FEISHU_BRIDGE_ENV=$(Escape-BatchValue $FeishuEnvFile)`"",
-        "`"$(Escape-BatchValue $NodeBin)`" `"$(Escape-BatchValue (Join-Path $FeishuBridgeDir 'bin\all-in-1-swarm-feishu.mjs'))`" %*",
-        'exit /b %ERRORLEVEL%'
-    )
-    Write-Utf8NoBom -Path (Join-Path $BinDir 'all-in-1-swarm-feishu.cmd') -Content (($feishuShimLines -join "`r`n") + "`r`n")
-}
-
-# 4. Install the evolution runtime and link/copy global skills
-$EvolveSrc = Join-Path $RepoDir 'evolve-engine'
-if (Test-Path -LiteralPath $EvolveSrc -PathType Container) {
-    Sync-Directory -Source $EvolveSrc -Destination $EvolveEngineDir
-
-    $evolveShimLines = @(
-        "@set `"ALL_IN_1_SWARM_DIR=$(Escape-BatchValue $DataDir)`"",
-        '@echo off',
-        'setlocal',
-        "`"$(Escape-BatchValue $NodeBin)`" `"$(Escape-BatchValue (Join-Path $EvolveEngineDir 'bin\all-in-1-swarm-evolve.mjs'))`" %*",
-        'exit /b %ERRORLEVEL%'
-    )
-    Write-Utf8NoBom -Path (Join-Path $BinDir 'all-in-1-swarm-evolve.cmd') -Content (($evolveShimLines -join "`r`n") + "`r`n")
-}
-
-$env:ALL_IN_1_SWARM_DIR = $DataDir
-if ((Invoke-NativeCommand -FilePath $NodeBin -Arguments @((Join-Path $EvolveEngineDir 'bin\admin.mjs'), 'migrate')) -ne 0) {
-    throw 'State migration failed. Legacy data retained.'
-}
-$adminShim = "@echo off`r`nset `"ALL_IN_1_SWARM_DIR=$(Escape-BatchValue $DataDir)`"`r`n`"$(Escape-BatchValue $NodeBin)`" `"$(Escape-BatchValue (Join-Path $EvolveEngineDir 'bin\admin.mjs'))`" %*`r`n"
-Write-Utf8NoBom -Path (Join-Path $BinDir 'all-in-1-swarm.cmd') -Content $adminShim
-
-foreach ($skill in @('all-in-1-swarm', 'all-in-1-swarm-evolve', 'all-in-1-swarm-optimize')) {
-    $srcSkill = Join-Path $RepoDir "skills\$skill"
-    if (-not (Test-Path -LiteralPath $srcSkill -PathType Container)) { continue }
-    $dstSkill = Join-Path $SkillsDir $skill
-    Remove-PathSafely -Path $dstSkill
-    try {
-        New-Item -ItemType Junction -Path $dstSkill -Target $srcSkill | Out-Null
-    } catch {
-        Copy-Item -LiteralPath $srcSkill -Destination $dstSkill -Recurse -Force
-    }
-}
-
 # 5. Initialize ~/.config/coding-bridge.env (never overwrite existing keys)
 Initialize-EnvFile `
     -TargetFile $EnvFile `
@@ -548,6 +346,20 @@ if (Test-Path -LiteralPath $FeishuEnvExample -PathType Leaf) {
         -CreateMessage 'Edit it to enable Feishu mobile control.'
 }
 
+# Use the same staged validation, symlink-safe rename and rollback as Bash.
+$env:ALL_IN_1_SWARM_DIR = [System.IO.Path]::GetFullPath($DataDir)
+$env:CODEX_BIN = $CodexBin
+$env:CLAUDE_BIN = $ClaudeBin
+$env:GROK_BIN = $GrokBin
+$env:CURSOR_BIN = $CursorBin
+$env:DEVIN_BIN = $DevinBin
+$env:FEISHU_DEFAULT_AGY_BIN = $AgyBin
+$env:FEISHU_DEFAULT_LARK_BIN = $LarkBin
+$admin = Join-Path $RepoDir 'evolve-engine\bin\admin.mjs'
+if ((Invoke-NativeCommand -FilePath $NodeBin -Arguments @($admin, 'install', $RepoDir)) -ne 0) {
+    throw 'Staged installation failed.'
+}
+
 # 5c. Check / optionally add ~/.local/bin to User PATH
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 $userPathParts = if ($userPath) { $userPath.Split([System.IO.Path]::PathSeparator) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } } else { @() }
@@ -561,17 +373,6 @@ if (-not $inUserPath) {
     } else {
         Write-Host "==> Note: $BinDir is not in your User PATH."
         Write-Host "    Re-run with -AddToPath or invoke shims via `"$BinDir\coding-bridge.cmd`"."
-    }
-}
-
-# 6. Validate plugins if Antigravity CLI (agy) is available
-if ($AgyBin) {
-    Write-Host '==> Validating installed plugins with agy...'
-    if ((Invoke-NativeCommand -FilePath $AgyBin -Arguments @('plugin', 'validate', '--strict', $CodexPluginDest)) -ne 0) {
-        throw "agy plugin validate failed for $CodexPluginDest"
-    }
-    if ((Invoke-NativeCommand -FilePath $AgyBin -Arguments @('plugin', 'validate', '--strict', $CodingPluginDest)) -ne 0) {
-        throw "agy plugin validate failed for $CodingPluginDest"
     }
 }
 

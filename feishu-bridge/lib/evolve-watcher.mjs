@@ -261,11 +261,12 @@ function formatCoordScale(q, coord) {
   if (!Number.isFinite(q)) return "n/a";
   const lo = Number(coord?.low);
   const hi = Number(coord?.high);
-  if (!coord || !Number.isFinite(lo) || !Number.isFinite(hi) || hi === lo || (lo === 0 && hi === 1)) {
+  if (!coord || !Number.isFinite(lo) || !Number.isFinite(hi) || hi === lo) {
     return (q / 1_000_000).toFixed(3);
   }
   const frac = q / 1_000_000;
   const val = coord.direction === "min" ? hi - frac * (hi - lo) : lo + frac * (hi - lo);
+  if(lo===0 && hi===1) return val.toFixed(3);
   const hiLabel = Number.isInteger(hi) ? String(hi) : hi.toFixed(1);
   return `${val.toFixed(2)}/${hiLabel}`;
 }
@@ -281,9 +282,13 @@ function projectObjectives(coords, vector) {
   return out;
 }
 
-function buildCandidateTags(archive, tickets, history) {
+export function buildCandidateTags(archive, tickets, history) {
   const tags = new Map();
   if (archive?.baseline) tags.set(archive.baseline, "C0");
+  for(const [id,rec] of Object.entries(history ?? {})) {
+    const original=tickets?.[rec.ticket];
+    if(!tags.has(id) && Number.isInteger(original?.ordinal)) tags.set(id,"C"+(original.ordinal+1));
+  }
   let idx = Object.keys(tickets || {}).length+1;
   const ordered = Object.values(tickets || {}).sort((a, b) => (a?.ordinal || 0) - (b?.ordinal || 0));
   for (const t of ordered) {
@@ -402,7 +407,7 @@ function computeBudgetPct(usage = {}, limits = {}) {
  * Read public-only projection of an evolve-engine run.
  * Returns `{ ok, pending, integrityError, snapshot }`.
  */
-export function readEvolveRunPublic(evolveStateDir, repo, runId) {
+export function readEvolveRunPublic(evolveStateDir, repo, runId, {exact=false}={}) {
   if (!isSafeRunId(runId)) {
     return { ok: false, pending: false, integrityError: "INVALID_RUN_ID", snapshot: null };
   }
@@ -448,7 +453,7 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
 
   // Fallback for runs initialized in a child repo (e.g. session cwd `/Projects`, engine `--repo /Projects/subrepo`):
   // safely scan non-symlinked `<stateRoot>/<64-hex>/<runId>` where `config.repo` is strictly inside `loc.realRepo`.
-  if (!realRunDir && existsSync(realStateRoot)) {
+  if (!exact && !realRunDir && existsSync(realStateRoot)) {
     try {
       for (const entry of readdirSync(realStateRoot)) {
         if (!isHash(entry)) continue;
@@ -468,19 +473,19 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
             cfg &&
             cfg.runId === runId &&
             typeof cfg.repo === "string" &&
-            isPathInside(loc.realRepo, cfg.repo) &&
+            realpathSync(cfg.repo)===cfg.repo && isPathInside(loc.realRepo, cfg.repo) &&
             engineHash("repo", cfg.repo) === entry
           ) {
+            if(realRunDir) return {ok:false,pending:false,integrityError:"AMBIGUOUS_REPOSITORY",snapshot:null};
             realRunDir = resolvedCand;
             expectedConfigRepo = cfg.repo;
-            break;
           }
         } catch {
           // ignore unreadable sibling
         }
       }
     } catch {
-      // ignore scan error
+      return {ok:false,pending:false,integrityError:"UNSAFE_DISCOVERY",snapshot:null};
     }
   }
 
@@ -535,6 +540,7 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
       ok: true,
       pending: false,
       integrityError: null,
+      resolvedRepo:expectedConfigRepo,
       snapshot: {
         runId: initConfig.runId,
         mode: initConfig.mode,
@@ -665,15 +671,17 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
   const admittedIds = Array.isArray(archive.admitted) ? archive.admitted : [];
   const candidateTags = buildCandidateTags(archive, tickets, history);
   const dispatches = Array.isArray(state.dispatches) ? state.dispatches : [];
-  const bestRec = projection ? projection.candidate : admittedIds.map(id=>history[id])
-    .filter(x=>x && x.correct!==false && coords.every(c=>(x.vector?.[c.id] ?? 0) >=
-      Math.max(c.hardFloor ?? 0,config.release?.floors?.[c.id] ?? 0)))
-    .sort((a,b)=>(b.vector?.[endpoint] ?? b.scalar)-(a.vector?.[endpoint] ?? a.scalar) || b.scalar-a.scalar)[0] ?? baselineRec;
+  // Legacy scoreboards always rank by combined scalar, including older
+  // projections that selected by endpoint. V3 requires a verified projection.
+  const bestRec = config.version>=3 ? projection.candidate : admittedIds.map(id=>history[id])
+    .filter(x=>Number.isFinite(x?.scalar)).sort((a,b)=>b.scalar-a.scalar)[0] ?? baselineRec;
   const bestScalar = bestRec?.scalar ?? 0;
-  const bestEndpoint = projection?.best ?? bestRec?.vector?.[endpoint] ?? bestScalar;
+  const bestEndpoint = bestRec?.vector?.[endpoint] ?? bestScalar;
+  const metric=config.version>=3 ? endpoint : combinedCoord;
+  const baselineScore=config.version>=3 ? baselineEndpoint : baselineScalar;
 
   const rounds = [];
-  let prevBest = baselineScalar;
+  let prevBest = baselineScore;
   for (const r of rawRounds) {
     const rBest = Number.isFinite(r?.best) ? r.best : prevBest;
     const rTicketIds = Array.isArray(r?.tickets) ? r.tickets : [];
@@ -691,8 +699,8 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
       const cand = t.artifact ? history[t.artifact] : null;
       const parentId = Array.isArray(t.parents) && t.parents.length ? t.parents[0] : baselineArtifact;
       const parentRec = parentId ? history[parentId] || baselineRec : baselineRec;
-      const parentScalar = Number.isFinite(parentRec?.scalar) ? parentRec.scalar : baselineScalar;
-      const candScalar = Number.isFinite(cand?.scalar) ? cand.scalar : null;
+      const parentScalar=parentRec?.vector?.[metric] ?? parentRec?.scalar ?? baselineScore;
+      const candScalar=cand?.vector?.[metric] ?? cand?.scalar ?? null;
       const researchIds = new Set([
         ...(t.researchDispatch ? [t.researchDispatch] : []),
         ...(Array.isArray(t.researchDispatches) ? t.researchDispatches : []),
@@ -719,11 +727,11 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
       });
       if (t.status === "ADMITTED") {
         admittedCount += 1;
-        if (cand && (!topAdmitted || (cand.scalar ?? -1) > (topAdmitted.scalar ?? -1))) {
+        if (cand && (!topAdmitted || (candScalar ?? -1) > (topAdmitted.scalar ?? -1))) {
           topAdmitted = {
             artifact: cand.artifact,
             tag: candidateTags.get(cand.artifact) || cand.artifact.slice(0, 8),
-            scalar: Number.isFinite(cand.scalar) ? cand.scalar : 0,
+            scalar: candScalar ?? 0,
             endpointScore: Number.isFinite(cand.vector?.[endpoint])
               ? cand.vector[endpoint]
               : Number.isFinite(cand.scalar)
@@ -763,7 +771,7 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
       best: rBest,
       prevBest,
       deltaFromPrev: rBest - prevBest,
-      deltaFromBaseline: rBest - baselineScalar,
+      deltaFromBaseline: rBest - baselineScore,
       hv: Number.isFinite(r?.hv) ? r.hv : 0,
       material: Boolean(r?.material),
       split: Boolean(r?.split),
@@ -816,30 +824,17 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
       }
     : null;
 
-  let missingEvidence = null;
-  if (activeTicketRaw?.status === "VERIFYING") {
-    const panel = Array.isArray(activeTicketRaw.panel) ? activeTicketRaw.panel : [];
-    if (panel.length === 0) {
-      missingEvidence = "verifier-panel";
-    } else {
-      let nextSeat = null;
-      for (let s = 0; s < panel.length; s += 1) {
-        const passed = ledger.some(
-          (v) =>
-            v?.ticket === activeTicketRaw.id &&
-            v.bundle === activeTicketRaw.bundle &&
-            v.planEpoch === activeTicketRaw.planEpoch &&
-            v.seat === s &&
-            v.verdict === "PASS"
-        );
-        if (!passed) {
-          nextSeat = s;
-          break;
-        }
-      }
-      missingEvidence = nextSeat;
-    }
+  for(const item of activeTickets) {
+    const ticket=tickets[item.id];
+    if(ticket.status!=="VERIFYING") continue;
+    const votes=ledger.filter(v=>v.ticket===item.id && v.bundle===ticket.bundle && v.planEpoch===ticket.planEpoch);
+    const next=(ticket.panel ?? []).findIndex((_,seat)=>!votes.some(v=>v.seat===seat &&
+      (v.verdict==="PASS" || ticket.blindPanel && v.verdict==="VETO")));
+    item.planEpoch=ticket.planEpoch;
+    item.missingEvidence=!ticket.panel?.length ? "verifier-panel" : next<0 ? null : next;
+    item.vetoed=votes.some(v=>v.verdict==="VETO");
   }
+  const missingEvidence=activeTickets.find(t=>t.status==="VERIFYING")?.missingEvidence ?? null;
 
   const disputedRules =
     (Number(state.splitStreak) || 0) >= 2 || state.phase === "PAUSED_DEADLOCK"
@@ -919,7 +914,8 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
   const totalVetoed = projection?.vetoed ?? Object.values(tickets).filter((t) => t?.reason === "HARD_VETO").length;
 
   const snapshot = {
-    runKey, projection,
+    runKey, projection, metric, scoreCoord:coords.find(c=>c.id===metric),
+    endpointCoord:coords.find(c=>c.id===endpoint),
     runId: config.runId,
     mode: config.mode,
     goal: String(config.goal || ""),
@@ -982,7 +978,7 @@ export function readEvolveRunPublic(evolveStateDir, repo, runId) {
     hasPendingApplyJournal,
   };
 
-  return { ok: true, pending: false, integrityError: null, snapshot };
+  return { ok: true, pending: false, integrityError: null, resolvedRepo:expectedConfigRepo, snapshot };
 }
 
 /**
@@ -1000,7 +996,7 @@ export function discoverEvolveRuns(evolveStateDir, repo) {
   const results = [];
   for (const name of names) {
     if (!isSafeRunId(name)) continue;
-    const res = readEvolveRunPublic(evolveStateDir, repo, name);
+    const res = readEvolveRunPublic(evolveStateDir, repo, name, {exact:true});
     if (res.ok && res.snapshot) {
       results.push(res.snapshot);
     }
@@ -1009,11 +1005,20 @@ export function discoverEvolveRuns(evolveStateDir, repo) {
   return results;
 }
 
+export function verifierAlerts(snap) {
+  const waiting=snap.activeTickets?.filter(t=>t.status==="VERIFYING") ?? [];
+  return (waiting.length ? waiting : [snap.activeTicket ?? {}]).map(t=>({
+    kind:"alert",alertType:"WAITING_VERIFIER",ticket:t.id,seat:t.missingEvidence ?? snap.missingEvidence,
+    key:["WAITING_VERIFIER",t.id || "none",t.planEpoch ?? 0,t.missingEvidence ?? snap.missingEvidence ?? "panel"].join(":")
+  }));
+}
+
 export class EvolveWatcher {
   constructor({
     evolveStateDir,
     repo,
     runId,
+    exact = false,
     initialWatermark = null,
     pollIntervalMs = 1000,
     allowFinishDelivery = true,
@@ -1027,6 +1032,7 @@ export class EvolveWatcher {
   }) {
     this.evolveStateDir = evolveStateDir;
     this.repo = repo;
+    this.exact = exact;
     this.runId = runId;
     this.pollIntervalMs = pollIntervalMs;
     this.allowFinishDelivery = Boolean(allowFinishDelivery);
@@ -1184,7 +1190,7 @@ export class EvolveWatcher {
       this.#tryAttachFsWatch();
     }
 
-    const res = readEvolveRunPublic(this.evolveStateDir, this.repo, this.runId);
+    const res = readEvolveRunPublic(this.evolveStateDir, this.repo, this.runId,{exact:this.exact});
     if (res.pending) {
       await this.#notifyDrainComplete(null, true);
       return;
@@ -1309,14 +1315,7 @@ export class EvolveWatcher {
         });
       }
     } else if (snap.phase === "WAITING_VERIFIER") {
-      const alertKey = `WAITING_VERIFIER:${snap.activeTicket?.id || "none"}:${snap.activeTicket?.planEpoch ?? 0}:${snap.missingEvidence ?? "panel"}`;
-      if (!wm.alertsNotified.includes(alertKey)) {
-        out.push({
-          kind: "alert",
-          alertType: "WAITING_VERIFIER",
-          key: alertKey,
-        });
-      }
+      for(const item of verifierAlerts(snap)) if(!wm.alertsNotified.includes(item.key)) out.push(item);
     } else if (snap.phase === "ACTIVE" && snap.budgetPct >= 80) {
       const alertKey = `BUDGET_80`;
       if (!wm.alertsNotified.includes(alertKey)) {

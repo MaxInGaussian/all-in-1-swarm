@@ -153,7 +153,7 @@ providers** — plus native Gemini & Google Search, plus unlimited custom `<PREF
 | `gemini` | Native | Antigravity default | Search, orchestration, shell workers |
 
 Everything is exposed as `@<provider>-worker` bees. API providers are hot-reloaded from
-`~/.config/coding-bridge.env` and verified once per credential fingerprint via a cached
+`~/.config/coding-bridge.env` and verified by configuration fingerprint via a cached
 `POST <BASE_URL>/v1/messages` probe; the OAuth providers are detected from their official CLI sessions
 (`claude auth status` for `claude-oauth`, `grok models` for `grok-oauth`, `cursor-agent status` for `cursor-oauth`, `devin auth status` for `devin-oauth`) and never need an API key.
 
@@ -239,9 +239,9 @@ CORP_GW_ROLE=Internal codebase auditing and compliance verification
 
 **First-run cached `/v1/messages` probe.** On startup, `/all-in-1-swarm` calls `coding_bridge_status(verify_new: true)`:
 
-1. Each new or changed provider — keyed by a SHA-256 fingerprint of `base_url | model | api_key` — is probed **once** with a 16-token `POST <BASE_URL>/v1/messages` (`x-api-key` + `anthropic-version: 2023-06-01`).
+1. New or expired API entries receive a 16-token `POST <BASE_URL>/v1/messages` probe. The cache key includes provider, authentication mode, endpoint, model, credential and CLI version.
 2. A provider joins `ready_providers` only if it returns HTTP `200` with a valid Anthropic Messages body (`type: "message"` or a `content` array). OpenAI-style `choices` payloads, `401`s, and bad model ids fail loudly with actionable diagnostics.
-3. Verified fingerprints are cached in `~/.gemini/antigravity/plugin_data/coding-bridge/probe-cache.json` (`0600`), so later runs incur zero probe latency. Pass `force_verify: true` to re-test.
+3. Verified fingerprints are cached in `~/.gemini/antigravity/plugin_data/coding-bridge/probe-cache.json` (`0600`), with a 12-hour lifetime for successful probes and 20 seconds for failures. Pass `force_verify: true` to re-test.
 
 </details>
 
@@ -279,7 +279,7 @@ Antigravity Native Swarm Coordinator (your main model)
   │
   ├── @glm-worker / @minimax-worker / @<custom>-worker   [Shell worker | workspace: "share"]
   │     └── coding-bridge  (Node.js stdlib, 0 npm deps)
-  │           └── Isolated `claude --bare -p` subprocess (per-process env injection)
+  │           └── Isolated `claude -p` subprocess (per-process env injection)
   │                 └── Any Anthropic Messages API endpoint (`POST <BASE_URL>/v1/messages`)
   │
   ├── @web-researcher   [Native Antigravity | workspace: "inherit"]
@@ -298,7 +298,9 @@ Antigravity Native Swarm Coordinator (your main model)
 
 **Dual-mode MCP + CLI.** Antigravity blocks MCP server access inside child Swarm worker sessions. Both bridges therefore run identically as **stdio MCP servers** (regular chats and the Coordinator) *and* as **local CLI binaries** — `~/.local/bin/codex-bridge` and `~/.local/bin/coding-bridge`, installed by `install.sh`. Every worker drives external models independently at true parallelism, and no MCP permission error ever surfaces to you.
 
-**`claude --bare -p` isolation.** API providers run under `--bare`, which ignores your OS keychain, Claude OAuth session, global hooks, plugins, LSP, auto-memory, and `CLAUDE.md`. Per-child env injection sets `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, while deleting `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, and Bedrock/Vertex/Foundry flags. Your personal Claude Code account is never polluted.
+**`claude --bare -p` isolation.** Only `api_key` providers run under `--bare`, which ignores your OS keychain, Claude OAuth session, global hooks, plugins, LSP, auto-memory, and `CLAUDE.md`. Per-child env injection sets `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, while deleting `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, and Bedrock/Vertex/Foundry flags. Bearer mode sets `ANTHROPIC_AUTH_TOKEN` and an empty `ANTHROPIC_API_KEY`. Bearer and Claude OAuth omit `--bare` and use strict MCP configuration and empty `--setting-sources`. Use an OS sandbox for untrusted code.
+
+Pipe `{"verify_new":false}` to `coding-bridge status` to skip new API probes. Use `--stdin` for delayed input. The doctor command defaults to offline checks. Only workspace reviews include non-ignored untracked file contents. Complete reviews split at file boundaries into up to 16 parts of 80,000 bytes each. Review the entire change locally if coverage is incomplete.
 
 **`grok -p` isolation (`grok-oauth`).** `coding-bridge` runs the official `grok` (`grok-build`) CLI directly as a local subprocess — zero third-party OAuth proxies — as `grok -p <prompt> --output-format json --cwd <PATH> [-m <MODEL>] [--reasoning-effort <LEVEL>]`, and resumes sessions with `-r <sessionId>`. The bridge deletes `XAI_API_KEY` and `GROK_API_KEY` from the subprocess environment, so authentication always comes from the CLI's own `~/.grok/auth.json` (`grok login`) and never falls back to API-key billing. `--disable-web-search` is passed by default in every mode (web search stays on native Antigravity). For `readonly` and `review`, `grok` additionally runs with `--sandbox read-only --permission-mode plan --tools "read_file,grep,list_dir" --disable-web-search` — OS-level Seatbelt/Landlock read-only filesystem confinement plus a network block and a read/search/list tool allowlist — and because terminal access is off in that mode, the bridge supplies the requested git diff inline for reviews (untracked files are included for workspace reviews).
 
@@ -362,6 +364,8 @@ all-in-1-swarm-feishu start    # listen for Feishu IM events & stream Swarm card
 
 **Live Swarm Cards**
 
+These detailed cards are for direct messages. Group updates show progress and scores. They withhold workspace names, task text, worker posts, approval details, final responses and overflow messages. File paths appear only when someone requests an apply preview.
+
 - **Live Dashboard Card** — patched in place (coalesced throttle + hash-skip + 24 KB UTF-8 envelope cap) showing goal, status color, elapsed time, worker roster, and latest board snippet.
 - **Per-Worker Board Cards** — color-coded by provider/role (`codex`, `claude`, `grok`, `glm`, `minimax`, `verifier`, etc.) and threaded under your task message (`FEISHU_STREAM_BRIEFS=compact` streams `[done]`, approvals, `@verifier`, blockers, errors & questions while keeping routine briefs on the dashboard).
 - **Final Completion / Error Card** — coordinator summary, duration, token usage, short session ID, and automatic follow-up markdown message if output overflows the card budget.
@@ -396,6 +400,10 @@ cd all-in-1-swarm
 
 `install.sh` copies both plugins into `~/.gemini/config/plugins/`, pins absolute `node` / `codex` / `claude` paths (plus `GROK_BIN` / `CURSOR_BIN` / `DEVIN_BIN` when detected) into the installed `mcp_config.json`, writes the `~/.local/bin` CLI shims, installs `evolve-engine` in `~/.gemini/config/`, symlinks the three Swarm skills into `~/.gemini/config/skills/`, seeds `~/.config/coding-bridge.env` at `0600` without overwriting existing keys, and validates with `agy plugin validate --strict` when `agy` is present.
 
+Upgrades validate staged runtimes and launchers before swapping them into place. Previous versions are retained with a `.previous-` suffix. Preserve legacy workspaces for in-flight tickets. Run `all-in-1-swarm refresh-binaries` to update MCP configuration and launchers together, then `all-in-1-swarm doctor` to verify them.
+
+Engine `status --brief` and `status --compact` are equivalent. Reports attribute spending in the contract currency to `byProvider` and `byBillingPool`. The optional `billingPool` groups costs for reporting and defaults to the provider. The engine enforces global and per-dispatch budgets. Pools have no independent quotas.
+
 **Manual copy / symlink**
 
 ```bash
@@ -410,8 +418,10 @@ ln -sfn ~/.gemini/config/evolve-engine/bin/all-in-1-swarm-evolve.mjs ~/.local/bi
 ln -sfn "$(pwd)/skills/all-in-1-swarm" ~/.gemini/config/skills/all-in-1-swarm
 ln -sfn "$(pwd)/skills/all-in-1-swarm-evolve" ~/.gemini/config/skills/all-in-1-swarm-evolve
 ln -sfn "$(pwd)/skills/all-in-1-swarm-optimize" ~/.gemini/config/skills/all-in-1-swarm-optimize
-cp coding-bridge.env.example ~/.config/coding-bridge.env
-chmod 600 ~/.config/coding-bridge.env
+if [ ! -e ~/.config/coding-bridge.env ] && [ ! -L ~/.config/coding-bridge.env ]
+then
+  (umask 077; set -C; cat coding-bridge.env.example > ~/.config/coding-bridge.env)
+fi
 ```
 
 *On macOS GUI apps where `/opt/homebrew/bin` is off the default launchd `PATH`, replace `"command": "node"` with your `which node` path in each installed `mcp_config.json`.*
@@ -458,7 +468,7 @@ Call codex_status and coding_bridge_status(verify_new=true) and summarize all re
 rm -rf ~/.gemini/config/plugins/codex-bridge ~/.gemini/config/plugins/coding-bridge ~/.gemini/config/feishu-bridge
 rm -rf ~/.gemini/config/evolve-engine
 rm -f  ~/.gemini/config/skills/{all-in-1-swarm,all-in-1-swarm-evolve,all-in-1-swarm-optimize}
-rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve}
+rm -f  ~/.local/bin/{codex-bridge,coding-bridge,all-in-1-swarm-feishu,all-in-1-swarm-evolve,all-in-1-swarm}
 # optional: rm -f ~/.config/coding-bridge.env ~/.config/feishu-bridge.env
 # optional: rm -rf ~/.gemini/antigravity/plugin_data/coding-bridge ~/.local/share/all-in-1-swarm/state/feishu
 # Optionally remove saved evolution runs and worker workspaces.
@@ -473,7 +483,7 @@ foreach ($s in @('all-in-1-swarm', 'all-in-1-swarm-evolve', 'all-in-1-swarm-opti
   $p = "$env:USERPROFILE\.gemini\config\skills\$s"
   if (Test-Path $p) { [System.IO.Directory]::Delete($p) }
 }
-Remove-Item -Force "$env:USERPROFILE\.local\bin\codex-bridge.cmd", "$env:USERPROFILE\.local\bin\coding-bridge.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-feishu.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-evolve.cmd" -ErrorAction SilentlyContinue
+Remove-Item -Force "$env:USERPROFILE\.local\bin\codex-bridge.cmd", "$env:USERPROFILE\.local\bin\coding-bridge.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-feishu.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm-evolve.cmd", "$env:USERPROFILE\.local\bin\all-in-1-swarm.cmd" -ErrorAction SilentlyContinue
 ```
 
 </details>

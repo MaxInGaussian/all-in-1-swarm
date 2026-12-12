@@ -241,7 +241,7 @@ const TOOLS = [
         allow_web_search: { type: "boolean" },
         strict_config: { type: "boolean" },
         profile: { type: "string" },
-        output_schema: { type: "string" },
+        dry_run: { type: "boolean" },
         reasoning_effort: {
           type: "string",
           enum: VALID_REASONING_EFFORTS,
@@ -362,7 +362,7 @@ async function runCliMode(cliArgs) {
         "Also accepts full MCP tool names: codex_status, codex_run, codex_reply, codex_generate_image, codex_review.",
       ].join("\n") + "\n"
     );
-    process.exit(0);
+    return void (process.exitCode = 0);
   }
 
   if (toolName === "models" || toolName === "doctor" || (toolName === "status" && cliArgs.includes("--brief"))) {
@@ -399,26 +399,29 @@ async function runCliMode(cliArgs) {
       process.stdout.write(
         JSON.stringify({ ok: false, error: `Invalid JSON arguments: ${err.message}` }, null, 2) + "\n"
       );
-      process.exit(1);
+      return void (process.exitCode = 1);
     }
   }
 
   try {
-    if (cliArgs.includes("--dry-run")) parsedArgs.dry_run = true;
+    if (cliArgs.includes("--dry-run")) {
+      if (!["review","run","codex_run","codex_review"].includes(toolName)) throw Error("UNSUPPORTED_DRY_RUN");
+      parsedArgs.dry_run = true;
+    }
     const res = await dispatchTool(toolName, parsedArgs);
     if (!res) {
       process.stdout.write(
         JSON.stringify({ ok: false, error: `Unknown tool: ${toolName}` }, null, 2) + "\n"
       );
-      process.exit(1);
+      return void (process.exitCode = 1);
     }
     process.stdout.write(`${res.text}\n`);
-    process.exit(res.isError ? 1 : 0);
+    return void (process.exitCode = res.isError ? 1 : 0);
   } catch (err) {
     process.stdout.write(
       JSON.stringify({ ok: false, error: err.message || String(err) }, null, 2) + "\n"
     );
-    process.exit(1);
+    return void (process.exitCode = 1);
   }
 }
 
@@ -427,7 +430,7 @@ if (process.argv[2]) {
     process.stdout.write(
       JSON.stringify({ ok: false, error: err.message || String(err) }, null, 2) + "\n"
     );
-    process.exit(1);
+    return void (process.exitCode = 1);
   });
 } else {
   const rl = createInterface({
@@ -435,15 +438,7 @@ if (process.argv[2]) {
     crlfDelay: Infinity,
   });
 
-  let inFlight = 0;
-  let stdinEnded = false;
-
-  function maybeExit() {
-    if (stdinEnded && inFlight === 0) {
-      process.exit(0);
-    }
-  }
-
+  // Natural shutdown lets pending requests and stdout writes drain.
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -454,19 +449,9 @@ if (process.argv[2]) {
       sendError(null, -32700, `Parse error: ${err.message}`);
       return;
     }
-    inFlight++;
     handleRequest(msg)
       .catch((err) => {
         process.stderr.write(`[codex-bridge] unhandled error: ${err.stack || err}\n`);
-      })
-      .finally(() => {
-        inFlight--;
-        maybeExit();
       });
-  });
-
-  rl.on("close", () => {
-    stdinEnded = true;
-    maybeExit();
   });
 }

@@ -1,4 +1,5 @@
 export function roster(ready) {
-  return ready.arms.filter(a => !["STALE","UNKNOWN","LIMITED"].includes(a.state))
-    .map(({provider,model,role,id,state}) => ({provider,model,role,id,state:state === "BLOCKED" ? state : "READY"}));
+  return ready.arms.filter(a => !a.disabled && !a.disabledByConfig && !a.disabled_by_config &&
+    (a.state===undefined || a.state==="READY"))
+    .map(({provider,model,role,id}) => ({provider,model,role,id,state:"READY"}));
 }

@@ -225,10 +225,10 @@ export function normalize(raw, low, high, direction = "max") {
   return Number(divide((direction === "min" ? total - offset : offset) * BigInt(MILLION), total));
 }
 
-export function weightedDraw(weights, seed, ticket, purpose) {
+export function weightedDraw(weights, seed, ticket, purpose, version = 3) {
   const entries = Object.entries(weights).filter(([, p]) => p > 0n)
     .sort(([a], [b]) => compare(a, b))
-    .map(([id, p]) => [id, divide(p, 10n ** 6n) || 1n]);
+    .map(([id, p]) => [id, version >= 3 ? p : divide(p, 10n ** 6n) || 1n]);
   const total = entries.reduce((sum, [, weight]) => sum + weight, 0n);
   const size = 1n << 256n;
   requireThat(total > 0n && total <= size, "INVALID_WEIGHTS");

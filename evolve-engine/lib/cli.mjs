@@ -4,9 +4,10 @@ import path from "node:path";
 import { EngineError, canonical, isHash, isRecord, parseJSON, requireThat } from "./canonical.mjs";
 import { checkLedger } from "./accounting.mjs";
 import { example, initSchema } from "./init-spec.mjs";
-import { ambiguity } from "./contract.mjs";
+import { formatCoordValue } from "./logger.mjs";
+import { ambiguity,combinedId } from "./contract.mjs";
 import {
-  apply, closeRound, compileInit, exportReport, init, openRun, requestResearch, resume, retryEval, runLog,
+  apply, closeRound, planInit, exportReport, init, openRun, requestResearch, resume, retryEval, runLog,
   selectBatch, selectTicket, status, stop, submit, verifyEval, vote,
 } from "./machine.mjs";
 import { materialize, outsideRepo } from "./snapshot.mjs";
@@ -29,7 +30,7 @@ Commands
   schema init      Print the init request schema
   example --mode optimize   Print a v3 policy template
   plan --input FILE         Validate a frozen contract without executing evaluators
-  status --compact          Print a one-line summary
+  status --compact|--brief  Print a one-line summary
   explain --ticket T        Show decision and public evidence
   audit                     Verify receipts, reservations, bundles and private manifest
   compare --artifacts A,B   Compare normalized scores
@@ -75,7 +76,7 @@ function argumentsFor(argv) {
   let command;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--compact") flags.compact = true;
+    if (arg === "--compact" || arg==="--brief") flags.compact = true;
     else if (command === "schema" && arg === "init") flags.schema = arg;
     else if (arg === "--json" || arg === "--help" || arg === "-h") {
       flags[arg === "--json" ? "json" : "help"] = true;
@@ -163,7 +164,10 @@ function execute(flags, stdin) {
   }
   if (command === "status" || command === "report") {
     requireThat(source === undefined, "USAGE", `${command} takes no input`);
-    return (command === "status" ? status : exportReport)(openRun(flags));
+    const store=openRun(flags), config=store.config();
+    const result=(command==="status" ? status : exportReport)(store);
+    const metric=config.version>=3 ? config.release.endpoint : combinedId(config);
+    return {...result,metric,bestDisplay:formatCoordValue(result.best,config.evaluation.coords.find(c=>c.id===metric))};
   }
   if (command === "log") {
     requireThat(source === undefined, "USAGE", "log takes no input");
@@ -175,7 +179,7 @@ function execute(flags, stdin) {
   if (command === "ambiguity") return ambiguity(Array.isArray(input) ? input : input?.interview);
   requireThat(isRecord(input), "INPUT_REQUIRED", `${command} requires a JSON object`);
   if (command === "plan") {
-    const {config}=compileInit(fs.realpathSync(flags.repo),input,flags);
+    const {config}=planInit(flags,input);
     return {valid:true,version:config.version,mode:config.mode,baseline:config.baseline,limits:config.limits};
   }
   if (command === "init") return init(flags, input);
@@ -200,16 +204,25 @@ export function main(argv = process.argv.slice(2), { stdin = process.stdin, stdo
     }
     requireThat(flags.command, "USAGE", "Specify a command. See --help.");
     const result = execute(flags, stdin);
-    const compact = flags.compact && flags.command==="status";
-    const line = compact ? [result.run,result.phase,"round "+result.round,"best "+result.best,"HV "+result.hv,
-      "calls "+result.usage.evalCalls].join("  |  ") : "";
-    stdout.write((flags.json || ["schema","example"].includes(flags.command) ? canonical(result) : compact ? line : human(result))+"\n");
+    if(flags.json || ["schema","example"].includes(flags.command)) stdout.write(canonical(result)+"\n");
+    else if(flags.command==="report" || flags.command==="status" && flags.compact) {
+      const summary=[result.run,result.phase,"round "+result.round,"best "+result.metric+" "+result.bestDisplay,
+        "HV "+(result.hv/1e6).toFixed(4),"calls "+result.usage.evalCalls,result.usage.money+" "+result.currency].join("  |  ");
+      const details=flags.command==="report" ? [
+        "Stop reason "+(result.reason ?? "—")+" · Frontier "+result.frontierCount+" · Attempts "+result.attempts,
+        "Finalist "+(result.finalist?.artifact ?? "none"),
+        ...result.ticketSummary.slice(-8).map(x=>"C"+(x.ordinal+1)+" "+x.status+" "+(x.reason || x.admissionRoute)),
+        ...Object.entries(result.byProvider).map(([name,row])=>name+"  "+row.dispatches+" dispatches  "+row.money+" "+result.currency),
+        "Use report --json for full evidence and lineage."] : [];
+      stdout.write([summary,...details].join("\n")+"\n");
+    } else stdout.write(human(result)+"\n");
     return 0;
   } catch (error) {
     const code = error.code ?? "INTERNAL_ERROR";
-    const result = { error: { code, message: error.message, details: error.details ?? null, recovery: ({UNFUNDED_PATH:"Fund one complete ticket and its panel", BUSY:"Retry the same requestId", RUN_NOT_FOUND:"Check --repo and --run"})[code] ?? "Check the contract and request arguments" } };
+    const result = { error: { code, message: error.message, details: error.details ?? null, recovery: ({MISSING_AUDIT_EVIDENCE:"Preserve the original state and initialize a new v3 run",UNFUNDED_PATH:"Fund one complete ticket and its panel", BUSY:"Retry the same requestId", RUN_NOT_FOUND:"Check --repo and --run"})[code] ?? "Check the contract and request arguments" } };
     if (argv.includes("--json")) stdout.write(`${canonical(result)}\n`);
-    else stderr.write(`${code}: ${error.message}${error.details ? `\n${human(error.details)}` : ""}\n`);
+    else stderr.write(code+(error.message!==code ? " — "+error.message : "")+"\n"+
+      result.error.recovery+(error.details ? "\n"+human(error.details) : "")+"\n");
     return error instanceof EngineError ? error.exit : 1;
   }
 }

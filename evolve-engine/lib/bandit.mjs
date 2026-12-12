@@ -2,6 +2,12 @@ import { SCALE, compare, div, exp, fromQ, ln, mul, record, sqrt, toQ } from "./c
 import { combinedId, coordinateWeights } from "./contract.mjs";
 import { envelope } from "./archive.mjs";
 
+export function effectiveReward(dispatch) {
+  if(!dispatch.attributions?.length || dispatch.reward==null) return dispatch.reward;
+  const contribution=dispatch.attributions.reduce((s,x)=>s+x.phi,0)/dispatch.attributions.length;
+  return Math.max(-1e6,Math.min(1e6,Math.round((dispatch.reward+contribution)/2)));
+}
+
 function estimate(arm, history, ordinal, profile) {
   let count = 0n;
   let quality = 0n;
@@ -19,7 +25,7 @@ function estimate(arm, history, ordinal, profile) {
     money += weight * BigInt(dispatch.money);
     if (dispatch.reward !== null && Number.isSafeInteger(dispatch.reward)) {
       count += weight;
-      quality += mul(weight, fromQ(dispatch.reward));
+      quality += mul(weight, fromQ(effectiveReward(dispatch)));
     }
   }
   return {
