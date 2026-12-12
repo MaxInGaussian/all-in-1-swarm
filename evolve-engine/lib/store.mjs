@@ -1,7 +1,7 @@
 import { auditState,migratePolicy,stateMac } from "./audit.mjs";
 import { EvaluationLease, recoverLeases } from "./operations.mjs";
 import { projection } from "./projection.mjs";
-import { activeTicketIds, checkLedger, syncActive } from "./accounting.mjs";
+import { abandonReviews, activeTicketIds, checkLedger, syncActive } from "./accounting.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -358,9 +358,12 @@ export class Store {
         // Publish the matching hash with the state in that case.
         if(hash("projection",view)!==state.projectionHash) this.commit(config,state);
         else this.publish(view,state);
-        return this.json(cached.resultHash);
+        const response=this.json(cached.resultHash);
+        if(config.version===3 && input[0]==="verify-eval" && response.operation)
+          requireThat(state.reviewOperations?.[response.operation]?.status==="pending","STALE_VERIFICATION",undefined,3);
+        return response;
       }
-      migratePolicy(config,state);
+      migratePolicy(this,config,state);
       const transaction = new Transaction(this, state, requestId, inputHash);
       const recovered=transaction.reconcile();
       if(recovered) {
@@ -439,6 +442,7 @@ export class Transaction {
         ticket.reason = "INTERRUPTED_OPERATION";
         if (ticket.artifact && this.state.history[ticket.artifact]) this.state.history[ticket.artifact].status = "INCOMPLETE";
         syncActive(this.state);
+        abandonReviews(this,ticket);
         this.release(ticket.reservation);
         ticket.reservation = zeroBudget();
         for (const dispatch of this.state.dispatches.filter(d => d.ticket === ticket.id && d.status === "pending")) {

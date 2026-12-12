@@ -94,7 +94,10 @@ global.setTimeout = (callback, ms, ...args) => {
                 with self.subTest(name=name, mode=mode, value=value):
                     result, timers = self.run_worker(name, mode, value)
                     self.assertTrue(result["ok"], result)
-                    self.assertEqual(timers, [8000, *expected_ms])  # login or capability check, then worker
+                    # Only coding-bridge probes CLI capabilities. Codex reads
+                    # local identity evidence and never probes generic login text.
+                    probes = [8000] if name == "coding" else []
+                    self.assertEqual(timers, probes + expected_ms)
             config = json.loads((PLUGINS / f"{name}-bridge" / "mcp_config.json").read_text())
             host = next(iter(config["mcpServers"].values()))["timeoutSeconds"]
             self.assertGreater(host, 86400 + 120 + 3 * 300 + 30)
@@ -119,7 +122,8 @@ global.setTimeout = (callback, ms, ...args) => {
             with self.subTest(name=name):
                 result, timers = self.run_worker(name, "cli", 10, IGNORE_TERM="1")
                 self.assertTrue(result["timed_out"])
-                self.assertEqual(timers, [8000, 10000, 30000])
+                probes = [8000] if name == "coding" else []
+                self.assertEqual(timers, probes + [10000, 30000])
                 self.assertEqual(result["exit_code"], -1)
 
     def test_status_probe_deadline_covers_the_response_body(self):

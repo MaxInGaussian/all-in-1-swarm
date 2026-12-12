@@ -689,11 +689,17 @@ export function verifyEvaluation(ctx, candidate, bundle, planEpoch, seat) {
   const execution = ctx.invoke([candidate], options(ctx, "replay", e.validation, e.validation.cases, seed, {
     runner: e.verifierRunner, block: deterministic ? "block-0" : `replay-${seat}`, fresh: true,
   }));
-  const observed = execution.results?.[0];
-  const passed = Boolean(observed && floorsPass(observed, config) && (deterministic
+  const passed=replayPassed(ctx,candidate,expected,execution);
+  return { passed, execution: execution.receipt, error: execution.error ?? (passed ? null : "REPLAY_MISMATCH") };
+}
+
+export function replayPassed(ctx,candidate,expected,execution) {
+  const {config}=ctx;
+  const deterministic=config.evaluation.tier==="deterministic";
+  const observed=execution.results?.[0];
+  return Boolean(!execution.error && observed && floorsPass(observed, config) && (deterministic
     ? canonical(observed.vector) === canonical(expected.vector) && canonical(observed.checks) === canonical(expected.checks)
     : auditPanels(ctx, candidate, expected)));
-  return { passed, execution: execution.receipt, error: execution.error ?? (passed ? null : "REPLAY_MISMATCH") };
 }
 
 export function validateRunners(repo, config, inputs) {

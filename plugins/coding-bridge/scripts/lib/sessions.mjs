@@ -1,4 +1,3 @@
-import { configFingerprint } from "./cache.mjs";
 import { assertProviderReady } from "./diagnostics.mjs";
 import { resolveProviderConfig } from "./config.mjs";
 import { createHash } from "node:crypto";
@@ -12,9 +11,15 @@ const file = id => join(root,createHash("sha256").update(id).digest("hex")+".jso
 function fingerprint(input,cfg,account) {
   const files=[join(homedir(),".claude","settings.json"),join(input.cwd,".claude","settings.json"),
     join(input.cwd,".claude","settings.local.json")];
-  const defaults=[configFingerprint(cfg),account?.email,account?.account_id,account?.user_id,
-    account?.auth_method,account?.api_provider,account?.raw_status,cfg.provider,cfg.defaultModel,cfg.defaultEffort,cfg.baseUrl,cfg.authMode,
-    process.env.ANTHROPIC_MODEL,process.env.CLAUDE_CODE_EFFORT_LEVEL];
+  const oauth=cfg.authMode==="oauth";
+  const id=value=>typeof value==="string" && value.trim() ? value.trim() : null;
+  const principal=[id(account?.account_id),id(account?.user_id),id(account?.email)?.toLowerCase()];
+  if(oauth && !principal.some(Boolean)) return null;
+  // The readiness cache includes rotating tokens. A conversation instead
+  // binds the live account, or the effective API credential for key auth.
+  const defaults=["session-v2",oauth ? principal : cfg.apiKey,
+    account?.auth_method,account?.api_provider,cfg.provider,cfg.defaultModel,cfg.defaultEffort,cfg.baseUrl,cfg.authMode,
+    process.env.CLAUDE_CONFIG_DIR,process.env.ANTHROPIC_MODEL,process.env.CLAUDE_CODE_EFFORT_LEVEL];
   const hash=createHash("sha256").update(JSON.stringify(defaults));
   for (const file of files) {
     hash.update(file);
@@ -41,7 +46,7 @@ export async function inSession(input, reply, invoke) {
   let saved;
   if (reply) {
     if (input.output_schema !== undefined) throw new Error("RESUME_SCHEMA_UNSUPPORTED");
-    try { saved = JSON.parse(readFileSync(file(id),"utf8")); } catch { throw new Error("UNKNOWN_SESSION"); }
+    try { saved = JSON.parse(readFileSync(file(id),"utf8")); } catch { throw new Error("UNKNOWN_SESSION: Start a new run with a verifiable account."); }
     for (const [field,value] of Object.entries(saved)) {
       if (field==="fingerprint") continue;
       const requested = input[field] === undefined ? value : input[field];
@@ -59,11 +64,17 @@ export async function inSession(input, reply, invoke) {
   // shared cache that a concurrent preflight may already have changed.
   const status=await assertProviderReady(cfg,{refreshAccount:true});
   const identity=fingerprint(input,cfg,cfg.authMode==="oauth" ? status : null);
+  if(reply && !identity) throw Error("SESSION_IDENTITY_UNAVAILABLE: Start a new run with a verifiable account.");
   if(reply && identity!==saved.fingerprint) throw Error("SESSION_MISMATCH defaults");
   const result = await invoke(input,cfg);
   if (result.isError || input.ephemeral || input.dry_run) return result;
   const payload = JSON.parse(result.text);
   const session = payload[idKey] || id;
+  if (session && !identity) {
+    payload.resumable=false;
+    payload.resume_error="SESSION_IDENTITY_UNAVAILABLE";
+    return {...result,text:JSON.stringify(payload,null,2)};
+  }
   if (session) {
     const saved = {fingerprint:identity,cwd:input.cwd, [key]:input[key] ?? ranks[0],
       allow_web_search:input.allow_web_search ?? false, model:input.model ?? payload.model ?? null,

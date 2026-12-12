@@ -18,7 +18,19 @@ export async function checkGrokOAuthStatus(grokBin) {
       error: (res.stderr || res.stdout).trim() || "grok models failed" };
   }
   const loggedIn = Boolean(res.stdout.trim()) && !/not (?:authenticated|logged in)|logged out|please log in/i.test(res.stdout + res.stderr);
+  // A model list proves availability only. Accept explicit account fields
+  // from structured output, never the model names or a generic login banner.
+  let principal={};
+  try {
+    const info=JSON.parse(res.stdout);
+    principal={
+      account_id:info.account_id ?? info.accountId ?? info.account?.id ?? null,
+      user_id:info.user_id ?? info.userId ?? info.user?.id ?? null,
+      email:info.email ?? info.account?.email ?? info.user?.email ?? null,
+    };
+  } catch { /* Plain text model listings cannot bind a session. */ }
   return { logged_in: loggedIn, status: loggedIn ? "verified" : "not_logged_in",
+    ...(loggedIn ? principal : {}),
     ...(!loggedIn ? { instructions } : {}) };
 }
 

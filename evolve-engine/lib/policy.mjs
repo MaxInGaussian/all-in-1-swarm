@@ -85,7 +85,7 @@ export function specialization(state,outcomes,incumbent,config,arm) {
     measured++;
     const changes=metrics.map(k=>Math.abs(x.vector[k]-p.vector[k]));
     const total=changes.reduce((a,b)=>a+b,0);
-    if(!total) continue;
+    if(total<config.profile.coordGain) continue;
     metrics.forEach((k,i)=>mass.set(k,mass.get(k)+w*changes[i]/total));
   }
   const count=[...mass.values()].reduce((s,v)=>s+v,0);
@@ -111,6 +111,9 @@ export function schedule(config,state,arms,count,plan,feasible,pair=null,{adapti
   const incumbent=endpointIncumbent(state.archive,state.history,config);
   // Apply resource costs after mixing transfer and local estimates so
   // switching estimators cannot discount the cost of the same dispatch.
+  // Canonicalize the sampling order independently of roster arrival.
+  // A seeded permutation balances indistinguishable cold arms over runs.
+  arms=arms.map(arm=>({arm,rank:draw(seed,"pilot",arm.id)})).sort((a,b)=>a.rank-b.rank).map(x=>x.arm);
   const scores=indices(arms,state.dispatches,ordinal,{...p,latencyPenalty:0,costPenalty:0});
   const costs=indices(arms,state.dispatches,ordinal,p);
   const islands=[];
@@ -154,7 +157,9 @@ export function schedule(config,state,arms,count,plan,feasible,pair=null,{adapti
       // Transfer gains only to the extent that their target still has headroom.
       const transfer=adaptive && !combine;
       const expected=transfer ? .3*index+.7*(residual-.125)-lag+uncertainty : index;
-      const cost=(scores[arm.id]-costs[arm.id])/1e6;
+      // Quote noise below one utility mill should not decide a cold pilot.
+      const penalty=(scores[arm.id]-costs[arm.id])/1e6;
+      const cost=past.length ? penalty : Math.round(penalty*1000)/1000;
       const utility=expected + focus - cost - .04*(1-availability) - .002*past.filter(d=>d.status==="pending").length+
         (explore && preferred===arm.role ? .008 : 0)+(combine?.008:0);
       actions.push({arm,evidence,model:arm.model,role:arm.role,effort:arm.effort,fidelity:"F2",budget:budget.need,
@@ -171,11 +176,22 @@ export function schedule(config,state,arms,count,plan,feasible,pair=null,{adapti
       .sort((a,b)=>incumbent.vector[a.id]-incumbent.vector[b.id]);
     const weakest=metrics[0]?.id;
     const ordinary=[...new Set(actions.filter(a=>!a.pair).map(a=>a.arm))];
-    const priority=a=>p.rolePriors[a.role]-p.costPenalty*a.estimateMoney/p.moneyScale-
-      p.latencyPenalty*a.estimateMs/p.latencyScaleMs;
+    const priority=a=>p.rolePriors[a.role]-1000*Math.round((p.costPenalty*a.estimateMoney/p.moneyScale+
+      p.latencyPenalty*a.estimateMs/p.latencyScaleMs)/1000);
     const core=ordinary.filter(a=>a.focusMetric!=="bottleneck").sort((a,b)=>
       Number(!!b.focusMetric)-Number(!!a.focusMetric) || priority(b)-priority(a))
       .slice(0,Math.max(p.slots,metrics.length));
+    // Never exclude a tied, unannotated arm by its position at the cut.
+    const tied=ordinary.filter(a=>!a.focusMetric && core.some(b=>!b.focusMetric && priority(a)===priority(b)));
+    if(tied.length>=2 && metrics.length>1 && optimize) for(const a of actions.filter(a=>tied.includes(a.arm))) {
+      // An unknown local worker gets one pilot opportunity (worth at
+      // most one rejection). Prefer verified responders for exploitation,
+      // allowing measured bottleneck coverage to outweigh weak evidence.
+      const {focus}=a.evidence;
+      const pressure=focus===weakest ? (1-incumbent.vector[focus]/1e6) : 0;
+      a.utility+= a.attempts===0 ? .25 : pressure*.5;
+      if(a.attempts && !a.evidence.proven) a.utility-=.2;
+    }
     const main=actions.filter(a=>core.includes(a.arm));
     const focused=main.filter(a=>a.evidence.focus===weakest);
     const rivals=focused.length ? focused : main;
@@ -186,9 +202,10 @@ export function schedule(config,state,arms,count,plan,feasible,pair=null,{adapti
       // Repeated duplicates are evidence of a stale search niche in Evolve.
       // Optimize needs actual local observations before widening its roster.
       const uncovered=stalled && rivals.every(x=>
-        (optimize ? x.evidence.measured : x.attempts)>=3 && !x.evidence.proven);
+        (optimize ? x.evidence.measured>=2 : x.attempts>=3) && !x.evidence.proven);
       // A backup can establish its own specialty. A lone historical win
       // cannot displace current coverage indefinitely.
+      if(tied.includes(a.arm)) continue;
       a.blocked=!(uncovered && (a.attempts===0 || a.evidence.proven));
     }
   }

@@ -149,6 +149,16 @@ export function authenticateDispatch(key, envelope, expectation) {
 export const verifierOperation = (ticket, seat, retry) =>
   hash("verifier-dispatch", [ticket.id, ticket.bundle, ticket.planEpoch, seat, retry]);
 
+// A successful replay is the handoff boundary. Reserve against the
+// original readiness epoch even when a later preflight changes prices.
+export function issueReview(state,replay,retry,worker) {
+  const {ticket,bundle,planEpoch,seat,evaluation:receipt}=replay;
+  const id=verifierOperation({id:ticket,bundle,planEpoch},seat,retry);
+  const operations=state.reviewOperations ??= {};
+  return operations[id] ??= {id,ticket,bundle,planEpoch,seat,retry,receipt,principal:worker.principal,
+    reserved:{money:worker.maxMoney,activeMs:worker.maxMs,dispatches:1},status:"pending"};
+}
+
 export function researchCard(card) {
   if (!isRecord(card) || Object.keys(card).length !== 4 ||
     !["technique", "source", "locator", "hypothesis"].every(key => typeof card[key] === "string" && card[key].trim()) ||

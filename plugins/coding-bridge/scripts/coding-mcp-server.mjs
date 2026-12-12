@@ -64,7 +64,7 @@ const TOOLS = [
   {
     name: "coding_agent_run",
     description:
-      "Run a coding or research task using any ready built-in provider (`'claude-oauth'`, `'grok-oauth'`, `'cursor-oauth'`, `'devin-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`) or any custom `<PREFIX>_*` provider discovered from ~/.config/coding-bridge.env via `grok -p` for Grok OAuth, `cursor-agent -p` for Cursor OAuth, `devin -p` for Devin OAuth, or isolated `claude -p` for other providers. Returns a `session_id` for `coding_agent_reply`.",
+      "Run a coding or research task using any ready built-in provider (`'claude-oauth'`, `'grok-oauth'`, `'cursor-oauth'`, `'devin-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`) or any custom `<PREFIX>_*` provider discovered from ~/.config/coding-bridge.env via `grok -p` for Grok OAuth, `cursor-agent -p` for Cursor OAuth, `devin -p` for Devin OAuth, or isolated `claude -p` for other providers. Use `session_id` for `coding_agent_reply` only when the response does not mark the session non-resumable.",
     inputSchema: {
       type: "object",
       properties: {
@@ -237,6 +237,7 @@ function sendError(id, code, message) {
 }
 
 async function dispatchTool(toolName, args) {
+  if(Object.hasOwn(args,"dry_run")) throw Error("Unsupported option dry_run");
   if (toolName === "coding_bridge_status" || toolName === "status") {
     return handleBridgeStatus(args);
   }
@@ -353,6 +354,7 @@ async function readOptionalStdin(timeoutMs) {
 async function runCliMode(cliArgs) {
   const toolName = cliArgs[0];
   if (!toolName || toolName === "--help" || toolName === "-h") {
+    if(cliArgs.length>1) throw Error("Unsupported arguments after help");
     process.stdout.write(
       [
         "Usage: coding-bridge <status [--brief|--json] [--stdin]|doctor [--offline]|run|reply|review> [--args '<json>' | --args-file <path> | stdin JSON]",
@@ -363,19 +365,32 @@ async function runCliMode(cliArgs) {
   }
 
   let rawJson = "";
-  const argsIdx = cliArgs.indexOf("--args");
-  const fileIdx = cliArgs.indexOf("--args-file");
-  const isOptionalArgsTool = ["coding_bridge_status","status","doctor"].includes(toolName);
-  if ((argsIdx!==-1 && fileIdx!==-1) || (argsIdx!==-1 && !cliArgs[argsIdx+1]?.trim()) ||
-      (fileIdx!==-1 && !cliArgs[fileIdx+1]) || (cliArgs.includes("--stdin") && (argsIdx!==-1 || fileIdx!==-1)))
+  const status=["coding_bridge_status","status"].includes(toolName);
+  const isOptionalArgsTool=status || toolName==="doctor";
+  const sources=["--args","--args-file","--stdin"];
+  const allowed=new Set(toolName==="doctor" ? ["--offline","--json"] :
+    status ? [...sources,"--offline","--brief","--json"] : sources);
+  const flags=new Map();
+  for(let i=1;i<cliArgs.length;i++) {
+    const flag=cliArgs[i];
+    if(!allowed.has(flag) || flags.has(flag)) throw Error("Unsupported or repeated option "+flag);
+    if(flag==="--args" || flag==="--args-file") {
+      const value=cliArgs[++i];
+      if(!value?.trim() || value.startsWith("--")) throw Error("Missing value for "+flag);
+      flags.set(flag,value);
+    } else flags.set(flag,true);
+  }
+  if(sources.filter(k=>flags.has(k)).length>1)
     throw Error("Provide one JSON input via --args, --args-file or stdin");
-  if (argsIdx !== -1 && cliArgs[argsIdx + 1] !== undefined) {
-    rawJson = cliArgs[argsIdx + 1];
-  } else if (fileIdx !== -1 && cliArgs[fileIdx + 1]) {
-    rawJson = readFileSync(cliArgs[fileIdx + 1], "utf8");
+  if(flags.has("--brief") && flags.has("--json")) throw Error("Choose --brief or --json");
+  if (flags.has("--args")) {
+    rawJson = flags.get("--args");
+  } else if (flags.has("--args-file")) {
+    rawJson = readFileSync(flags.get("--args-file"), "utf8");
+    if(!rawJson.trim()) throw Error("Expected JSON in --args-file");
   } else if (!process.stdin.isTTY && toolName!=="doctor") {
     if (isOptionalArgsTool) {
-      rawJson = await readOptionalStdin(cliArgs.includes("--stdin") ? 5000 : cliArgs.includes("--brief") ? 5 : 500);
+      rawJson = await readOptionalStdin(flags.has("--stdin") ? 5000 : flags.has("--brief") ? 5 : 500);
     } else {
       const chunks = [];
       for await (const chunk of process.stdin) {
@@ -385,7 +400,7 @@ async function runCliMode(cliArgs) {
     }
   }
 
-  if(cliArgs.includes("--stdin") && !rawJson.trim()) throw Error("Expected JSON on stdin");
+  if(flags.has("--stdin") && !rawJson.trim()) throw Error("Expected JSON on stdin");
   // A quiet pipe never authorizes probes, even if its writer is late.
   let parsedArgs = isOptionalArgsTool ? {verify_new:false} : {};
   if (rawJson.trim()) {
@@ -404,11 +419,11 @@ async function runCliMode(cliArgs) {
     validateProbeControls(parsedArgs);
     parsedArgs.verify_new ??= false;
   }
-  if (toolName === "doctor" || ["status","coding_bridge_status"].includes(toolName) && (cliArgs.includes("--brief") || cliArgs.includes("--offline"))) {
+  if (toolName === "doctor" || status && (flags.has("--brief") || flags.has("--offline"))) {
     const { discoverAllProviders } = await import("./lib/config.mjs");
     const providers = [...discoverAllProviders().values()].map(c => [c.provider,
       c.disabledByConfig ? "BLOCKED" : c.configured ? "CONFIGURED" : "UNKNOWN"]);
-    console.log(cliArgs.includes("--json") ? JSON.stringify(Object.fromEntries(providers)) :
+    console.log(flags.has("--json") ? JSON.stringify(Object.fromEntries(providers)) :
       providers.map(row => row.join("  ")).join("\n"));
     return;
   }

@@ -34,7 +34,7 @@ The bridge runs `devin -p --prompt-file <0600 tmpfile> --permission-mode <MODE> 
 ## Tools Provided
 - `coding_bridge_status` — Auto-discover built-in and custom providers, inspect Claude/Grok/Cursor/Devin OAuth status and Cursor/Devin `available_models`, run first-time Anthropic `/v1/messages` handshake verification (cached by config fingerprint), and inspect `default_model` / `default_effort`
 - `coding_agent_run` — Run a task on a provider with current verified readiness (returns `session_id`)
-- `coding_agent_reply` — Resume an existing `session_id` for multi-turn fixes
+- `coding_agent_reply` — Resume an existing `session_id` with the same verified identity
 - `coding_agent_review` — Strict read-only cross-model code review for Swarm `@verifier`
 
 
@@ -47,3 +47,7 @@ Successful API probes expire after 12 hours and failed probes after 20 seconds. 
 Only `api_key` uses `claude --bare`. Bearer mode sets `ANTHROPIC_AUTH_TOKEN` and an empty `ANTHROPIC_API_KEY`. Bearer and Claude OAuth use strict MCP configuration and empty setting sources without `--bare`. Use a separate sandbox for untrusted code.
 
 Complete reviews split large text diffs at file boundaries into at most 16 requests of 80,000 bytes each. For binary changes, larger files or failed partitions, inspect the full change locally before accepting it.
+
+### Session identity
+
+OAuth replies require a fresh account check. A generic login message or an unlabelled model list cannot identify the account. When the initial run reports `resumable: false`, start a new run. Same-account OAuth token rotation is supported. API sessions remain bound to the original credential.

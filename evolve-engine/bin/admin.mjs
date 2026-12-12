@@ -81,7 +81,7 @@ if(command==="install" || command==="install-source") {
 } else if (command === "version") console.log("all-in-1-swarm · engine schema 3 · Node "+process.version);
 else if (command === "doctor") {
   console.log("Node",process.version,"\nState",path.join(base,"state"));
-  diagnose(home);
+  await diagnose(home);
   const runs=path.join(state,"evolve");
   if(stat(runs)?.isDirectory()) for(const id of fs.readdirSync(runs).filter(project)) {
     const dir=path.join(runs,id);

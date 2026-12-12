@@ -149,7 +149,7 @@ for(const price of [0,10]) test("pending and active panels reprice in both direc
   input.dispatchReceipt={...body,mac:signDispatch(f.input.inputs.coordinatorKey,body)};
   if(!price) assert.throws(()=>vote(f.store,input),{code:"DISPATCH_LIMIT_EXCEEDED"});
   approve(f,price?vote(f.store,input):f.vote(current,"PASS"));
-  assert.equal(f.store.state().usage.money,price);
+  assert.equal(f.store.state().usage.money,10); // abandoned handoff plus actual vote
   checkLedger(f.store.config(),f.store.state());
   audit(f);
 });

@@ -287,7 +287,11 @@ export async function assertProviderReady(cfg,{refreshAccount=false}={}) {
     if(version.exitCode!==0) throw Error("PROVIDER_BLOCKED version check failed");
     const fp=capability(cfg,path,version);
     if(oauth) {
-      const status=await cachedProbe(cfg.provider,fp,()=>auth(path),45000,x=>x.logged_in,refreshAccount);
+      // A preflight may have sampled the previous login before this request.
+      // Share the concurrency bound, never the in-flight identity result.
+      const status=refreshAccount
+        ? await sharedProbe(Symbol("session identity"),()=>auth(path))
+        : await cachedProbe(cfg.provider,fp,()=>auth(path),45000,x=>x.logged_in);
       if(!status.logged_in) throw Error("PROVIDER_BLOCKED "+(status.status ?? "not logged in"));
       return status;
     }

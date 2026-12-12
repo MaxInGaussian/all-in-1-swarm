@@ -41,6 +41,9 @@ export function tauB(pairs) {
 export const draw = (key,...parts)=>parseInt(hash("draw",[key,...parts]).slice(0,12),16)/2**48;
 
 export function promote(pairs,score,config,ordinal) {
+  // Reflection may omit a metric or an instance required only at F4.
+  // A different coordinate cannot stand in for the calibrated endpoint.
+  if(!Number.isSafeInteger(score)) return {promote:true,calibrated:false,audit:false,tauQ:0,reason:"MISSING_ENDPOINT"};
   const {calibration,auditFraction}=config.profile;
   const audit=draw(config.experimentKey,"audit",ordinal)<auditFraction/1e6;
   const tau=tauB(pairs);

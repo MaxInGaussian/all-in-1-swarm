@@ -1,4 +1,4 @@
-import { isHardFeasible,isReleaseEligible } from "./objectives.mjs";
+import { observedGain,isHardFeasible,isReleaseEligible } from "./objectives.mjs";
 import { behaviorCell, migrateScore, replacement } from "./descriptors.mjs";
 import { pairKey } from "./crossover.mjs";
 import { measureProgress, selectIncumbent, compareIncumbents, utility } from "./objectives.mjs";
@@ -365,6 +365,16 @@ export function eligiblePairs(archive, history, config, changedUnits) {
 export function projected(candidate, config) {
   const weights = coordinateWeights(config.evaluation.coords);
   return Object.entries(weights).reduce((sum, [key, weight]) => sum + mul(weight, fromQ(candidate.vector[key])), 0n);
+}
+
+export function materialProgress(config,history,checkpoint,summary) {
+  if(config.version<3) return summary.best>checkpoint.best && summary.best-checkpoint.best>=config.profile.scoreProgress ||
+    summary.hv>checkpoint.hv && summary.hv-checkpoint.hv>=config.profile.hvProgress;
+  if(config.mode==="optimize") return summary.incumbent!=null && (checkpoint.incumbent==null ||
+    observedGain(history[summary.incumbent],history[checkpoint.incumbent],config)>config.profile.practicalGain);
+  return summary.coverage>checkpoint.coverage || summary.hv>checkpoint.hv ||
+    BigInt(summary.hvExact ?? 0)>BigInt(checkpoint.hvExact ?? 0) ||
+    summary.best!=null && (checkpoint.best==null || summary.best>checkpoint.best);
 }
 
 export function progress(archive, history, config) {

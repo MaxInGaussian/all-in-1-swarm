@@ -326,7 +326,11 @@ function runMatched(axis,options,names,seeds=200,offset=0) {
       assert.ok(result[axis]<=limits[axis],name+" exceeds "+axis);
       assert.ok(Object.values(result).every(Number.isFinite));
       assert.equal(result.duplicateCalls,0);
-      assert.ok(result.money>=result.verifierMoney);
+      const cap=modeDefaults(options.mode ?? "evolve",variant==="v2"?2:3);
+      assert.ok(result.rounds<=cap.rounds && result.attempts<=cap.attempts);
+      assert.ok(result.attempts<=result.rounds*cap.profile.slots);
+      assert.equal(result.money,result.dispatchMoney+result.verifierMoney+result.calls*(options.callCost ?? 1/16));
+      assert.equal(result.time,result.dispatchMs/1000+result.verifierMoney+result.calls*(options.callTime ?? 1/8));
       assert.equal(result.votes,result.verified*2);
       assert.equal(result.verifierMoney,result.votes*.125);
       if(options.mode==="optimize") assert.equal(result.merges,result.escapes);
@@ -404,13 +408,17 @@ for (const {axis,mode,free} of scenarios) {
 for(const {axis,mode,free} of scenarios) {
   test("unannotated production roster "+mode+" "+axis+(free?" free":""),t=>{
     const options={mode,focusMetric:false,...(free?{callTime:0,callCost:0}:{})};
-    for(const offset of [400,800]) {
+    for(const offset of [400,800,1200]) {
       const rows=runMatched(axis,options,["full","twoFamily"],400,offset);
       const paired=pairedGate(rows.full,rows.twoFamily,"unannotated "+offset);
       const work=mean(rows.full,"specialistJobs");
       assert.ok(work>0,"backup roster was never exercised");
       assert.ok(paired.gain>=-.005,"unannotated specialist dilution "+paired.gain);
-      t.diagnostic(JSON.stringify({offset,work,...paired}));
+      const adverse=runMatched(axis,{...options,specialistFamily:"flex-1",reverseRoster:true,discount:1},["full"],400,offset);
+      const perturbed=pairedGate(adverse.full,rows.twoFamily,"reordered roster "+offset);
+      assert.ok(perturbed.gain>=-.005,"reordered roster dilution "+perturbed.gain);
+      assert.ok(mean(adverse.full,"specialistJobs")>0);
+      t.diagnostic(JSON.stringify({offset,work,...paired,perturbed}));
     }
   });
 }
@@ -439,4 +447,25 @@ test("unavailable synthetic reviewers consume a retry but cannot admit a candida
   assert.equal(x.utility,.25);
   assert.ok(x.money<=limits.money);
   for(let i=0;i<seen.length;i+=2) assert.deepEqual(seen.slice(i,i+2),[[seen[i][0],0,0],[seen[i][0],0,1]]);
+});
+
+test("blind vetoes have reproducible findings and are not retried as incomplete",()=>{
+  const x=simulate("full","money",0,{review:({seat})=>seat===0?"VETO":"PASS"});
+  assert.ok(x.vetoes>0);
+  assert.equal(x.votes,2*x.vetoes);
+  assert.equal(x.verified,0);
+  assert.equal(x.utility,.25);
+});
+
+test("a crossover competes for normal slots and requires a registered integrator",()=>{
+  let exercised=false;
+  for(let seed=0;seed<64;seed++) {
+    const result=simulate("full","money",seed);
+    if(!result.merges) continue;
+    assert.ok(result.attempts<=2*result.rounds);
+    assert.equal(simulate("full","money",seed,{registerIntegrators:false}).merges,0);
+    exercised=true;
+    break;
+  }
+  assert.ok(exercised);
 });

@@ -135,7 +135,7 @@ providers** — plus native Gemini & Google Search, plus unlimited custom `<PREF
 
 | Provider | Auth | Default model | Best at |
 | :--- | :--- | :--- | :--- |
-| `codex` | ChatGPT OAuth | `gpt-6.2-sol` | Deep coding, strict review, raster images |
+| `codex` | ChatGPT OAuth | Configured Codex CLI model (e.g. `gpt-6.2-sol`) | Deep coding, strict review, raster images |
 | `claude-oauth` | Claude Pro/Max | CLI default | Long-context architecture & audits |
 | `grok-oauth` | xAI/SuperGrok OAuth (`grok login`) | CLI default *(or `GROK_OAUTH_MODEL`)* | Architecture, code & debug with fast reasoning — no API-key billing |
 | `cursor-oauth` | Cursor OAuth (`cursor-agent login`) | CLI default *(or `CURSOR_OAUTH_MODEL` / per-call slug)* | Multi-model coding & cross-model review under a single Cursor subscription |
@@ -183,7 +183,7 @@ bees from the verified provider list based on capability, context size, and curr
 
 | Provider *(aliases)* | Auth Mode | Default Model | Global Endpoint | China / Plan Endpoint |
 | :--- | :--- | :--- | :--- | :--- |
-| **`codex`** | ChatGPT OAuth (`codex login`) | `gpt-6.2-sol` | Local Codex CLI | — |
+| **`codex`** | ChatGPT OAuth (`codex login`) | Configured Codex CLI model (e.g. `gpt-6.2-sol`) | Local Codex CLI | — |
 | **`claude-oauth`** *(claude)* | Native `claude login` | Claude CLI default *(or `CLAUDE_OAUTH_MODEL`)* | First-party Anthropic | — |
 | **`grok-oauth`** *(grok-build, xai-oauth)* | Native `grok login` (xAI/SuperGrok subscription) | `grok` CLI default *(or `GROK_OAUTH_MODEL`)* | Local `grok` (`grok-build`) CLI | — |
 | **`cursor-oauth`** *(cursor, cursor-agent, cursor-cli)* | Native `cursor-agent login` (Cursor subscription) | Cursor CLI default *(or `CURSOR_OAUTH_MODEL`)* | Local `cursor-agent` (`agent`) CLI | — |

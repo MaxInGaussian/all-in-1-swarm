@@ -1,6 +1,6 @@
 import { executionKey, hash, requireThat } from "./canonical.mjs";
 import { budgetAdd, fits, zeroBudget } from "./contract.mjs";
-import { syncActive } from "./accounting.mjs";
+import { abandonReviews, syncActive } from "./accounting.mjs";
 
 export class EvaluationLease {
   constructor(tx,ticket,need,execute,settle,owner) {
@@ -61,6 +61,7 @@ export function recoverLeases(tx,exited) {
     const ticket=s.tickets[id];
     tx.directCharge(lease.need);
     if (ticket) {
+      abandonReviews(tx,ticket);
       tx.release(ticket.reservation);
       Object.assign(ticket,{reservation:zeroBudget(),status:"INCOMPLETE",reason:"INTERRUPTED_OPERATION"});
       if (ticket.artifact) s.history[ticket.artifact].status="INCOMPLETE";

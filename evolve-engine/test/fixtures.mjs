@@ -63,7 +63,7 @@ const rows = workspaces.map(root => {
   const correct = !(alpha.includes("bad-union") && quality>50 || alpha.includes("guard-fail") || purpose === "hidden" && alpha.includes("hidden-fail") ||
     purpose === "reflection" && alpha.includes("minibatch-fail"));
   const observation = { combined_score: score, correct, checks: { schema: true },
-    metrics: { quality }, instance_scores: Object.fromEntries(cases.map(id => [id, score])),
+    metrics: purpose==="reflection" && alpha.includes("omit-quality") ? {} : { quality }, instance_scores: Object.fromEntries(cases.map(id => [id, score])),
     asi_trace: purpose === "reflection" ? [{ unit: "alpha", diagnosticCode: "trace", suggestedAction: "Recheck the public score" }] : [] };
   return { score, observation };
 });

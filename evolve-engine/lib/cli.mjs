@@ -7,7 +7,7 @@ import { example, initSchema } from "./init-spec.mjs";
 import { formatCoordValue } from "./logger.mjs";
 import { ambiguity,combinedId } from "./contract.mjs";
 import {
-  apply, closeRound, compatibility, planInit, exportReport, init, openRun, requestResearch, resume, retryEval, runLog,
+  apply, closeRound, compatibility, planInit, exportReport, init, openRun, requestResearch, resume, retryEval, runLog, verificationStep,
   selectBatch, selectTicket, status, stop, submit, verifyEval, vote,
 } from "./machine.mjs";
 import { materialize, outsideRepo } from "./snapshot.mjs";
@@ -102,6 +102,10 @@ function argumentsFor(argv) {
     }
   }
   if(!flags.help) {
+    if(["schema","example","ambiguity"].includes(command)) {
+      for(const [option,field] of options) if(["run","repo","stateDir"].includes(field) && seen.has(field))
+        throw new EngineError("USAGE",option+" is not supported by "+command);
+    }
     const allowed={
       mode:["example","plan","init"], tail:["log"], ticket:["explain"],
       artifacts:["compare"], compact:["status"], input:["plan","init","ambiguity","materialize",...transitions.keys()],
@@ -186,7 +190,7 @@ function execute(flags, stdin) {
       if(label?.[1]==="0") return {label:"C0",baseline:state.archive.baseline,
         events:runLog(store).events.filter(e=>!e.ticket && e.iteration===0)};
       requireThat(ticket,"TICKET_NOT_FOUND","Use a candidate label such as C2 or a ticket ID");
-      return {label:"C"+(ticket.ordinal+1),ticket,events:runLog(store).events.filter(e=>e.ticket===ticket.id)};
+      return {label:"C"+(ticket.ordinal+1),ticket,verification:verificationStep(state,ticket),events:runLog(store).events.filter(e=>e.ticket===ticket.id)};
     }
     const pair=flags.artifacts?.split(",").map(id=>state.history[id]);
     requireThat(pair?.length===2 && pair.every(x=>x?.scalar!=null),"ARTIFACT_NOT_FOUND");
@@ -220,12 +224,23 @@ function execute(flags, stdin) {
   return (command === "materialize" ? exportSnapshot : transitions.get(command))(store, input);
 }
 
-function ticketDetail(ticket) {
+function verificationDetail(step) {
+  if(!step) return null;
+  if(step.action==="wait") return "Replay in progress · check status";
+  if(step.action==="resume") {
+    const reason={"verifier-panel":"Verifier panel unavailable","replay-failed":"Replay failed",
+      "verifier-exhausted":"Verifier retries exhausted"}[step.reason];
+    return reason+" · restore reviewer readiness and run resume with fresh preflight";
+  }
+  return "Seat "+step.seat+(step.action==="vote" ? " · replay passed · run vote" : " · replay needed · run verify-eval");
+}
+
+function ticketDetail(ticket,verification=ticket.verification) {
   const step={
     SELECTED:"Awaiting proposal · submit the worker result",
     CRITIQUING:"Awaiting critique · submit the critic result",
     EVALUATING:"Evaluation in progress · check status",
-    VERIFYING:"Awaiting verifier evidence · run verify-eval and vote",
+    VERIFYING:verificationDetail(verification),
     REPAIRABLE:"Repair available · run select",
   }[ticket.status];
   return step ?? ticket.reason ?? ticket.admissionRoute;
@@ -251,7 +266,7 @@ export function main(argv = process.argv.slice(2), { stdin = process.stdin, stdo
     if(flags.json || ["schema","example"].includes(flags.command)) stdout.write(canonical(result)+"\n");
     else if(flags.command==="explain") {
       const ticket=result.ticket;
-      const title=ticket ? [result.label,ticket.status,ticketDetail(ticket),
+      const title=ticket ? [result.label,ticket.status,ticketDetail(ticket,result.verification),
         ticket.intent,ticket.target].filter(Boolean).join(" · ") : "C0 · Frozen baseline";
       const events=result.events.slice(-6).map(e=>[e.event,e.status,e.reason,e.verifier?.verdict].filter(Boolean).join(" · "));
       stdout.write([title,ticket?.hypothesis,...events,"Use --json for complete evidence."].filter(Boolean).join("\n")+"\n");
@@ -265,7 +280,11 @@ export function main(argv = process.argv.slice(2), { stdin = process.stdin, stdo
         ...result.ticketSummary.slice(-8).map(x=>"C"+(x.ordinal+1)+" "+x.status+" "+ticketDetail(x)),
         ...Object.entries(result.byProvider).map(([name,row])=>name+"  "+row.dispatches+" dispatches  "+row.money+" "+result.currency),
         "Use report --json for full evidence and lineage."] : [];
-      stdout.write([...(result.warning ? [result.warning] : []),summary,...details].join("\n")+"\n");
+      const headline=flags.command==="status" && result.verification ?
+        summary+"  |  "+verificationDetail(result.verification) : summary;
+      stdout.write([...(result.warning ? [result.warning] : []),headline,...details].join("\n")+"\n");
+    } else if(flags.command==="status" && result.verification) {
+      stdout.write(human({...result,verification:verificationDetail(result.verification)})+"\n");
     } else stdout.write(human(result)+"\n");
     return 0;
   } catch (error) {

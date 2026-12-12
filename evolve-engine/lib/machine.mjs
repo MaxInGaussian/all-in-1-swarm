@@ -8,7 +8,7 @@ import { mergeSamples } from "./descriptors.mjs";
 import { armNeed, addNeeds, calls, publicNeed, unionNeed, track, release, fundPanel, fundProposal, duplicateReason } from "./planning.mjs";
 import { workerBrief } from "./brief.mjs";
 import { roster } from "./dispatch.mjs";
-import { activeTicketIds, syncActive, spending } from "./accounting.mjs";
+import { abandonReviews, activeTicketIds, syncActive, spending } from "./accounting.mjs";
 import { observedGain, utility, selectIncumbent, isReleaseEligible } from "./objectives.mjs";
 import fs from "node:fs";
 import os from "node:os";
@@ -28,7 +28,7 @@ import {
 import { inspectChanges, mergeFile, optionalFiles, unitContents } from "./scope.mjs";
 import { fingerprints, preNovelty, smallEdit } from "./novelty.mjs";
 import {
-  admit, openingArchive, rewardReference, marginalContribution, qualificationRoute, distill, eligiblePairs, emptyArchive, endpointIncumbent,
+  admit, materialProgress, openingArchive, rewardReference, marginalContribution, qualificationRoute, distill, eligiblePairs, emptyArchive, endpointIncumbent,
   envelope, finalist, parentProbabilities, paretoTarget, progress, rebuild, scratchpad,
 } from "./archive.mjs";
 import { assignCredit, chooseOperators, reward } from "./bandit.mjs";
@@ -38,7 +38,7 @@ import {
 } from "./evaluate.mjs";
 import {
   authenticateDispatch, currentVotes, expectedSeat, panelBudget, researchCard, reviewBrief, selectPanel,
-  splitRound, validateVote, verifierOperation,
+  splitRound, validateVote, issueReview, verifierOperation,
 } from "./verify.mjs";
 import { Store, Transaction, atomicWrite, recoverApply, withLock, writeJSON } from "./store.mjs";
 import {
@@ -965,6 +965,7 @@ function credit(config, state, ticket, candidate, status = null) {
 }
 
 function finish(config, state, tx, ticket, status, reason, candidate = null, extra = {}) {
+  abandonReviews(tx,ticket);
   release(tx, ticket);
   ticket.status = status;
   ticket.reason = reason;
@@ -1067,6 +1068,42 @@ function candidateGuard(store, config, state, ticket, workspace) {
     if (!(error instanceof EngineError)) throw error;
     return { candidate, reason: error.code };
   }
+}
+
+function noveltyHistory(config,state,ticket) {
+  // Compare siblings with the same opening population, including prior
+  // rounds' rejected probes, never with a faster sibling's live result.
+  return historySorted(state).filter(x=>(config.version<3 || !x.ticket || x.round<ticket.round) &&
+    x.artifact!==ticket.artifact && (x.scalar!==null || Object.keys(x.anchor).length));
+}
+
+// A higher ordinal may already have completed a speculative evaluation.
+// Keep its receipts and actual costs, but revoke its provisional ownership.
+// The winning ticket uses its own seed, author and independent panel.
+function claimArtifact(config,state,tx,ticket,artifact) {
+  const prior=state.history[artifact],other=state.tickets[prior?.ticket];
+  if(config.version!==3 || !other || other.round!==ticket.round || other.ordinal<=ticket.ordinal ||
+      other.artifact!==artifact || other.repairOf || ticket.repairOf) return prior;
+  requireThat(!state.leases?.[other.id],"BUSY","Retry submission after the sibling evaluation settles",3);
+  other.superseded=prior;
+  if(other.status==="CRITIQUING") cancelOutstanding(config,state,tx,other,"EXACT_DUPLICATE");
+  if(other.status==="VERIFYING") {
+    abandonReviews(tx,other);
+    release(tx,other);
+  }
+  if(other.pairKey) state.archive.pairStates[other.pairKey]="INCOMPATIBLE";
+  delete other.observedGain;
+  delete other.contribution;
+  delete other.credit;
+  other.status="REJECTED";
+  other.reason="EXACT_DUPLICATE";
+  state.archive.admitted=state.archive.admitted.filter(id=>id!==artifact);
+  state.calibration=state.calibration?.filter(row=>row[2]!==other.ordinal) ?? [];
+  delete state.history[artifact];
+  rebuild(state.archive,state.history,config);
+  syncActive(state);
+  deriveRewards(config,state,true);
+  return null;
 }
 
 export function submit(store, input) {
@@ -1177,8 +1214,15 @@ export function submit(store, input) {
       return out;
     }
     const { candidate, inspection, start, units, reason } = guarded;
-    const prior = state.history[candidate.artifact];
+    const prior = reason ? state.history[candidate.artifact] : claimArtifact(config,state,tx,ticket,candidate.artifact);
     const rejection=duplicateReason(candidate.artifact,prior,ticket.original,reason);
+    if(!rejection && config.version===3 && !prior) {
+      const veto=state.ledger.some(v=>v.verdict==="VETO" && state.tickets[v.ticket].artifact===ticket.artifact);
+      if(veto || hasContradiction(store,state,ticket)) {
+        state.history[candidate.artifact]=candidate;
+        return finish(config,state,tx,ticket,"REJECTED",veto?"HARD_VETO":"REPLAY_FAILED",candidate);
+      }
+    }
     if (rejection) {
       if (!prior) {
         state.history[candidate.artifact] = candidate;
@@ -1192,7 +1236,7 @@ export function submit(store, input) {
     }
     const parent = primaryOf(state, ticket);
     const baselineUnits = unitMap(store, config, config.baseline);
-    const previous = historySorted(state).filter(item => item.scalar !== null || Object.keys(item.anchor).length)
+    const previous = noveltyHistory(config,state,ticket)
       .map(item => ({ artifact: item.artifact, anchor: item.anchor, fingerprint: fingerprints(unitMap(store, config, item.snapshot), baselineUnits,config.version===3) }));
     const starting = unitMap(store, config, start.snapshot);
     const changed = [...units].filter(([id, bytes]) => !starting.get(id).equals(bytes)).map(([id]) => id);
@@ -1218,7 +1262,7 @@ export function submit(store, input) {
       context.history=opening.history;
       if(config.profile.critique && !ticket.critique) {
         const author=ticketArm(state,ticket);
-        const stats=state.dispatches.filter(d=>d.arm===author.id && d.reward!==null);
+        const stats=state.dispatches.filter(d=>d.arm===author.id && d.reward!==null && state.tickets[d.ticket].round<ticket.round);
         const probability=(1+stats.filter(d=>d.reward<0).length)/(2+stats.length);
         const cost=a=>a.estimateMoney/config.profile.moneyScale+a.estimateMs/config.profile.latencyScaleMs;
         const eligible=latest(state).arms.filter(a=>a.role!=="research" && !ticket.panel.includes(a.principal) &&
@@ -1347,8 +1391,7 @@ export function retryEval(store, input) {
     const starting = unitMap(store, config, start.snapshot);
     const changed = [...units].filter(([id, bytes]) => !starting.get(id).equals(bytes)).map(([id]) => id);
     const small = smallEdit(units, starting, changed, config.version);
-    const previous = historySorted(state)
-      .filter(item => item.artifact !== candidate.artifact && (item.scalar !== null || Object.keys(item.anchor).length))
+    const previous = noveltyHistory(config,state,ticket)
       .map(item => ({ artifact: item.artifact, anchor: item.anchor, fingerprint: fingerprints(unitMap(store, config, item.snapshot), baselineUnits,config.version===3) }));
     const novelty = preNovelty(fingerprints(units, baselineUnits,config.version===3), previous, config.profile, config.version===3 ? parseInt(hash("audit",[config.experimentKey,ticket.ordinal]).slice(0,8),16) : ticket.ordinal, small);
     const parent = primaryOf(state, ticket);
@@ -1522,7 +1565,9 @@ export function verifyEval(store, input) {
     return replayResult(state,ticket,found);
     function replayResult(state,ticket,found) {
     const receipt = found.evaluation;
+    if(config.version===3 && !found.passed) return {receipt,passed:false,reason:store.readReceipt(receipt).error};
     const retry = currentVotes(state, ticket).filter(vote => vote.seat === input.seat && vote.verdict === "INCOMPLETE").length;
+    if(config.version===3) issueReview(state,found,retry,reviewers(state,ticket)[input.seat]);
     return { receipt, passed: found.passed, ...readonlyEvidence(store, ticket.bundle, receipt),
       permissions:{codexSandbox:"read-only",codingMode:"readonly"},
       brief: reviewBrief(ticket.bundle, input.seat, receipt), operation: verifierOperation(ticket, input.seat, retry),
@@ -1571,6 +1616,11 @@ export function vote(store, input) {
     const receipt = authenticateDispatch(store.inputs().coordinatorKey, input.dispatchReceipt, {
       operation, worker: reviewer, response: payload,
     });
+    if(config.version===3) {
+      const op=state.reviewOperations?.[operation];
+      requireThat(op?.status==="pending" && op.receipt===input.receipt,"STALE_VERIFICATION",undefined,3);
+      op.status="settled";
+    }
     release(tx, ticket, armNeed(reviewer));
     tx.charge({ dispatches: 1, activeMs: receipt.ms, money: receipt.money });
     const decision = validateVote(receipt.status === "ok" ? input.verdict : "INCOMPLETE",
@@ -1823,13 +1873,7 @@ export function closeRound(store, input) {
       rebuild(state.archive, state.history, config, number % config.profile.migration === 0);
       state.lessons = lessonsFrom(store, config, state);
       const summary = progress(state.archive, state.history, config);
-      const material = config.version===3 ? (config.mode==="optimize" ? summary.incumbent!=null &&
-        (state.lastCheckpoint.incumbent==null || observedGain(state.history[summary.incumbent],
-          state.history[state.lastCheckpoint.incumbent],config)>config.profile.practicalGain) :
-        summary.coverage>state.lastCheckpoint.coverage || summary.hv>state.lastCheckpoint.hv ||
-        BigInt(summary.hvExact ?? 0)>BigInt(state.lastCheckpoint.hvExact ?? 0) || summary.best!=null && (state.lastCheckpoint.best==null || summary.best>state.lastCheckpoint.best)) : summary.best > state.lastCheckpoint.best &&
-        summary.best - state.lastCheckpoint.best >= config.profile.scoreProgress ||
-        summary.hv > state.lastCheckpoint.hv && summary.hv - state.lastCheckpoint.hv >= config.profile.hvProgress;
+      const material=materialProgress(config,state.history,state.lastCheckpoint,summary);
       if (material) state.lastCheckpoint = { round: number, ...summary };
       const ids = tickets.map(ticket => ticket.id);
       const split = splitRound(state.ledger, ids).length > 0;
@@ -1901,6 +1945,13 @@ export function stop(store, input) {
     requireThat(state.phase !== "FINALIZING", "RELEASE_FINALIZING", undefined, 3);
     for (const id of [...activeTicketIds(state)]) {
       const ticket = state.tickets[id];
+      if(config.version===3 && ticket.status==="VERIFYING" &&
+          Object.values(state.reviewOperations ?? {}).some(op=>op.ticket===id && op.status==="pending")) {
+        abandonReviews(tx,ticket);
+        release(tx,ticket);
+        ticket.panel=[];
+        ticket.reason="WAITING_VERIFIER";
+      }
       if (["SELECTED","CRITIQUING"].includes(ticket?.status) && !state.leases?.[id]) cancelOutstanding(config, state, tx, ticket);
     }
     state.reason = state.phase === "PAUSED_DEADLOCK" ? "SPLIT_GENERATIONS" : "USER_STOP";
@@ -1955,15 +2006,18 @@ function refreshPanel(config, state, tx, ticket) {
   const available = config.version===3 ? panelCurrent(state,ticket) : old.length && seat !== null && old.slice(seat).every(worker => nextReady.reviewers.some(item =>
     item.principal === worker.principal && item.family === worker.family && item.model === worker.model && item.transport === worker.transport));
   const replay = state.replays.find(item => item.ticket === ticket.id && item.planEpoch === ticket.planEpoch && item.seat === seat);
-  if (available) {
+  // Transient replay errors require a fresh invocation and a newly
+  // funded epoch whether or not the reviewers changed.
+  if (available && !(config.version===3 && replay && !replay.passed)) {
     const retries = currentVotes(state, ticket).filter(item => item.seat === seat && item.verdict === "INCOMPLETE").length;
-    if(config.version===3 && (retries>=2 || replay && !replay.passed)) {
-      finish(config,state,tx,ticket,"INCOMPLETE",retries>=2?"VERIFIER_EXHAUSTED":"REPLAY_FAILED",state.history[ticket.artifact]);
+    if(config.version===3 && retries>=2) {
+      finish(config,state,tx,ticket,"INCOMPLETE","VERIFIER_EXHAUSTED",state.history[ticket.artifact]);
       return;
     }
     state.phase = retries >= 2 || replay && !replay.passed ? "WAITING_VERIFIER" : "ACTIVE";
     return;
   }
+  abandonReviews(tx,ticket);
   release(tx, ticket);
   const author=reviewAuthor(state,ticket);
   const plan = fundedPlan(config,state,author,availableBudget(config,state));
@@ -1976,8 +2030,8 @@ function refreshPanel(config, state, tx, ticket) {
 }
 
 function hasContradiction(store,state,ticket) {
-  return state.replays.some(r=>r.bundle===ticket.bundle && !r.passed &&
-    (r.error==="REPLAY_MISMATCH" || r.error===undefined && store.readReceipt(r.evaluation).error==="REPLAY_MISMATCH"));
+  return state.replays.some(r=>state.tickets[r.ticket].artifact===ticket.artifact && !r.passed &&
+    (r.error==="REPLAY_MISMATCH" || store.readReceipt(r.evaluation).error==="REPLAY_MISMATCH"));
 }
 
 const availableBudget = available;
@@ -2042,6 +2096,21 @@ export function compatibility(state) {
     warning:"Inspect-only. This v3 snapshot has no authentication. Preserve it and start a new run."} : {};
 }
 
+export function verificationStep(state,ticket) {
+  if(ticket?.status!=="VERIFYING") return null;
+  const seat=expectedSeat(state,ticket);
+  if(state.leases?.[ticket.id]) return {action:"wait",seat};
+  if(seat===null || state.version===3 && !panelCurrent(state,ticket))
+    return {action:"resume",seat:null,reason:"verifier-panel"};
+  const replay=state.replays.find(r=>r.ticket===ticket.id && r.bundle===ticket.bundle &&
+    r.planEpoch===ticket.planEpoch && r.seat===seat);
+  const retries=currentVotes(state,ticket).filter(v=>v.seat===seat && v.verdict==="INCOMPLETE").length;
+  if(retries>=2 || replay && !replay.passed)
+    return {action:"resume",seat,reason:retries>=2?"verifier-exhausted":"replay-failed"};
+  const issued=state.version!==3 || state.reviewOperations?.[verifierOperation(ticket,seat,retries)]?.status==="pending";
+  return {action:replay && issued ? "vote" : "verify-eval",seat};
+}
+
 function statusOf(config, state) {
   const activeIds = activeTicketIds(state);
   const ticket = state.tickets[activeIds[0]];
@@ -2052,7 +2121,7 @@ function statusOf(config, state) {
     reason: state.reason, round: state.round, attempts: state.nextAttempt, ...progress(state.archive, state.history, config),
     frontierCount: state.archive.front.length, currentTicket: ticket?.id ?? null,
     ...(activeIds.length > 1 ? { activeTickets: activeIds } : {}),
-    tier: ticket?.tier ?? null,
+    tier: ticket?.tier ?? null, verification:verificationStep(state,ticket),
     missingEvidence: ticket?.status === "VERIFYING" ? ticket.panel.length ? expectedSeat(state, ticket) : "verifier-panel" : null,
     disputedRules: state.splitStreak >= 2 ? disputedRules(state) : [], usage: state.usage, remaining: available(config, state),
     reserved: state.reserved, release: { phase: state.phase, bundle: state.history[state.finalist]?.bundle ?? null },
@@ -2060,7 +2129,9 @@ function statusOf(config, state) {
 }
 
 export function status(store) {
-  return statusOf(store.config(), store.state());
+  const config=store.config(),state=store.state();
+  if(config.version===3 && state.finalist && state.authentication) store.verifyState(config,state);
+  return statusOf(config,state);
 }
 
 export function runLog(store, { tail = 0 } = {}) {
@@ -2080,6 +2151,7 @@ export function runLog(store, { tail = 0 } = {}) {
 export function exportReport(store) {
   const config = store.config();
   const state = store.state();
+  if(config.version===3 && state.finalist && state.authentication) store.verifyState(config,state);
   const { archive } = state;
   const endpoint = config.release.endpoint;
   const currentIncumbent = (config.version>=3 ? selectIncumbent : endpointIncumbent)(archive, state.history, config);
@@ -2114,6 +2186,7 @@ export function exportReport(store) {
       }
     }
     const derived = {
+      verification:verificationStep(state,ticket),
       intent,
       selectedParent,
       endpointIncumbent: incumbentId,

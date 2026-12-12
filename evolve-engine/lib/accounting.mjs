@@ -23,6 +23,16 @@ export function checkLedger(config, state) {
     && fits(budgetAdd(reserved,state.usage), config.limits), "RESERVATION_DRIFT", undefined, 3);
 }
 
+// Once handed off, a missing response is not evidence of zero spend.
+// Call before releasing the rest of this ticket's reservation.
+export function abandonReviews(tx,ticket) {
+  for(const op of Object.values(tx.state.reviewOperations ?? {})) {
+    if(op.ticket!==ticket.id || op.status!=="pending") continue;
+    tx.charge(op.reserved);
+    op.status="charged";
+  }
+}
+
 export function spending(state) {
   const byProvider=record(),byBillingPool=record();
   function add(worker,charge) {
@@ -40,6 +50,10 @@ export function spending(state) {
   for(const vote of state.ledger) {
     const worker=state.readiness.find(r=>r.epoch===vote.planEpoch)?.reviewers.find(w=>w.principal===vote.principal);
     if(worker && vote.money!=null) add(worker,vote);
+  }
+  for(const op of Object.values(state.reviewOperations ?? {})) if(op.status==="charged") {
+    const worker=state.readiness.find(r=>r.epoch===op.planEpoch).reviewers.find(w=>w.principal===op.principal);
+    add(worker,{money:op.reserved.money,ms:op.reserved.activeMs});
   }
   // Older receipts didn't persist per-seat spending.
   const rows=Object.values(byProvider);

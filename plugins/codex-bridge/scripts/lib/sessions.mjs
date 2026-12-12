@@ -1,5 +1,3 @@
-import { resolveCodexBin } from "./capabilities.mjs";
-import { runProcess, PROBE_TIMEOUT_SEC } from "./process.mjs";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -8,30 +6,30 @@ import { join, isAbsolute } from "node:path";
 const root = join(process.env.PLUGIN_DATA || join(homedir(), ".local","state"), "codex-bridge","sessions");
 const file = id => join(root,createHash("sha256").update(id).digest("hex")+".json");
 
-async function loginIdentity(home) {
-  const hash=createHash("sha256");
-  hash.update(JSON.stringify([home,process.env.OPENAI_API_KEY,process.env.CODEX_API_KEY,
-    process.env.OPENAI_ORG_ID,process.env.OPENAI_PROJECT_ID]));
+function loginIdentity(home) {
+  let data={};
   try {
-    const data=JSON.parse(readFileSync(join(home,"auth.json"),"utf8"));
-    // Prefer the stable account over rotating OAuth access/refresh tokens.
-    const account=data.tokens?.account_id ?? data.account_id;
-    hash.update(JSON.stringify([data.auth_mode,data.OPENAI_API_KEY,account ?? data.tokens ?? data]));
+    data=JSON.parse(readFileSync(join(home,"auth.json"),"utf8")) ?? {};
   } catch(error) {
-    if(error.code!=="ENOENT") throw Error("Cannot verify Codex login identity");
-    // Keychain-backed installations may have no local auth.json.
-    const login=await runProcess(resolveCodexBin(),["login","status"],{cwd:homedir(),timeoutSec:PROBE_TIMEOUT_SEC});
-    if(login.timedOut || login.exitCode<0) throw Error("Cannot verify Codex login identity");
-    hash.update(JSON.stringify([login.exitCode,login.stdout.trim(),login.stderr.trim()]));
+    if(error.code!=="ENOENT") return null;
   }
-  return hash.digest("hex");
+  // Generic login status is identical for unrelated keychain accounts.
+  // Only stable principal IDs or explicit credentials can bind a thread.
+  const id=value=>typeof value==="string" && value.trim() ? value.trim() : null;
+  const account=id(data.tokens?.account_id) ?? id(data.account_id);
+  const keys=[data.OPENAI_API_KEY,process.env.OPENAI_API_KEY,process.env.CODEX_API_KEY].map(id);
+  if(!account && !keys.some(Boolean)) return null;
+  return createHash("sha256").update(JSON.stringify(["session-v2",home,data.auth_mode,
+    account,keys,process.env.OPENAI_ORG_ID,process.env.OPENAI_PROJECT_ID])).digest("hex");
 }
 
-async function fingerprint(input) {
+function fingerprint(input) {
   const home=process.env.CODEX_HOME || join(homedir(),".codex");
   const files=[join(home,"config.toml"),
     join(input.cwd,".codex","config.toml")];
-  const defaults=[await loginIdentity(home),process.env.CODEX_MODEL,process.env.CODEX_BIN,input.profile ?? null];
+  const login=loginIdentity(home);
+  if(!login) return null;
+  const defaults=[login,process.env.CODEX_MODEL,process.env.CODEX_BIN,input.profile ?? null];
   const hash=createHash("sha256").update(JSON.stringify(defaults));
   for (const file of files) {
     hash.update(file);
@@ -57,7 +55,7 @@ export async function inSession(input, reply, invoke) {
   let saved;
   if (reply) {
     if (input.output_schema !== undefined) throw new Error("RESUME_SCHEMA_UNSUPPORTED");
-    try { saved = JSON.parse(readFileSync(file(id),"utf8")); } catch { throw new Error("UNKNOWN_SESSION"); }
+    try { saved = JSON.parse(readFileSync(file(id),"utf8")); } catch { throw new Error("UNKNOWN_SESSION: Start a new run with a verifiable account."); }
     for (const [field,value] of Object.entries(saved)) {
       if (field==="fingerprint") continue;
       const requested = input[field] === undefined ? value : input[field];
@@ -69,12 +67,18 @@ export async function inSession(input, reply, invoke) {
     input[idKey] = id;
   }
   if (!input.cwd) throw new Error("ABSOLUTE_CWD_REQUIRED");
-  const identity=input.dry_run ? null : await fingerprint(input);
+  const identity=input.dry_run ? null : fingerprint(input);
+  if(reply && !identity) throw Error("SESSION_IDENTITY_UNAVAILABLE: Start a new run with a verifiable account.");
   if(reply && identity!==saved.fingerprint) throw Error("SESSION_MISMATCH defaults");
   const result = await invoke(input);
   if (result.isError || input.ephemeral || input.dry_run) return result;
   const payload = JSON.parse(result.text);
   const session = payload[idKey] || id;
+  if (session && !identity) {
+    payload.resumable=false;
+    payload.resume_error="SESSION_IDENTITY_UNAVAILABLE";
+    return {...result,text:JSON.stringify(payload,null,2)};
+  }
   if (session) {
     const saved = {fingerprint:identity,cwd:input.cwd, [key]:input[key] ?? ranks[0],
       allow_web_search:input.allow_web_search ?? false, model:input.model ?? payload.model ?? null,

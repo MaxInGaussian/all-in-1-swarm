@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +66,7 @@ else if(args.includes("exec")){
                 self.assertFalse(self.invoke(name, "run", args, **{kind: "1"})["ok"])
 
     def test_codex_catalog_fast_and_bound_reply(self):
+        self.env["OPENAI_API_KEY"]="fixture-principal"
         args = dict(self.input, model="m", speed="fast", sandbox="read-only", reasoning_effort="persistent")
         self.assertTrue(self.invoke("codex", "run", args)["ok"])
         reply = dict(self.input, thread_id="thread-1")
@@ -198,7 +200,7 @@ else if(args.includes("exec")){
         config=Path(self.env["CODING_BRIDGE_ENV"])
         config.write_text(config.read_text().replace("CLAUDE_OAUTH_ENABLED=false","CLAUDE_OAUTH_ENABLED=true"))
         self.vendor.write_text(self.vendor.read_text().replace("if (args[0]==='--version')",
-            """if(args[0]==='auth') console.log('{"loggedIn":true}');
+            """if(args[0]==='auth') console.log('{"loggedIn":true,"accountId":"fixture"}');
 else if (args[0]==='--version')"""))
         self.invoke("coding","status",dict(verify_new=False))
         args=dict(self.input,provider="claude-oauth")
@@ -208,6 +210,7 @@ else if (args[0]==='--version')"""))
         self.assertEqual(self.log.read_text().count('"auth"'),3)  # one per status, run and reply
         config.write_text(config.read_text()+"CLAUDE_OAUTH_MODEL=changed\n")
         self.assertIn("MISMATCH",self.invoke("coding","reply",reply)["error"])
+        self.env["OPENAI_API_KEY"]="fixture-principal"
         self.assertTrue(self.invoke("codex","run",self.input)["ok"])
         (self.home/".codex").mkdir(exist_ok=True)
         (self.home/".codex/config.toml").write_text('model = "changed"\n')
@@ -515,3 +518,146 @@ else if (args[0]==='--version')"""))
         files=list((self.home/".local/state/coding-bridge/sessions").glob("*.json"))
         self.assertTrue(files)
         self.assertNotIn("first-account",files[0].read_text())
+
+    def test_strict_coding_cli_flags_never_reach_discovery(self):
+        task=json.dumps(dict(self.input,provider="glm"))
+        for args in [
+            ["status","--args",'{"verify_new":true}',"--args",'{"verify_new":false}'],
+            ["coding_bridge_status","--args-file","missing","--args-file","again"],
+            ["status","--stdin","--stdin"],["status","--json","--brief"],
+            ["status","--verify-new"],["run","--dry-run","--args",task],
+            ["coding_agent_run","--args",task,"--offline"],
+            ["reply","--brief"],["review","unexpected"],["doctor","--args","{}"],
+        ]:
+            with self.subTest(args=args):
+                proc=self.bridge("coding",*args)
+                self.assertNotEqual(proc.returncode,0)
+                self.assertRegex(json.loads(proc.stdout)["error"],"Unsupported|repeated|Choose")
+        self.assertIn("Unsupported",self.invoke("coding","run",dict(self.input,provider="glm",dry_run=True))["error"])
+        self.assertFalse(self.log.exists())
+
+    def test_codex_generic_login_cannot_bind_thread(self):
+        self.vendor.write_text(self.vendor.read_text().replace("not logged in","Logged in using ChatGPT"))
+        result=self.invoke("codex","run",self.input,ACCOUNT="one")
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["resumable"])
+        denied=self.invoke("codex","reply",dict(self.input,thread_id="thread-1"),ACCOUNT="two")
+        self.assertFalse(denied["ok"])
+        self.assertNotIn('"resume"',self.log.read_text())
+
+    def test_grok_requires_stable_identity_and_allows_token_rotation(self):
+        self.env["GROK_BIN"]=str(self.vendor)
+        cfg=Path(self.env["CODING_BRIDGE_ENV"])
+        cfg.write_text(cfg.read_text().replace("GROK_OAUTH_ENABLED=false","GROK_OAUTH_ENABLED=true"))
+        self.vendor.write_text(self.vendor.read_text().replace("if (args[0]==='--version')",
+            """if(args[0]==='models') console.log(JSON.stringify({models:["grok"],accountId:process.env.ACCOUNT,token:process.env.TOKEN}));
+else if(args.includes('-p')) console.log(JSON.stringify({text:'answer',sessionId:process.env.SESSION || 'grok-session'}));
+else if (args[0]==='--version')"""))
+        args=dict(self.input,provider="grok-oauth")
+        reply=dict(args,session_id="grok-session")
+        bound=self.invoke("coding","run",args,ACCOUNT="one",TOKEN="first")
+        self.assertTrue(bound["ok"])
+        self.assertEqual(bound["session_id"],reply["session_id"])
+        for env in [dict(ACCOUNT="two"),{}]:
+            self.assertFalse(self.invoke("coding","reply",reply,**env)["ok"])
+        unbound=self.invoke("coding","run",args,SESSION="generic")
+        self.assertFalse(unbound["resumable"])
+        self.assertFalse(self.invoke("coding","reply",dict(args,session_id="generic"))["ok"])
+        self.assertNotIn('"-r"',self.log.read_text())
+        self.assertTrue(self.invoke("coding","reply",reply,ACCOUNT="one",TOKEN="rotated")["ok"])
+        self.assertEqual(self.log.read_text().count('"-r"'),1)
+
+    def test_claude_late_reply_cannot_join_preflight_from_previous_account(self):
+        cfg=Path(self.env["CODING_BRIDGE_ENV"])
+        cfg.write_text(cfg.read_text().replace("CLAUDE_OAUTH_ENABLED=false","CLAUDE_OAUTH_ENABLED=true"))
+        account=self.home/"principal"
+        account.write_text("first")
+        self.vendor.write_text(self.vendor.read_text().replace("if (args[0]==='--version')",
+            """if(args[0]==='auth'){
+  const fs=require("node:fs"),home=process.env.HOME;
+  const accountId=fs.readFileSync(home+"/principal","utf8");
+  if(fs.existsSync(home+"/hold") && !fs.existsSync(home+"/sampled")){
+    fs.writeFileSync(home+"/sampled",accountId);
+    const until=Date.now()+8000;
+    while(fs.existsSync(home+"/hold") && Date.now()<until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);
+  } else fs.writeFileSync(home+"/latest",accountId);
+  console.log(JSON.stringify({loggedIn:true,accountId}));
+}
+else if (args[0]==='--version')"""))
+        args=dict(self.input,provider="claude-oauth")
+        self.assertTrue(self.invoke("coding","run",args,CLAUDE_CODE_OAUTH_TOKEN="initial")["ok"])
+        script=ROOT/"plugins/coding-bridge/scripts/coding-mcp-server.mjs"
+        hold=self.home/"hold"
+        hold.touch()
+        def wait_for(path,value):
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline:
+                if path.exists() and path.read_text()==value:
+                    return True
+                time.sleep(.01)
+            return False
+        with subprocess.Popen(["node",script],env=self.env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE,text=True) as p:
+            def send(i,name,arguments):
+                p.stdin.write(json.dumps(dict(id=i,jsonrpc="2.0",method="tools/call",
+                    params=dict(name=name,arguments=arguments)))+"\n")
+                p.stdin.flush()
+            try:
+                send(1,"coding_bridge_status",dict(verify_new=False))
+                self.assertTrue(wait_for(self.home/"sampled","first"))
+                account.write_text("second")
+                send(2,"coding_agent_reply",dict(args,session_id="session-1"))
+                self.assertTrue(wait_for(self.home/"latest","second"))
+            finally:
+                hold.unlink()
+                out,err=p.communicate(timeout=15)
+        self.assertEqual(p.returncode,0,err)
+        rows={row["id"]:row for row in map(json.loads,out.splitlines())}
+        self.assertIn("SESSION_MISMATCH",rows[2]["result"]["content"][0]["text"])
+        self.assertNotIn("--resume",self.log.read_text())
+        account.write_text("first")
+        self.assertTrue(self.invoke("coding","reply",dict(args,session_id="session-1"),
+                                    CLAUDE_CODE_OAUTH_TOKEN="rotated")["ok"])
+
+    def test_feishu_refresh_retains_pins_and_doctor_checks_effective_overrides(self):
+        outside=self.home/"off path's tools"
+        outside.mkdir()
+        which=self.home/"which"
+        which.write_text('#!/bin/sh\ncase "$1" in agy|lark-cli) exit 1;; esac\nexec /usr/bin/which "$@"\n')
+        which.chmod(0o755)
+        pins={}
+        for key in ["FEISHU_DEFAULT_AGY_BIN","FEISHU_DEFAULT_LARK_BIN"]:
+            exe=outside/key
+            exe.write_text("#!/bin/sh\nexit 0\n")
+            exe.chmod(0o755)
+            pins[key]=str(exe)
+        subprocess.run(["node",ROOT/"evolve-engine/bin/admin.mjs","install",ROOT],env=dict(self.env,**pins),
+                       check=True,capture_output=True)
+        admin=self.home/".local/bin/all-in-1-swarm"
+        shim=admin.parent/"all-in-1-swarm-feishu"
+        def call(command,**env):
+            return subprocess.run([admin,command],env=dict(self.env,**env),capture_output=True,text=True)
+        original=shim.read_bytes()
+        self.assertEqual(call("refresh-binaries").returncode,0)
+        self.assertEqual(original,shim.read_bytes())
+        self.assertEqual(call("doctor").returncode,0)
+        for key,path in pins.items():
+            exe=Path(path)
+            exe.chmod(0o600)
+            broken=call("doctor")
+            self.assertNotEqual(broken.returncode,0)
+            self.assertIn(key,broken.stderr)
+            self.assertNotEqual(call("refresh-binaries").returncode,0)
+            self.assertEqual(shim.read_bytes(),original)
+            exe.chmod(0o755)
+        self.assertNotEqual(call("doctor",AGY_BIN="/missing/agy").returncode,0)
+        (self.home/".config/feishu-bridge.env").write_text("LARK_BIN=/missing/lark-cli\n")
+        self.assertNotEqual(call("doctor").returncode,0)
+
+    def test_codex_model_tables_follow_cli_configuration(self):
+        for name,expected in [("README.md","Configured Codex CLI model"),("README.zh-CN.md","Codex CLI 配置的默认模型")]:
+            rows=[line for line in (ROOT/name).read_text().splitlines()
+                  if line.startswith(("| `codex` |","| **`codex`** |")) and "ChatGPT OAuth" in line]
+            self.assertEqual(len(rows),2)
+            for row in rows:
+                self.assertIn(expected,row.split("|")[3])

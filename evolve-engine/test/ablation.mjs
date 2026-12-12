@@ -1,12 +1,12 @@
 // Paired synthetic workload. Only the proposal generator and judges know the
 // two latent subsystem reliabilities. Scheduling and admission see measurements.
-import { modeDefaults,publicCalls,eligibleProposer,fits,budgetAdd,budgetSub,zeroBudget } from "../lib/contract.mjs";
-import { escapeAllowance,schedule, recordTrust, forecastGain } from "../lib/policy.mjs";
+import { readiness,modeDefaults,publicCalls,eligibleProposer,fits,budgetAdd,budgetSub,zeroBudget } from "../lib/contract.mjs";
+import { canIntegrate,escapeAllowance,schedule, recordTrust, forecastGain } from "../lib/policy.mjs";
 import { expectedSeat,validateVote } from "../lib/verify.mjs";
 import { duplicateReason, fundProposal, track, release } from "../lib/planning.mjs";
-import { admit, commonAncestor, rewardReference,openingArchive,marginalContribution, qualificationRoute, emptyArchive, rebuild, endpointIncumbent, parentProbabilities } from "../lib/archive.mjs";
+import { progress,materialProgress,admit, commonAncestor, rewardReference,openingArchive,marginalContribution, qualificationRoute, emptyArchive, rebuild, endpointIncumbent, parentProbabilities } from "../lib/archive.mjs";
 import { relativeReward,reward, chooseOperators } from "../lib/bandit.mjs";
-import { weightedDraw } from "../lib/canonical.mjs";
+import { hash,weightedDraw } from "../lib/canonical.mjs";
 import { measureProgress,observedGain } from "../lib/objectives.mjs";
 import { calibrationSample,draw, sequential, promote } from "../lib/fidelity.mjs";
 import { shapley } from "../lib/crossover.mjs";
@@ -40,22 +40,30 @@ export function pairedJudge(values,control,seed,key,{split="public",early=false,
   }
 }
 
-export function simulate(variant,axis,seed,{callTime=1/8,callCost=1/16,mode="evolve",critique=true,family="openai",includeSpecialist=true,focusMetric=true,review=()=>"PASS"}={}) {
+export function simulate(variant,axis,seed,{callTime=1/8,callCost=1/16,mode="evolve",critique=true,family="openai",includeSpecialist=true,focusMetric=true,specialistFamily="specialist",reverseRoster=false,discount=0,registerIntegrators=true,review=()=>"PASS"}={}) {
   const legacy=variant==="v2", version=legacy?2:3, level=legacy?3:variants.indexOf(variant);
   const optimize=mode==="optimize";
-  const config={mode,version,limits:{diffBytes:96000},experimentKey:String(seed),seed:String(seed),goal:"Raise end-to-end reliability",
-    profile:modeDefaults(mode,version).profile,scope:[{id:"left"},{id:"right"}],
+  const {rounds,attempts,profile}=modeDefaults(mode,version);
+  const config={mode,version,limits:{diffBytes:96000,rounds,attempts},experimentKey:String(seed),seed:String(seed),goal:"Raise end-to-end reliability",
+    profile,scope:[{id:"left"},{id:"right"}],
     evaluation:{runner:{timeoutMs:0},verifierRunner:{timeoutMs:0},tier:"noisy-statistical",trialCount:8,invariants:[],coords:[{id:"score",source:"combined"},{id:"left",source:"metric"},{id:"right",source:"metric"}]},
     release:{endpoint:"score",floors:{}},descriptorGroups:{left:"a",right:"b"}};
   // Use integer thousandths for production reservations. This workload
   // has no optional archive resampling, and reviewers pass on first replay.
   config.profile.resamples=0;
   const scale=1000;
+  const priced=(a)=>({...a,maxMoney:scale,maxMs:scale,estimateMs:scale,estimateMoney:scale-(a.family===specialistFamily?discount:0)});
   const providers=[proposer(),proposer(optimize?"reflective_diff":"structural_rewrite","challenger"),
-    proposer(optimize?"reflective_diff":"pareto_explore","specialist")].map(worker=>({...worker,maxMoney:scale,maxMs:scale}));
+    proposer(optimize?"reflective_diff":"pareto_explore",specialistFamily)].map(priced);
   if(!legacy && focusMetric) providers.forEach((arm,i)=>{arm.focusMetric=["left","right","bottleneck"][i];});
-  const arms=level<2 ? providers.filter(a=>a.family===family) :
+  const workers=level<2 ? providers.filter(a=>a.family===family) :
     includeSpecialist ? providers : providers.slice(0,2);
+  const roster=registerIntegrators ? [...workers,...workers.map(a=>priced(proposer("combine",a.family)))] : workers;
+  const ready=readiness({preflight:hash("simulation","ready"),arms:reverseRoster?roster.reverse():roster,
+    reviewers:["audit","replay"].map((name,i)=>({...reviewer(name,i+1),maxMoney:125,maxMs:125}))},1,version);
+  const judges=ready.reviewers;
+  const arms=ready.arms.filter(a=>a.role!=="combine");
+  const integrators=ready.arms.filter(a=>a.role==="combine");
   const point=(id,v,island,observed,parents,units)=>{
     const [left,right]=v.map((x,i)=>q(x+.06*(draw(seed,id,"metric",i)-.5)));
     return {artifact:id,scalar:observed,units,island,changedBytes:0,parents,
@@ -69,8 +77,7 @@ export function simulate(variant,axis,seed,{callTime=1/8,callCost=1/16,mode="evo
   const contributors=[];
   const seen=new Set([base.join()]), calibration=[], chains=new Map();
   let duplicate=0,eliminated=0,beneficial=0,regret=0,tokens=0,synergy=0,integration=0,merges=0,critiques=0;
-  let verified=0, specialistJobs=0, rejectedDuplicates=0, duplicateCalls=0,escapes=0;
-  const judges=["audit","replay"].map((name,i)=>({...reviewer(name,i+1),maxMoney:125,maxMs:125}));
+  let vetoes=0,verified=0, specialistJobs=0, rejectedDuplicates=0, duplicateCalls=0,escapes=0;
   const room=()=>{
     const left=Math.floor(scale*(limits[axis]-used[axis]));
     return {money:axis==="money"?left:1e9,activeMs:axis==="time"?left:1e9,
@@ -104,15 +111,19 @@ export function simulate(variant,axis,seed,{callTime=1/8,callCost=1/16,mode="evo
         calls++; // one replay per seat, reused on retry
         for(let retry=0;retry<2;retry++) {
           const verdict=review({id,seat,retry,reviewer});
-          const vote=validateVote(verdict,[],config,id);
+          const findings=verdict==="VETO" ? [{kind:"hard",rule:"correctness",unit:"left",evidence:[id],
+            statement:"Replay demonstrates an invariant violation",remedy:"Restore the invariant"}] : [];
+          const vote=validateVote(verdict,findings,config,id);
           state.ledger.push({ticket:id,bundle:id,planEpoch:1,seat,principal:reviewer.principal,...vote});
           money+=reviewer.maxMoney/scale;
           dispatches++;
+          if(vote.verdict==="VETO") {vetoes++;break;}
           if(vote.verdict==="PASS") break;
           if(retry===1) admitted=false;
         }
         if(!admitted) break;
       }
+      if(state.ledger.some(v=>v.ticket===id && v.verdict==="VETO")) admitted=false;
       if(admitted) verified++;
     }
     if(!fits({dispatches,money:money*scale,activeMs:money*scale,evalCalls:calls},ticket.reservation))
@@ -138,8 +149,10 @@ export function simulate(variant,axis,seed,{callTime=1/8,callCost=1/16,mode="evo
     latent[child.artifact]=values;
     admit(archive,history,config,child);
   };
-  for(let round=0;round<100;round++) {
-    const width=level===0?1:2;
+  let checkpoint={round:0,...progress(archive,history,config)};
+  for(let round=0;round<rounds && state.nextAttempt<attempts;round++) {
+    if(round>=profile.minRounds && round-checkpoint.round>=profile.patience) break;
+    const width=Math.min(level===0?1:profile.slots,attempts-state.nextAttempt);
     const before=incumbent();
     const opening=level>=4 ? rewardReference(archive,history) : null;
     const reference=opening ? openingArchive(opening,history,config) : state;
@@ -157,7 +170,28 @@ export function simulate(variant,axis,seed,{callTime=1/8,callCost=1/16,mode="evo
           config.seed,ordinal,"parent",2);
         jobs.push({arm,parent,island});
       }
-    } else if(level>=4) jobs.push(...schedule(config,state,arms,width,plan,feasible,null,{adaptive:level>=9}));
+    } else if(level>=4) {
+      const escape=escapeAllowance(config,state,width)>0;
+      let best=null;
+      if(level>=5 && (!optimize || escape)) {
+        for(const a of contributors.filter(x=>x.child.units[0]==="left")) {
+          for(const b of contributors.filter(x=>x.child.units[0]==="right")) {
+            const conflict=a.parent!==b.parent;
+            if(conflict && level<6) continue;
+            const proposed=a.child.vector.left*b.child.vector.right/1e6;
+            if(proposed<=(best?.proposed ?? before.scalar+profile.coordGain)) continue;
+            const parents=[a.child.artifact,b.child.artifact];
+            const ancestor=commonAncestor(history,...parents);
+            const merged=[a.values[0],b.values[1]];
+            if(!ancestor || repeated(merged.join())) continue;
+            const pair={level:1,parents,contributors:[a.arm.principal,b.arm.principal],a,b,proposed,merged,conflict,ancestor};
+            if(integrators.some(arm=>eligibleProposer(config,arm,escape) && canIntegrate(state,arm,pair)
+                && feasible([plan(arm,pair)?.need]))) best=pair;
+          }
+        }
+      }
+      jobs.push(...schedule(config,state,ready.arms,width,plan,feasible,best,{adaptive:level>=9}));
+    }
     else for(let j=0;j<width;j++) {
       const arm=arms[(state.nextAttempt+j)%arms.length];
       if(!funded([arm])) break;
@@ -166,18 +200,20 @@ export function simulate(variant,axis,seed,{callTime=1/8,callCost=1/16,mode="evo
       jobs.push({arm,parent,island:j%archive.islands.length});
     }
     if(!jobs.length) break;
-    const pending=jobs.map((job,slot)=>begin(String(state.nextAttempt+slot),plan(job.arm)));
+    const pending=jobs.map((job,slot)=>begin(String(state.nextAttempt+slot),plan(job.arm,job.pair)));
     const reservations=pending.map(job=>job.reservation);
     const maxPatchBytes=state.trust?.radius ?? config.profile.exploitMaxPatchBytes;
-    const outputs=jobs.map(({arm,parent:id,island},slot)=>{
+    const outputs=jobs.map(({arm,parent:id,island,pair,escape},slot)=>{
+      if(escape) state.escapes=++escapes;
+      if(pair) id=pair.a.child.scalar>=pair.b.child.scalar ? pair.parents[0] : pair.parents[1];
       const i=state.nextAttempt+slot,parent=history[id];
       const predictedGain=optimize ? forecastGain(config,state,arm) : null;
       // A local worker tends to edit the same subsystem. Structural workers
       // favor the other one. The third arm targets the observed bottleneck.
-      const specialist=arm.family==="specialist";
+      const specialist=arm.family===specialistFamily;
       const side=specialist ? Number(parent.vector.right<parent.vector.left) :
         Number(draw(seed,i,"side")<(arm.family==="challenger"?.85:.15));
-      const values=[...latent[id]];
+      const values=[...(pair?.merged ?? latent[id])];
       // Symmetric local experts specialize on opposite components. A
       // generalist can target either bottleneck, with a lower peak score.
       const domain=arm.family==="challenger"?1:0;
@@ -187,17 +223,17 @@ export function simulate(variant,axis,seed,{callTime=1/8,callCost=1/16,mode="evo
       // start with the same physical edit allowance.
       const radius=optimize ? maxPatchBytes/4096 : 1;
       const change=n=>Math.max(values[side]-radius,Math.min(values[side]+radius,proposal(n)));
-      values[side]=change(0);
+      if(!pair) values[side]=change(0);
       const screen=(v,n)=>q(score(v)+.18*(draw(seed,i,"screen",n)-.5));
       const duplicate=repeated(values.join());
       seen.add(values.join());
-      let cheap=duplicate ? null : screen(values,0),money=1,calls=duplicate?0:3,reviewed=false;
+      let cheap=duplicate ? null : screen(values,0),money=1,calls=duplicate?0:pair?7:3,reviewed=false;
       // The critic sees only the noisy screen. Revisions are independent
       // draws from exactly the same worker and require a second screen.
       const risk=Math.min(1,Math.max(0,(parent.scalar-cheap)/180000));
       const headroom=1-parent.vector[side===0?"left":"right"]/1e6;
       const revision=extra(1.25,publicCalls(config));
-      if(!duplicate && critique && level>=7 && arms.some(a=>a.family!==arm.family) &&
+      if(!pair && !duplicate && critique && level>=7 && arms.some(a=>a.family!==arm.family) &&
           feasible([...reservations,revision]) && criticEV({probability:risk,avoidedLoss:1+16*callCost*headroom,cost:.25,revision:1})>0) {
         const alternate=values.with(side,change(1));
         reservations.push(revision);
@@ -212,12 +248,12 @@ export function simulate(variant,axis,seed,{callTime=1/8,callCost=1/16,mode="evo
       }
       const decision=level>=8 && !duplicate ? promote(calibration,cheap,config,i) : null;
       const promoted=!duplicate && (decision?.promote ?? true);
-      if(promoted && !legacy) calls++;
+      if(promoted && !legacy) calls+=pair?2:1;
       const control=legacy && parent.scalar>history.base.scalar ? latent[id] : base;
       const result=promoted ? pairedJudge(values,control,seed,i,{early:level>=8}) : null;
       calls+=result?.calls ?? 0;
       if(duplicate) duplicateCalls+=calls;
-      const child=point(String(i),values,island,result?.measured ?? 0,[id],[side===0?"left":"right"]);
+      const child=point(String(i),values,island,result?.measured ?? 0,pair?.parents ?? [id],pair?["left","right"]:[side===0?"left":"right"]);
       child.model=arm.model;
       child.author=arm.principal;
       child.round=round;
@@ -226,17 +262,17 @@ export function simulate(variant,axis,seed,{callTime=1/8,callCost=1/16,mode="evo
       const qualified=result?.pass && qualificationRoute(reference.archive,reference.history,config,child,parent)!=="none";
       let admitted;
       ({money,calls,admitted}=settle(pending[slot],qualified,money,calls,reviewed));
-      return {child,values,result,arm,parent,side,cheap,admitted,money,calls,reviewed,control,predictedGain,decision,duplicate};
+      return {child,pair,values,result,arm,parent,side,cheap,admitted,money,calls,reviewed,control,predictedGain,decision,duplicate};
     });
     if(!charge(outputs.reduce((s,x)=>s+x.money,0),outputs.reduce((sum,x)=>sum+x.money+x.calls*callTime,0),
       outputs.reduce((s,x)=>s+x.calls,0))) throw Error("reservation overrun");
-    for(const {child,values,result,arm,parent,cheap,reviewed,control,predictedGain,decision,admitted,duplicate:repeated} of outputs) {
+    for(const {child,pair,values,result,arm,parent,cheap,reviewed,control,predictedGain,decision,admitted,duplicate:repeated} of outputs) {
       const id=child.artifact;
       const ticket=state.tickets[id]={id,round,arm:arm.id,artifact:id,island:child.island,ordinal:state.nextAttempt++,
         target:"score",parents:child.parents,status:admitted?"ADMITTED":"REJECTED"};
       tokens+=Math.ceil(Buffer.byteLength(workerBrief(config,ticket,arm,config.scope))/4)+40*reviewed;
       critiques+=Number(reviewed);
-      specialistJobs+=Number(arm.family==="specialist");
+      specialistJobs+=Number(!pair && arm.family===specialistFamily);
       duplicate+=Number(repeated);
       const sample=calibrationSample(decision,cheap,result?.first,Number(id));
       if(sample) calibration.push(sample);
@@ -244,92 +280,56 @@ export function simulate(variant,axis,seed,{callTime=1/8,callCost=1/16,mode="evo
       if(admitted) {
         if(opening) ticket.contribution=marginalContribution(opening,history,config,child);
         install(child,values,result);
-        contributors.push({child,arm,values,parent});
+        if(!pair) contributors.push({child,arm,values,parent});
         if(child.scalar>history[chains.get(arm.id) ?? "base"].scalar) chains.set(arm.id,id);
       }
       // Ground truth is used for diagnostics only.
       if(!repeated && score(values)>score(control)+.01) {beneficial++; eliminated+=Number(!result?.pass);}
-      state.dispatches.push({ticket:id,ordinal:Number(id),status:"ok",arm:arm.id,ms:10,money:0,
-        reward:legacy ? reward(admitted?child:null,[parent],history.base,config) : relativeReward(admitted?child:null,parent,config,ticket.contribution)});
+      let amount=legacy ? reward(admitted?child:null,[parent],history.base,config) :
+        relativeReward(admitted?child:null,parent,config,ticket.contribution);
+      if(pair) {
+        merges++;
+        const {ancestor,a,b,conflict}=pair;
+        const block=v=>q(score(v)+.18*(draw(seed,Number(id),"attribution")-.5));
+        const credit=shapley(block(latent[ancestor]),block(a.values),block(b.values),
+          conflict?0:block(values),block(values));
+        synergy+=credit.synergy;
+        integration+=credit.integration;
+        if(admitted) {
+          amount=credit.integration;
+          for(const [i,source] of pair.parents.entries()) {
+            const d=state.dispatches.findLast(x=>x.ticket===source);
+            (d.attributions ??= []).push({ticket:id,phi:Math.round(i===0?credit.phiA:credit.phiB)});
+          }
+        }
+      }
+      const dispatch={ticket:id,ordinal:Number(id),status:"ok",arm:arm.id,ms:scale,money:scale};
+      if(reviewed) {
+        state.dispatches.push({...dispatch,reward:null},
+          {...dispatch,arm:arms.find(a=>a.family!==arm.family).id,ms:250,money:250,reward:null});
+      }
+      state.dispatches.push({...dispatch,reward:amount});
       archive.offspring[parent.artifact]=(archive.offspring[parent.artifact] ?? 0)+1;
-      if(optimize && !legacy && level>=4) {
+      if(!pair && optimize && !legacy && level>=4) {
         const observed=admitted ? observedGain(child,parent,config) : 0;
         ticket.editBudget={maxPatchBytes};
         ticket.predictedGain=predictedGain;
         if (result) recordTrust(state,ticket,config,observed);
       }
     }
-    // Only a non-contributing model in this roster can integrate. Keep
-    // accepted edits available across batches, including a later escape.
-    const escape=escapeAllowance(config,state,1)>0;
-    if(level>=5 && (!optimize || escape)) {
-      let best=null;
-      for(const a of contributors.filter(x=>x.child.units[0]==="left")) {
-        for(const b of contributors.filter(x=>x.child.units[0]==="right")) {
-          const conflict=a.parent!==b.parent;
-          if(conflict && level<6) continue;
-          const proposed=a.child.vector.left*b.child.vector.right/1e6;
-          // Do not buy a crossover on a difference explainable by the
-          // synthetic public noise bounds (two component errors and score).
-          if(proposed<=(best?.proposed ?? incumbent().scalar+150000)) continue;
-          const ancestor=commonAncestor(history,a.child.artifact,b.child.artifact);
-          if(!ancestor) continue;
-          const merged=[a.values[0],b.values[1]];
-          if(repeated(merged.join())) continue;
-          const independent=arms.find(x=>![a.arm.model,b.arm.model].includes(x.model));
-          if(!independent) continue;
-          const integrator=proposer("combine",independent.family,{maxMs:scale,maxMoney:scale});
-          if(!eligibleProposer(config,integrator,escape)) continue;
-          const pair={level:1,parents:[a.child.artifact,b.child.artifact],contributors:[a.arm.principal,b.arm.principal]};
-          const combine=plan(integrator,pair);
-          if(combine?.panel.length && feasible([combine.need]))
-            best={a,b,proposed,merged,integrator,conflict,ancestor,pair};
-        }
-      }
-      // Even a feasible complementary pair competes with the next
-      // ordinary proposal. An available integrator is not a free slot.
-      const selected=best && schedule(config,state,[...arms,best.integrator],1,plan,feasible,
-        best.pair,{adaptive:level>=9})[0];
-      if(selected?.pair) {
-        const {a,b,merged,integrator,conflict,ancestor}=best;
-        seen.add(merged.join());
-        if(escape) state.escapes=++escapes;
-        const ordinal=state.nextAttempt++,id=String(ordinal);
-        const pendingMerge=begin(id,plan(integrator,best.pair));
-        const result=pairedJudge(merged,base,seed,ordinal,{early:level>=8});
-        const parents=best.pair.parents;
-        const child=point(id,merged,selected.island,result.measured,parents,["left","right"]);
-        Object.assign(child,{round,ordinal,pairedGain:result.gain,model:integrator.model,author:integrator.principal});
-        const primary=a.child.scalar>=b.child.scalar ? a.child : b.child;
-        const qualified=result.pass && qualificationRoute(archive,history,config,child,primary)!=="none";
-        const {money,calls,admitted}=settle(pendingMerge,qualified,1,result.calls+4+5);
-        if(!charge(money,money+calls*callTime,calls)) throw Error("unfunded crossover");
-        // Measure all terms on one fresh, shared validation block.
-        const block=v=>q(score(v)+.18*(draw(seed,ordinal,"attribution")-.5));
-        const credit=shapley(block(latent[ancestor]),block(a.values),block(b.values),
-          conflict?0:block(merged),block(merged));
-        synergy+=credit.synergy;
-        integration+=credit.integration;
-        merges++;
-        state.tickets[id]={id,ordinal,round,arm:integrator.id,artifact:id,parents,island:child.island,
-          target:"score",status:admitted?"ADMITTED":"REJECTED"};
-        state.dispatches.push({ticket:id,arm:integrator.id,ordinal,status:"ok",ms:10,money:0,reward:admitted?credit.integration:-250000});
-        if(admitted) {
-          for(const [i,parent] of parents.entries()) {
-            const d=state.dispatches.find(x=>x.ticket===parent);
-            (d.attributions ??= []).push({ticket:id,phi:Math.round(i===0?credit.phiA:credit.phiB)});
-          }
-          install(child,merged,result);
-        }
-      }
-    }
-    state.rounds.push({material:observedGain(incumbent(),before,config)> (config.profile.practicalGain ?? 0)});
+    rebuild(archive,history,config,(round+1)%profile.migration===0);
+    const summary=progress(archive,history,config);
+    const material=materialProgress(config,history,checkpoint,summary);
+    if(material) checkpoint={round:round+1,...summary};
+    state.rounds.push({material});
   }
   const best=incumbent(), hidden=pairedJudge(latent[best.artifact],base,seed,"release",{split:"hidden"});
   const metrics=measureProgress(archive,history,{...config,version:3});
   const utility=best.artifact!=="base" && hidden.pass ? hidden.measured/1e6 : .25;
   if(Object.values(state.reserved).some(Boolean)) throw Error("unreleased reservation");
-  return {utility,votes:state.ledger.length,efficiency:(utility-.25)/used.money,regret:(regret+(limits[axis]-used[axis])*(1-utility))/limits[axis],
+  const dispatchMoney=state.dispatches.reduce((s,d)=>s+d.money,0)/scale;
+  const dispatchMs=state.dispatches.reduce((s,d)=>s+d.ms,0);
+  return {utility,dispatchMoney,dispatchMs,vetoes,rounds:state.rounds.length,attempts:state.nextAttempt,votes:state.ledger.length,efficiency:(utility-.25)/used.money,regret:(regret+(limits[axis]-used[axis])*(1-utility))/limits[axis],
     hiddenPass:Number(best.artifact!=="base" && hidden.pass),hv:metrics.hv,coverage:metrics.coverage,
     verified,verifierMoney:state.ledger.length*.125,duplicateCalls,escapes,specialistJobs,merges,rejectedDuplicates:duplicate+rejectedDuplicates,duplicate:duplicate/state.nextAttempt,falseElimination:eliminated/Math.max(1,beneficial),
     synergy:synergy/Math.max(1,merges),integration:integration/Math.max(1,merges),critiques,estimatedTokens:tokens,...used};

@@ -132,7 +132,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 
 | Provider | 认证方式 | 默认模型 | 擅长 |
 | :--- | :--- | :--- | :--- |
-| `codex` | ChatGPT OAuth | `gpt-6.2-sol` | 深度编码、严格评审、位图生成 |
+| `codex` | ChatGPT OAuth | Codex CLI 配置的默认模型（例如 `gpt-6.2-sol`） | 深度编码、严格评审、位图生成 |
 | `claude-oauth` | Claude Pro/Max | CLI 默认 | 超长上下文架构与审计 |
 | `grok-oauth` | xAI / SuperGrok OAuth（`grok login`） | CLI 默认 *（或 `GROK_OAUTH_MODEL`）* | 架构、编码与调试，推理快 —— 不走 API Key 计费 |
 | `cursor-oauth` | Cursor OAuth（`cursor-agent login`） | CLI 默认 *（或 `CURSOR_OAUTH_MODEL` / 按调用切换模型）* | 单个 Cursor 订阅下调度多家族模型编码与跨模型评审 |
@@ -185,7 +185,7 @@ Provider 列表中挑选工蜂。更多示例：`把仓库迁移到 ESM 并让�
 
 | Provider *(别名)* | 认证模式 | 默认模型 | 国际端点 | 国内 / 套餐端点 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`codex`** | ChatGPT OAuth（`codex login`） | `gpt-6.2-sol` | 本地 Codex CLI | — |
+| **`codex`** | ChatGPT OAuth（`codex login`） | Codex CLI 配置的默认模型（例如 `gpt-6.2-sol`） | 本地 Codex CLI | — |
 | **`claude-oauth`** *(claude)* | 原生 `claude login` | Claude CLI 默认 *(或 `CLAUDE_OAUTH_MODEL`)* | Anthropic 第一方 | — |
 | **`grok-oauth`** *(grok-build, xai-oauth)* | 原生 `grok login`（xAI / SuperGrok 订阅） | `grok` CLI 默认 *（或 `GROK_OAUTH_MODEL`）* | 本地 `grok`（`grok-build`）CLI | — |
 | **`cursor-oauth`** *(cursor, cursor-agent, cursor-cli)* | 原生 `cursor-agent login`（Cursor 订阅） | Cursor CLI 默认 *（或 `CURSOR_OAUTH_MODEL`）* | 本地 `cursor-agent`（`agent`）CLI | — |

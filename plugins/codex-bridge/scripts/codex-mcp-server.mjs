@@ -31,7 +31,7 @@ const TOOLS = [
   {
     name: "codex_run",
     description:
-      "Run a new OpenAI Codex coding/research task using the local ChatGPT OAuth session (`codex exec`). Returns a `thread_id` so follow-up fixes can continue in the same Codex session via `codex_reply`.",
+      "Run a new OpenAI Codex coding/research task using the local ChatGPT OAuth session (`codex exec`). Use `thread_id` with `codex_reply` for follow-ups when login identity can be verified. A response with resumable=false requires a new run.",
     inputSchema: {
       type: "object",
       properties: {

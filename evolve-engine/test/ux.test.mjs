@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
 import {fixture,proposer,reviewer} from "./fixtures.mjs";
-import {exportReport,init,planInit,requestResearch,submit,vote} from "../lib/machine.mjs";
+import {exportReport,init,planInit,requestResearch,resume,submit,vote} from "../lib/machine.mjs";
 import {signDispatch} from "../lib/verify.mjs";
 import {workerBrief} from "../lib/brief.mjs";
 import {example} from "../lib/init-spec.mjs";
@@ -243,4 +243,46 @@ test("an ineligible opening baseline supplies no previous best or round delta",t
   const log=events.map(e=>e.message).join("\n");
   assert.match(log,/Δbest n\/a/);
   assert.doesNotMatch(log,/Δbest null/);
+});
+
+test("schema, example and ambiguity reject irrelevant run location options",()=>{
+  for(const args of [["schema","init"],["example","--mode","optimize"],["ambiguity"]]) {
+    for(const flag of ["--run","--repo","--state-dir"]) {
+      let text="";
+      const sink={write:x=>text+=x};
+      const result=main([...args,flag,"irrelevant"],{stdout:sink,stderr:sink});
+      assert.equal(result,2);
+      assert.match(text,/USAGE/);
+      assert.ok(text.includes(flag));
+    }
+  }
+});
+
+test("verification guidance follows the current seat, replay, panel loss and recovery",t=>{
+  const f=fixture(t,{version:3});
+  const selection=f.select();
+  f.edit(selection,"score 60\n");
+  const x=f.submit(selection);
+  function check(action,expected,forbidden) {
+    const status=JSON.parse(invoke(f,"status","--json").data);
+    assert.equal(status.verification.action,action);
+    for(const args of [["explain","C1"],["report"],["status"],["status","--brief"]]) {
+      const result=invoke(f,...args);
+      assert.equal(result.code,0,result.data);
+      assert.match(result.data,expected);
+      assert.doesNotMatch(result.data,forbidden);
+    }
+    return status;
+  }
+  check("verify-eval",/Seat 0 .*run verify-eval/,/run vote/);
+  const replay=f.verify(x);
+  check("vote",/Seat 0 .*run vote/,/run verify-eval/);
+  f.vote(replay,"PASS");
+  check("verify-eval",/Seat 1 .*run verify-eval/,/run vote/);
+  resume(f.store,{...f.request(),preflight:{...f.preflight,reviewers:[]}});
+  const waiting=check("resume",/restore reviewer readiness.*resume/,/run (verify-eval|vote)/);
+  assert.equal(waiting.phase,"WAITING_VERIFIER");
+  assert.equal(waiting.missingEvidence,"verifier-panel");
+  resume(f.store,{...f.request(),preflight:f.preflight});
+  check("verify-eval",/Seat 0 .*run verify-eval/,/run vote/);
 });
