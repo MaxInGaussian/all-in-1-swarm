@@ -173,11 +173,21 @@ function pgidAlive(pgid) {
 }
 
 export function evaluatePgidMembers(info, psOutput = null, leaderStart = undefined) {
-  if (!Number.isSafeInteger(info?.pgid) || info.pgid <= 0) return "mismatch";
-  if (Number.isSafeInteger(info.pid) && info.start) {
+  // Detached groups spawned by run-child-pgid.mjs strictly have pid === pgid; reject inconsistent records (M1).
+  if (
+    !Number.isSafeInteger(info?.pgid) || info.pgid <= 0 ||
+    !Number.isSafeInteger(info?.pid) || info.pid !== info.pgid
+  ) {
+    return "mismatch";
+  }
+  if (info.start) {
     // Both run-child-pgid.mjs and store.mjs use the identical processStart() identity helper.
     const cur = leaderStart !== undefined ? leaderStart : processStart(info.pid);
-    if (cur !== null) return cur === info.start ? "match" : "mismatch";
+    if (cur !== null) {
+      // If leaderExitedAtMs was already recorded, a live pid === pgid is a replacement leader, not our original leader!
+      if (Number.isSafeInteger(info.leaderExitedAtMs)) return "mismatch";
+      return cur === info.start ? "match" : "mismatch";
+    }
   }
   // Leader exited; must positively validate remaining pgid members are strictly bounded inside the leader's lifetime!
   if (!Number.isSafeInteger(info.createdAtMs)) return "unknown";

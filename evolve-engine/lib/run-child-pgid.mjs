@@ -20,16 +20,16 @@ let settled = false;
 
 const createdAtMs = Date.now();
 const maxEndAtMs = createdAtMs + (Number.isSafeInteger(timeoutMs) ? timeoutMs : 60000) + 5000;
+let originalLeaderStart = null;
 
 function writePidRecord(extra = {}) {
   if (!pidFile || !child.pid) return;
   try {
-    const start = processStart(child.pid);
     const tmp = `${pidFile}.tmp-${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify({
       pid: child.pid,
       pgid: child.pid,
-      start,
+      start: originalLeaderStart,
       createdAtMs,
       maxEndAtMs,
       ...extra,
@@ -53,6 +53,8 @@ const child = spawn(executable, argv, {
   stdio: ["pipe", "pipe", "pipe"],
 });
 
+// Capture original leader start identity ONCE at spawn so post-exit record updates never overwrite it (M1).
+originalLeaderStart = child.pid ? processStart(child.pid) : null;
 writePidRecord();
 
 function killTree() {

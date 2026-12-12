@@ -908,21 +908,30 @@ function ensureRoundSnapshot(config, state) {
   return state.roundSnapshot;
 }
 
-function reconcileCommittedRequestJob(store, config, state, reqId, coordinatorKey) {
+function reconcileCommittedRequestJob(store, config, state, reqId, inputHash, coordinatorKey) {
   let ptr;
   try {
     ptr = readRequestPointer(store, reqId);
   } catch {
     return;
   }
-  if (!ptr) return;
+  if (!ptr || ptr.requestId !== reqId || ptr.inputHash !== inputHash) return;
   let plan;
   try {
     plan = readJobPlan(store, ptr.jobId, coordinatorKey);
   } catch {
     return;
   }
-  if (!plan || plan.id !== ptr.jobId || stateOwnsJob(state, plan) || stateReferencesJobId(state, ptr.jobId)) {
+  // Bind pointer + authenticated plan strictly to cached requestId, inputHash, and contractHash; preserve evidence on mismatch (M2).
+  if (
+    !plan ||
+    plan.id !== ptr.jobId ||
+    plan.requestId !== reqId ||
+    plan.inputHash !== inputHash ||
+    plan.contractHash !== config.contractHash ||
+    stateOwnsJob(state, plan) ||
+    stateReferencesJobId(state, ptr.jobId)
+  ) {
     return;
   }
   let cacheEntries = [];
@@ -1148,7 +1157,7 @@ function runFencedEvaluationJob(store, reqId, inputHash, prepared) {
       const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
       if (cached) {
         requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-        reconcileCommittedRequestJob(store, freshConfig, state, reqId, coordinatorKey);
+        reconcileCommittedRequestJob(store, freshConfig, state, reqId, inputHash, coordinatorKey);
         return { retry: false, response: store.json(cached.resultHash) };
       }
       assertActiveLease(store, plan.id, lease);
@@ -1252,7 +1261,7 @@ function submitFenced(store, input) {
       const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
       if (cached) {
         requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-        reconcileCommittedRequestJob(store, config, state, reqId, inputs.coordinatorKey);
+        reconcileCommittedRequestJob(store, config, state, reqId, inputHash, inputs.coordinatorKey);
         return { done: true, response: store.json(cached.resultHash) };
       }
       const existing = claimExistingJob(store, state, reqId, inputHash, inputs.coordinatorKey);
@@ -1583,7 +1592,7 @@ function retryEvalFenced(store, input) {
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-      reconcileCommittedRequestJob(store, config, state, reqId, inputs.coordinatorKey);
+      reconcileCommittedRequestJob(store, config, state, reqId, inputHash, inputs.coordinatorKey);
       return { done: true, response: store.json(cached.resultHash) };
     }
     const existing = claimExistingJob(store, state, reqId, inputHash, inputs.coordinatorKey);
@@ -1758,7 +1767,7 @@ function verifyEvalFenced(store, input) {
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-      reconcileCommittedRequestJob(store, config, state, reqId, inputs.coordinatorKey);
+      reconcileCommittedRequestJob(store, config, state, reqId, inputHash, inputs.coordinatorKey);
       return { done: true, response: store.json(cached.resultHash) };
     }
     const existing = claimExistingJob(store, state, reqId, inputHash, inputs.coordinatorKey);
@@ -1858,7 +1867,7 @@ function verifyEvalFenced(store, input) {
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-      reconcileCommittedRequestJob(store, freshConfig, state, reqId, coordinatorKey);
+      reconcileCommittedRequestJob(store, freshConfig, state, reqId, inputHash, coordinatorKey);
       return store.json(cached.resultHash);
     }
     assertActiveLease(store, plan.id, lease);
@@ -2218,7 +2227,7 @@ function completeReleaseFenced(store, originalId) {
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-      reconcileCommittedRequestJob(store, config, state, reqId, inputs.coordinatorKey);
+      reconcileCommittedRequestJob(store, config, state, reqId, inputHash, inputs.coordinatorKey);
       return { done: true, response: store.json(cached.resultHash) };
     }
     // Enforce strictly ONE release job per frozen finalist: recover dead release job or return BUSY if live.
@@ -2316,7 +2325,7 @@ function completeReleaseFenced(store, originalId) {
     const cached = Object.hasOwn(state.requests, reqId) ? state.requests[reqId] : null;
     if (cached) {
       requireThat(cached.inputHash === inputHash, "CONFLICT", "Request ID reused with different input", 3);
-      reconcileCommittedRequestJob(store, freshConfig, state, reqId, coordinatorKey);
+      reconcileCommittedRequestJob(store, freshConfig, state, reqId, inputHash, coordinatorKey);
       return store.json(cached.resultHash);
     }
     assertActiveLease(store, plan.id, lease);

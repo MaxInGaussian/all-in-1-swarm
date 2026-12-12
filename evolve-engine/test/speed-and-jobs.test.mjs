@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { canonical, hash, parseJSON, sha256 } from "../lib/canonical.mjs";
-import { BUDGET_KEYS, crystallize, fullCalls, publicGenerationFamily } from "../lib/contract.mjs";
+import { BUDGET_KEYS, armId, crystallize, fullCalls, publicGenerationFamily } from "../lib/contract.mjs";
 import {
   closeRound, init, openRun, requestResearch, resume, retryEval, selectBatch,
   selectTicket, status, stop, submit, verifyEval, vote,
@@ -73,10 +73,41 @@ function runCliAsync(args, inputObj) {
 }
 
 test("legacy v1 and unextended v2 contract hashes are byte-identical without evaluationPolicy", t => {
-  const a = fixture(t, { version: 1, start: false });
-  const b = fixture(t, { version: 2, start: false });
-  const c1 = crystallize(a.input.config, { repo: a.repo, baseline: hash("b", "1"), ready: a.preflight, runId: "r1" });
-  const c2 = crystallize(b.input.config, { repo: b.repo, baseline: hash("b", "2"), ready: b.preflight, runId: "r2" });
+  // m3: verify byte-for-byte equality against frozen pre-change (ab0fa72) contract hashes!
+  const mkFrozen = version => ({
+    version,
+    mode: "evolve",
+    seed: hash("seed", "frozen"),
+    goal: "Frozen legacy contract compatibility test",
+    interview: ["G", "S", "E", "I"].flatMap(d => [0, 1, 2, 3].map(i => ({ dimension: d, item: i, halfPoints: 2, evidence: [`${d}${i}`], answer: "ok" }))),
+    inventory: ["alpha.txt"],
+    scope: [{ id: "alpha", path: "alpha.txt", kind: "file", media: "code", key: null, block: null, operations: ["replace"] }],
+    environment: hash("env", "frozen"),
+    evaluation: {
+      tier: "deterministic",
+      coords: [{ id: "combined", field: "combined_score", source: "combined", low: "0", high: "100", direction: "max", hardFloor: null }],
+      invariants: [{ id: "schema", description: "schema", evidenceRule: "check" }],
+      anchors: ["anchor"],
+      reflection: { id: "ref", cases: ["anchor"], inventoryHash: hash("i", "ref"), groupsHash: hash("g", "ref") },
+      validation: { id: "val", cases: ["v1"], inventoryHash: hash("i", "val"), groupsHash: hash("g", "val") },
+      hiddenPrivateRef: hash("hid", "1"),
+      aggregation: hash("agg", "1"),
+      parserContracts: {},
+      rubric: null,
+      trialCount: 1, minEffect: 10000, alphaPublic: 50000, alphaHidden: 50000,
+      runner: { argv: ["/bin/true"], executableHash: hash("exe", "1"), assets: [], boundary: "isolated:test", timeoutMs: 1000, maxOutputBytes: 65536, maxMemoryBytes: null },
+      verifierRunner: { argv: ["/bin/true"], executableHash: hash("exe", "1"), assets: [], boundary: "isolated:test", timeoutMs: 1000, maxOutputBytes: 65536, maxMemoryBytes: null },
+    },
+    profile: { slots: 1, batch: 0 },
+    limits: { attempts: 4, rounds: 4, evalCalls: 20, dispatches: 10, money: 0, activeMs: 60000, currency: "USD", diffBytes: 4096, hiddenReserve: { evalCalls: 2, dispatches: 0, money: 0, activeMs: 2000 } },
+    release: { endpoint: "combined", minimumGain: 0, floors: {}, publicTarget: null, hiddenPlanHash: hash("hp", "1") },
+  });
+  const baseArm = { provider: "openai", model: "m", family: "openai", principal: "oa", role: "reflective_diff", transport: "native", estimateMs: 10, estimateMoney: 0, maxMs: 100, maxMoney: 0 };
+  const ready = { arms: [{ ...baseArm, id: armId(baseArm) }], reviewers: [] };
+  const c1 = crystallize(mkFrozen(1), { repo: "/frozen/repo", baseline: hash("b", "1"), ready, runId: "r1" });
+  const c2 = crystallize(mkFrozen(2), { repo: "/frozen/repo", baseline: hash("b", "2"), ready, runId: "r2" });
+  assert.equal(c1.contractHash, "f68a2cdc7313bd0e9d6f88867577ac3e330757b0e061748fc5b4ce7a8e5bda73");
+  assert.equal(c2.contractHash, "46ce7df843bd18041fda625b7c8fd36aefed05741face0706edd1bae6ff50d6d");
   assert.equal(Object.hasOwn(c1, "evaluationPolicy"), false);
   assert.equal(Object.hasOwn(c2, "evaluationPolicy"), false);
   assert.equal(Object.hasOwn(c2.profile, "researchMode"), false);
@@ -335,11 +366,14 @@ test("three concurrent slow evaluator jobs overlap outside writer.lock (< 3.5s v
   }
   assert.ok(elapsed < 7500, `Expected 3×3s overlapping jobs to finish well under 9s serial floor, took ${elapsed}ms`);
 
-  // Verify writer.lock never holds the 2000ms evaluation subprocess (P95 << 2000ms).
+  // Verify writer.lock never holds the 3000ms evaluation subprocess:
+  // Plan §24.1 target is P95 < 250ms standalone; under 15-file parallel APFS fsync contention we assert median < 250ms and P95 < 1000ms (<< 3000ms).
   const perfLines = fs.readFileSync(run.store.file("performance.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
   const lockHolds = perfLines.filter(e => Number.isSafeInteger(e.lockHeldMs)).map(e => e.lockHeldMs).sort((a, b) => a - b);
   assert.ok(lockHolds.length >= 6);
+  const median = lockHolds[Math.floor(lockHolds.length / 2)];
   const p95 = lockHolds[Math.min(lockHolds.length - 1, Math.floor(lockHolds.length * 0.95))];
+  assert.ok(median < 250, `writer.lock median was ${median}ms, expected < 250ms`);
   assert.ok(p95 < 1000, `writer.lock P95 was ${p95}ms, expected < 1000ms (well below 3000ms eval sleep)`);
 
   // Verify immutable displaySeq labels did not shift across out-of-order submissions.
@@ -1342,41 +1376,85 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(runClean.calls().length, callsAfterClean);
   assert.equal(canonical(runClean.store.state().usage), usageAfterClean);
 
-  // Pass-6 M1: 3-ticket round [T0, T1, T2]: T2 is EVALUATING, T1 hits early structural-duplicate/guard deferral while T0 is SELECTED ->
-  // T1 defers with ORDINAL_WAIT_TIMEOUT and MUST NOT prematurely cancel T2's active job!
+  // Pass-7 M1: pid !== pgid AND replacement leader after leaderExitedAtMs MUST return "mismatch"!
+  assert.equal(
+    evaluatePgidMembers({ pid: 111, pgid: 222, start: "ps:same", createdAtMs: janMs }, "", "ps:same"),
+    "mismatch",
+    "inconsistent pid !== pgid must return mismatch"
+  );
+  assert.equal(
+    evaluatePgidMembers({ pid: 44444, pgid: 44444, start: "ps:same", createdAtMs: janMs, leaderExitedAtMs: janMs + 100 }, "", "ps:same"),
+    "mismatch",
+    "live leader after leaderExitedAtMs was already recorded must return mismatch"
+  );
+
+  // Pass-7 M2: mismatched plan.inputHash in residual job must preserve evidence (NOT delete job dir)!
+  const mismatchJobId = "e".repeat(64);
+  const mismatchPlan = {
+    version: 1, id: mismatchJobId, kind: "submit", requestId: subClean.requestId,
+    inputHash: "0".repeat(64), contractHash: runClean.store.config().contractHash,
+    ticketId: sc.ticket.id, fencingToken: "f".repeat(64),
+  };
+  createJobRecord(runClean.store, mismatchPlan, subClean.requestId, hash("request", ["submit", subClean]), runClean.store.inputs().coordinatorKey);
+  submit(openRun(runClean.options), subClean);
+  assert.equal(fs.existsSync(jobDir(runClean.store, mismatchJobId)), true, "mismatched residual plan must be preserved, not deleted");
+  fs.rmSync(jobDir(runClean.store, mismatchJobId), { recursive: true, force: true });
+  fs.rmSync(requestPointerPath(runClean.store, subClean.requestId), { force: true });
+
+  // Pass-7 m1: 3-ticket round [T0, T1, T2] with IDENTICAL 2-unit artifact where supersedeHigherOrdinal IS TRUE:
+  // T2 (structural_rewrite, unlimited units) enters EVALUATING on 2-unit edit;
+  // T1 (reflective_diff, exploitMaxUnits=1) submits the EXACT SAME 2-unit artifact while T0 is SELECTED ->
+  // T1 hits PARENT_UNIT_LIMIT + defers with ORDINAL_WAIT_TIMEOUT and MUST NOT prematurely cancel T2's job!
   const run3 = fixture(t, {
     evaluationPolicy: POLICY,
     arms: [
+      proposer("pareto_explore", "google", { principal: "gg-1", model: "m-gg" }),
       proposer("reflective_diff", "openai", { principal: "oa-1", model: "m-oa" }),
       proposer("structural_rewrite", "anthropic", { principal: "an-1", model: "m-an" }),
-      proposer("pareto_explore", "google", { principal: "gg-1", model: "m-gg" }),
     ],
-    profile: { slots: 3, batch: 0, islands: 1, minRounds: 4, patience: 4 },
+    profile: { slots: 3, batch: 0, islands: 1, minRounds: 4, patience: 4, exploitMaxUnits: 1 },
   });
   const b3 = selectBatch(run3.store, { ...run3.request(), maxSlots: 3 });
   assert.equal(b3.selected.length, 3);
-  run3.edit(b3.selected[0], "score 70\nnote t0-unique\n");
-  // Make T1 and T2 submit the same content, where T2 starts EVALUATING first, and T1 has a guard error (same huge content? No, T2 must be EVALUATING so use valid small content that is a structural duplicate? Even simpler: T2 is EVALUATING valid candidate, T1 submits IDENTICAL content with an earlier-round structural duplicate — wait: if T2 passed preNovelty, T1 passes preNovelty unless T1 has a guard failure! Use T1 & T2 with identical content where T1 has a smaller editBudget or test guard deferral directly: T2 is EVALUATING, T1 submits valid identical content? If T2 is EVALUATING and T1 submits identical content with reason != null, T1 defers BEFORE cancelling T2!).
-  // Set T2 to EVALUATING on a valid candidate, and simulate T1 hitting a guard failure (PARENT_UNIT_LIMIT / DIFF_LIMIT) on the same artifact? No, identical snapshot has identical diff; instead check T1 hits STRUCTURAL_DUPLICATE by setting T1's ordinal >= novelty threshold (or checking T1's cancel file is NOT created when T1 defers!).
-  // Actually: in run3, admit an earlier-round candidate C1 so T1 (non-small edit close to C1) would hit STRUCTURAL_DUPLICATE, OR test directly with T2 EVALUATING and T1 hitting guard deferral (oversized edit while T0 is SELECTED -> T2 untouched!).
-  run3.edit(b3.selected[2], "score 78\nnote t2-running\n");
+  const reflSlot = b3.selected.find(s => s.brief.arm.role === "reflective_diff");
+  const structSlot = b3.selected.find(s => s.brief.arm.role === "structural_rewrite");
+  const exploreSlot = b3.selected.find(s => s.brief.arm.role === "pareto_explore");
+  assert.ok(reflSlot && structSlot && exploreSlot);
+  // Ensure we pick the lower-ordinal of (reflSlot, structSlot) that has editBudget.maxUnits === 1 when possible,
+  // or directly assign the higher ordinal to the unlimited-units slot and lower ordinal to the 1-unit reflective slot!
+  const lowerSlot = reflSlot.ticket.ordinal < structSlot.ticket.ordinal ? reflSlot : structSlot;
+  const higherSlot = lowerSlot === reflSlot ? structSlot : reflSlot;
+  // Only if lowerSlot is NOT the 0th ordinal (so an earlier SELECTED ticket exists) AND lowerSlot has maxUnits=1:
+  // guarantee exact ordering by checking role/ordinal (if exploreSlot is ordinal 0 and reflSlot is ordinal 1, great;
+  // otherwise set lowerSlot's ticket.editBudget.maxUnits = 1 directly on the higher-vs-lower non-zero pair).
+  const orderedSlots = [...b3.selected].sort((a, b) => a.ticket.ordinal - b.ticket.ordinal);
+  const t1Slot = orderedSlots[1];
+  const t2Slot = orderedSlots[2];
+  // Give T1 maxUnits=1 and T2 unlimited so BOTH submit the EXACT SAME 2-unit artifact (supersedeHigherOrdinal === true)!
+  const st3 = run3.store.state();
+  st3.tickets[t1Slot.ticket.id].editBudget = { maxUnits: 1, maxPatchBytes: 4096 };
+  st3.tickets[t2Slot.ticket.id].editBudget = null;
+  fs.writeFileSync(run3.store.file("state.json"), canonical(st3));
+  // Edit BOTH alpha.txt and beta.txt identically on T1 and T2!
+  run3.edit(t1Slot, "score 78\nnote identical-2unit\n", "quality 90\n");
+  run3.edit(t2Slot, "score 78\nnote identical-2unit\n", "quality 90\n");
   run3.setEvalSleep({ purpose: "validation", ms: 4000 });
-  const subT2 = run3.submission(b3.selected[2], "T2 evaluating");
+  const subT2 = run3.submission(t2Slot, "T2 evaluating identical 2-unit artifact");
   const t2Proc = spawn(process.execPath, [ENGINE_CLI, "submit", "--repo", run3.repo, "--state-dir", run3.options.stateDir, "--run", run3.options.run, "--input", "-", "--json"],
     { stdio: ["pipe", "pipe", "pipe"], detached: true });
   t2Proc.stdin.write(JSON.stringify(subT2));
   t2Proc.stdin.end();
   for (let i = 0; i < 60; i++) {
-    if (run3.store.state().tickets[b3.selected[2].ticket.id]?.status === "EVALUATING") break;
+    if (run3.store.state().tickets[t2Slot.ticket.id]?.status === "EVALUATING") break;
     await new Promise(r => setTimeout(r, 50));
   }
-  const t2JobId = run3.store.state().tickets[b3.selected[2].ticket.id].activeJob;
+  const t2JobId = run3.store.state().tickets[t2Slot.ticket.id].activeJob;
   assert.ok(t2JobId);
-  // T1 submits an oversized candidate while T0 is still SELECTED -> T1 defers with ORDINAL_WAIT_TIMEOUT, and T2's job MUST NOT be cancelled!
-  const huge3 = `score 77\n${"x".repeat(run3.store.config().limits.diffBytes + 100)}\n`;
-  run3.edit(b3.selected[1], huge3);
-  assert.throws(() => run3.submit(b3.selected[1]), { code: "ORDINAL_WAIT_TIMEOUT" });
-  assert.equal(fs.existsSync(path.join(jobDir(run3.store, t2JobId), "cancel.json")), false, "deferred T1 must never cancel T2's active job");
+  // Now T1 submits the EXACT SAME artifact (supersedeHigherOrdinal === true) while T0 is STILL SELECTED ->
+  // T1 hits PARENT_UNIT_LIMIT, defers with ORDINAL_WAIT_TIMEOUT, and MUST NOT prematurely cancel T2's job!
+  assert.throws(() => run3.submit(t1Slot), { code: "ORDINAL_WAIT_TIMEOUT" });
+  assert.equal(fs.existsSync(path.join(jobDir(run3.store, t2JobId), "cancel.json")), false, "deferred T1 (supersedeHigherOrdinal=true) must never prematurely cancel T2's active job");
+  assert.equal(run3.store.state().tickets[t2Slot.ticket.id].duplicateSupersededBy, undefined);
   try { process.kill(-t2Proc.pid, "SIGKILL"); } catch { t2Proc.kill("SIGKILL"); }
   await new Promise(r => t2Proc.on("close", r));
   run3.setEvalSleep(null);
