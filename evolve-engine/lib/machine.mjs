@@ -616,6 +616,10 @@ function selectTransition(store, config, state, tx, { parallel = false } = {}) {
       }
       pending.status = "REJECTED";
       pending.reason = "REPAIR_UNAVAILABLE";
+      // Pass-20 M1: after abandoning an unavailable repair, recheck ordinary slot capacity before calling chooseOperators()!
+      if (current.filter(ticket => !ticket.repairOf).length >= config.profile.slots) {
+        return { phase: state.phase, reason: "ROUND_FULL", closeRound: true };
+      }
     }
   }
   const repairing = Boolean(choice);
@@ -744,7 +748,18 @@ export function selectBatch(store, input) {
     const selected = [];
     let stopInfo = null;
     for (let i = 0; i < requested; i++) {
-      const res = selectTransition(store, config, state, tx, { parallel: true });
+      let res;
+      try {
+        res = selectTransition(store, config, state, tx, { parallel: true });
+      } catch (err) {
+        // Pass-20 M2: if an earlier slot already succeeded with side effects, commit the selected prefix cleanly
+        // and report retryable PENDING_SETTLEMENT instead of aborting Store.mutate() with orphaned side effects!
+        if (selected.length > 0 && err instanceof EngineError && err.code === "BUSY") {
+          stopInfo = { phase: state.phase, reason: "PENDING_SETTLEMENT", closeRound: false };
+          break;
+        }
+        throw err;
+      }
       if (res.ticket) selected.push(res);
       else {
         stopInfo = res;
@@ -1177,6 +1192,7 @@ export function reconcilePendingCancelSettlements(store, config, state) {
             state.usage[key] = Math.max(0, (state.usage[key] ?? 0) - refund);
           }
         }
+        state.clock.activeMs = state.usage.activeMs ?? 0;
         if (actuals.observedUtcMs > 0) {
           state.clock.observedUtcMs = Math.max(state.clock.observedUtcMs, actuals.observedUtcMs);
         }

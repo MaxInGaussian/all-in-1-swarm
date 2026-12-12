@@ -1726,6 +1726,7 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   const resumedState = settleRun.store.state();
   assert.equal(resumedState.pendingCancelSettlements, undefined, "pendingCancelSettlements must be cleared after reconciliation");
   assert.equal(resumedState.usage.evalCalls, usageBeforeEval.evalCalls, "unused conservative evalCalls charge must be refunded to exact actual (0)");
+  assert.equal(resumedState.clock.activeMs, resumedState.usage.activeMs, "Pass-20 m1: state.clock.activeMs must stay synchronized with state.usage.activeMs after refund");
   assert.equal(fs.existsSync(jobDir(settleRun.store, settleJobId)), false, "settled cancelled job dir must be cleaned up");
   // Second reconciliation call must be a strict no-op (no double refund!).
   assert.equal(reconcilePendingCancelSettlements(settleRun.store, settleCfg, resumedState).changed, false);
@@ -2167,6 +2168,88 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
   assert.equal(vRepairSel.ticket.repairOf, vSub.artifact, "selectTicket must reconcile pending replay refund and dispatch repair");
   assert.equal(vetoRun.store.state().pendingCancelSettlements, undefined);
   assertBudgetInvariant(vetoRun.store);
+
+  // Pass-20 M1: abandoning an unavailable repair when ordinary slots are ALREADY full MUST return ROUND_FULL (never over-select)!
+  const fullRepRun = fixture(t, {
+    evaluationPolicy: POLICY,
+    arms: [
+      proposer("reflective_diff", "openai", { principal: "p1" }),
+      proposer("structural_rewrite", "anthropic", { principal: "p2" }),
+    ],
+    profile: { slots: 1, batch: 0, islands: 1, minRounds: 3, patience: 3 },
+  });
+  const frSel = fullRepRun.select();
+  fullRepRun.edit(frSel, "score 77\nnote full-round-unaffordable-repair\n");
+  const frSub = fullRepRun.submit(frSel);
+  const frVer = fullRepRun.verify(frSub, 0);
+  const frVeto = fullRepRun.vote(frVer, "VETO", veto(frVer.replay));
+  assert.equal(frVeto.status, "REPAIRABLE");
+  // Push a fresh readiness epoch without the original proposer's arm/role (leaving the other ordinary proposer ready)
+  // so repair is unavailable while ordinary slots (1/1) are already full!
+  const frState = fullRepRun.store.state();
+  const frPrevReady = frState.readiness.at(-1);
+  const origArmId = frState.tickets[frSub.ticket].arm;
+  const origRole = frPrevReady.arms.find(a => a.id === origArmId).role;
+  const remainingArms = frPrevReady.arms.filter(a => a.id !== origArmId && a.role !== origRole);
+  assert.ok(remainingArms.some(a => !["research", "combine"].includes(a.role)), "must keep another ordinary proposer ready");
+  frState.readyEpoch += 1;
+  frState.readiness.push({ ...frPrevReady, epoch: frState.readyEpoch, arms: remainingArms });
+  frState.rev++;
+  fs.writeFileSync(fullRepRun.store.file("state.json"), canonical(frState));
+  const frNext = selectTicket(fullRepRun.store, { requestId: "req-full-round-repair-abandon" });
+  assert.equal(frNext.reason, "ROUND_FULL", "abandoning unavailable repair at full ordinary slots must return ROUND_FULL");
+  assert.equal(frNext.closeRound, true);
+  assert.equal(frNext.ticket, undefined, "must not over-select a 2nd ordinary ticket in a 1-slot round");
+  assert.equal(fullRepRun.store.state().tickets[frSub.ticket].status, "REJECTED");
+  assert.equal(fullRepRun.store.state().tickets[frSub.ticket].reason, "REPAIR_UNAVAILABLE");
+
+  // Pass-20 M2: multi-ticket selectBatch where slot 0 succeeds and slot 1 hits provisional-budget BUSY MUST commit
+  // slot 0 cleanly with stopped.reason="PENDING_SETTLEMENT" (no orphaned workspace/log from aborted Store.mutate)!
+  const mbRun = fixture(t, {
+    evaluationPolicy: POLICY,
+    profile: { slots: 2, batch: 0, islands: 1, minRounds: 3, patience: 3 },
+  });
+  const mbCfg = mbRun.store.config();
+  const mbCoordKey = mbRun.store.inputs().coordinatorKey;
+  const mbPendJobId = "2".repeat(64);
+  const mbPendReqId = "req-mb-live-pending";
+  const mbPendInHash = hash("request", ["submit", mbPendReqId]);
+  const mbPendPlan = {
+    version: 1, id: mbPendJobId, kind: "submit", requestId: mbPendReqId,
+    inputHash: mbPendInHash, contractHash: mbCfg.contractHash,
+    ticketId: "t-mb-prev", fencingToken: "3".repeat(64),
+  };
+  const { lease: mbPendLease } = createJobRecord(mbRun.store, mbPendPlan, mbPendReqId, mbPendInHash, mbCoordKey);
+  markJobCancelled(mbRun.store, mbPendJobId, "USER_STOP");
+  const mbState = mbRun.store.state();
+  const singleSlotEvalNeed = 4 + fullCalls(mbCfg.evaluation) + 2; // publicNeed + 2 verifier replays (default fixture panel)
+  const mbHiddenRes = mbState.reserved.evalCalls;
+  // Set usage so 1 slot fits right now, 2nd slot is blocked ONLY by provisional pendingCancelSettlements charge!
+  const provisionalHoldEval = singleSlotEvalNeed;
+  mbState.usage.evalCalls = mbCfg.limits.evalCalls - mbHiddenRes - singleSlotEvalNeed;
+  mbState.pendingCancelSettlements = {
+    [mbPendJobId]: {
+      jobId: mbPendJobId,
+      kind: "submit",
+      requestId: mbPendReqId,
+      charged: { evalCalls: provisionalHoldEval, activeMs: 1000, dispatches: 0, money: 0 },
+    },
+  };
+  mbState.usage.activeMs += 1000;
+  mbState.clock.activeMs = mbState.usage.activeMs;
+  mbState.rev++;
+  fs.writeFileSync(mbRun.store.file("state.json"), canonical(mbState));
+  const mbOut = selectBatch(mbRun.store, { requestId: "req-mb-partial-batch", count: 2 });
+  assert.equal(mbOut.selected.length, 1, "selectBatch must commit the already-selected slot 0 prefix");
+  assert.equal(mbOut.stopped?.reason, "PENDING_SETTLEMENT", "slot 1 hitting provisional BUSY must return PENDING_SETTLEMENT");
+  assert.equal(mbOut.stopped?.closeRound, false);
+  assert.equal(Object.keys(mbRun.store.state().tickets).length, 1, "committed state must match materialized slot 0");
+  // Once cancelled job releases its lease, retrying selectTicket reconciles refund (syncing clock.activeMs!) and selects slot 1!
+  releaseJobLease(mbRun.store, mbPendJobId, mbPendLease);
+  const mbSlot1 = selectTicket(mbRun.store, { requestId: "req-mb-slot1-after-settle", parallel: true });
+  assert.ok(mbSlot1.ticket, "slot 1 must be selected after pendingCancelSettlements refunds");
+  assert.equal(mbRun.store.state().clock.activeMs, mbRun.store.state().usage.activeMs);
+  assertBudgetInvariant(mbRun.store);
 
   // Pass-8 M2: cross-request substitution against an authenticated unowned residual job MUST fail closed and preserve job dir!
   const resJobId = "7".repeat(64);
