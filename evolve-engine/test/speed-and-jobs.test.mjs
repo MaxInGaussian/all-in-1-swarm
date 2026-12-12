@@ -14,8 +14,8 @@ import { candidateLabel, shortCandidateTag } from "../lib/logger.mjs";
 import { chooseOperators } from "../lib/bandit.mjs";
 import {
   JobExecutor, assertActiveLease, checkInFlightRequestReservation, claimExistingJob, cleanupJob, createJobRecord,
-  evaluatePgidMembers, jobDir, jobPidsDir, listJobOperations, readJobPlan, readRequestPointer,
-  requestPointerPath, signJobRecord, terminateJobChild, writeJobLease,
+  evaluatePgidMembers, jobCancelPath, jobDir, jobPidsDir, listJobOperations, markJobCancelled, readJobPlan,
+  readRequestPointer, requestPointerPath, signJobRecord, terminateJobChild, writeJobLease,
 } from "../lib/evaluation-jobs.mjs";
 import { wrapperMaxBuffer } from "../lib/evaluate.mjs";
 import { fixture, proposer, reviewer, temp, veto } from "./fixtures.mjs";
@@ -1360,12 +1360,32 @@ test("Pass-5 M1+M2+M4+M5+m1: surviving grandchild reaping, unparseable ps -> unk
     const recPidFile = path.join(jobPidsDir(fakeRun.store, recJobId), `${recOpKey}.pid`);
     fs.writeFileSync(recPidFile, canonical({ ...recPidBody, mac: signJobRecord(fakeCoordKey, "job-pid-v1", recPidBody) }));
 
-    // 1st cleanupJob fails closed while PGID is unresolved: must preserve lease.json, plan.json, pid file, and request pointer!
+    // Pass-11 M1: mark cancelled before failed cleanupJob -> cancel.json MUST be preserved so worker cannot execute new ops!
+    assert.equal(markJobCancelled(fakeRun.store, recJobId, "USER_STOP"), false, "markJobCancelled returns false while PGID is unresolved");
+    assert.equal(fs.existsSync(jobCancelPath(fakeRun.store, recJobId)), true);
+
+    // 1st cleanupJob fails closed while PGID is unresolved: must preserve lease.json, plan.json, cancel.json, pid file, and request pointer!
     assert.equal(cleanupJob(fakeRun.store, recJobId, recReqId, []), false, "cleanupJob must return false when PGID is unresolved");
     assert.equal(fs.existsSync(path.join(jobDir(fakeRun.store, recJobId), "lease.json")), true, "lease.json must be preserved on failed cleanup");
     assert.equal(fs.existsSync(path.join(jobDir(fakeRun.store, recJobId), "plan.json")), true, "plan.json must be preserved on failed cleanup");
+    assert.equal(fs.existsSync(jobCancelPath(fakeRun.store, recJobId)), true, "cancel.json must be preserved on failed cleanup");
     assert.equal(fs.existsSync(recPidFile), true, "unresolved pid file must be preserved on failed cleanup");
     assert.equal(fs.existsSync(requestPointerPath(fakeRun.store, recReqId)), true, "request pointer must be preserved on failed cleanup");
+    // Original worker with its valid lease MUST still see cancellation and NEVER execute further evaluator operations!
+    let executedAfterCancel = false;
+    const recExec = new JobExecutor(fakeRun.store, recPlan, fakeCoordKey, recLease);
+    const blockedOp = recExec.run(
+      hash("inv", "after-failed-cleanup"),
+      { evalCalls: 1, ms: 1000, money: 100 },
+      "t-rec-cleanup",
+      false,
+      () => {
+        executedAfterCancel = true;
+        return { result: { ok: true }, actual: { evalCalls: 1, ms: 100, money: 10 } };
+      }
+    );
+    assert.equal(executedAfterCancel, false, "JobExecutor must not execute evaluator work after failed cleanup of a cancelled job");
+    assert.equal(blockedOp.result.error, "INTERRUPTED_OPERATION");
     // Unowned claimExistingJob also refuses to overwrite lease.json while child is unresolved (throws BUSY)!
     assert.throws(() => claimExistingJob(fakeRun.store, fakeRun.store.state(), recReqId, recInHash, fakeCoordKey), { code: "BUSY" });
 

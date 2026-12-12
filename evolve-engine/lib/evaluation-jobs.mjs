@@ -714,10 +714,10 @@ export function cleanupJob(store, jobId, requestId = null, cacheEntries = []) {
     if (childrenGone) {
       fs.rmSync(dir, { recursive: true, force: true });
     } else {
-      // Preserve unresolved PID evidence alongside lease.json, plan.json, and request pointer so subsequent
-      // recovery/cleanup can still authenticate lease binding and reap cleanly once the PGID resolves (Pass-10 M1)!
+      // Preserve unresolved PID evidence alongside lease.json, plan.json, cancel.json, and request pointer so
+      // cancellation stays enforced and subsequent recovery/cleanup can reap cleanly once the PGID resolves!
       fullyCleaned = false;
-      for (const name of ["completed.json", "cancel.json", "results"]) {
+      for (const name of ["completed.json", "results"]) {
         fs.rmSync(path.join(dir, name), { recursive: true, force: true });
       }
     }
