@@ -150,3 +150,32 @@ fi
             self.assertEqual(workspace("old"),work.resolve())
             work.rename(work.with_name("removed"))
             self.assertEqual(workspace("new"),base/"state/evolve.workspaces"/project/"new")
+
+    def test_upgrades_and_uninstall_never_leave_backups_inside_scanned_plugin_or_skill_dirs(self):
+        root=Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as d:
+            home=Path(d)
+            base=home/"data"
+            cfg=home/".gemini/config"
+            env=dict(os.environ,HOME=d,USERPROFILE=d,ALL_IN_1_SWARM_DIR=str(base))
+            admin=root/"evolve-engine/bin/admin.mjs"
+            subprocess.run(["node",str(admin),"install",str(root)],cwd=root,env=env,check=True,capture_output=True)
+            # Seed legacy stale backups inside Antigravity-scanned plugins/ and skills/.
+            legacy_plugin=cfg/"plugins/codex-bridge.previous-deadbeef"
+            legacy_plugin.mkdir(parents=True)
+            (legacy_plugin/"marker").write_text("legacy")
+            legacy_skill=cfg/"skills/all-in-1-swarm.previous-deadbeef"
+            legacy_skill.mkdir(parents=True)
+            (legacy_skill/"SKILL.md").write_text("legacy")
+            # Re-install (upgrade) must move backups out of plugins/ and skills/ into .backups/.
+            subprocess.run(["node",str(admin),"install",str(root)],cwd=root,env=env,check=True,capture_output=True)
+            for scanned in (cfg/"plugins", cfg/"skills"):
+                polluting=[p.name for p in scanned.iterdir() if ".previous-" in p.name or ".uninstalled-" in p.name]
+                self.assertEqual(polluting, [], f"Backup pollution left in {scanned}: {polluting}")
+            self.assertTrue((cfg/".backups").is_dir())
+            # Uninstall must also leave plugins/ and skills/ free of .uninstalled-* entries.
+            installed_admin=home/".local/bin"/("all-in-1-swarm.cmd" if os.name=="nt" else "all-in-1-swarm")
+            subprocess.run([str(installed_admin),"uninstall","--keep-state"],cwd=root,env=env,check=True,capture_output=True)
+            for scanned in (cfg/"plugins", cfg/"skills"):
+                polluting=[p.name for p in scanned.iterdir() if ".previous-" in p.name or ".uninstalled-" in p.name]
+                self.assertEqual(polluting, [], f"Uninstall pollution left in {scanned}: {polluting}")

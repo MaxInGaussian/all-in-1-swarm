@@ -30,8 +30,8 @@ const COMMAND_ALIASES = new Map([
   ["帮助", "help"],
 ]);
 
-const SWARM_COMMAND = /^[/／](?:all-in-1-swarm(?:-evolve|-optimize)?|swarm|evolve|optimize)(?:\s|$)/i;
-const EVOLVE_COMMAND = /^\/(?:all-in-1-swarm-)?(evolve|optimize)(?:\s+([\s\S]*))?$/i;
+const SWARM_COMMAND = /^[/／](?:all-in-1-swarm(?:[-:：]\s*(?:evolve|optimize)|[:：]\s*(?:(?:de)?allocate-rolecast|rolecasts?|(?:rolecast-?)?[1-9]\d{0,2}|rolecast-[a-z][a-z0-9_-]{1,39}))?|swarm|evolve|optimize)(?:\s|$)/i;
+const EVOLVE_COMMAND = /^\/(?:all-in-1-swarm[-:]\s*)?(evolve|optimize)(?:\s+([\s\S]*))?$/i;
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const FORBIDDEN_IM_FLAGS = new Set(["--state-dir", "--repo", "--input"]);
 
@@ -53,7 +53,7 @@ function normalizeMobileCommandText(rawText) {
   if (text.startsWith("\uFF0F")) {
     text = "/" + text.slice(1);
   }
-  return text;
+  return text.replace(/^(\/all-in-1-swarm)：/i, "$1:");
 }
 
 function normalizeLeadingFlagToken(token) {
@@ -589,7 +589,7 @@ export function buildFreshSessionPrompt(userText, { autoSwarmPrefix = true } = {
   const trimmed = String(userText || "").trim();
   if (!trimmed) return "";
   if (!autoSwarmPrefix) return trimmed;
-  if (SWARM_COMMAND.test(trimmed)) return trimmed.replace(/^／/, "/");
+  if (SWARM_COMMAND.test(trimmed)) return normalizeMobileCommandText(trimmed);
   return `/all-in-1-swarm ${trimmed}`;
 }
 

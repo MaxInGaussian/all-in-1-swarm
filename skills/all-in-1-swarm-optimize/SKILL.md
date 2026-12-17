@@ -2,8 +2,8 @@
 name: all-in-1-swarm-optimize
 description: >-
   Refine a working baseline with a scored, budgeted Swarm search. Use
-  /all-in-1-swarm-optimize for focused improvements or to inspect, resume,
-  stop, or apply an existing optimization run.
+  /all-in-1-swarm:optimize (or legacy /all-in-1-swarm-optimize) for focused
+  improvements or to inspect, resume, stop, or apply an existing optimization run.
 ---
 
 # Focused refinement

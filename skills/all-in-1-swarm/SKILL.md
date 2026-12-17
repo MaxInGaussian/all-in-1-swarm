@@ -10,15 +10,51 @@ description: >-
   OAuth via the official `devin` CLI), GLM-5.4, MiniMax-M4, DeepSeek,
   Kimi, Qwen, OpenRouter, and any custom `<PREFIX>_*` Anthropic-compatible
   provider, keeping Web Search on native Antigravity (Google Search) and
-  prioritizing codex_generate_image for raster images.
+  prioritizing codex_generate_image for raster images. Unified sub-feature
+  entrypoints: /all-in-1-swarm:evolve, /all-in-1-swarm:optimize,
+  /all-in-1-swarm:allocate-rolecast, /all-in-1-swarm:deallocate-rolecast,
+  /all-in-1-swarm:rolecasts, and /all-in-1-swarm:<N> / /all-in-1-swarm:rolecast<N>.
 ---
 
-# Multi-model engineering
+# All-in-1 Multi-Model Swarm (`/all-in-1-swarm`)
 
-Use native Swarm coordination for ordinary work. Inventory available tools once, then assign independent tasks with explicit acceptance checks. Report unavailable workers and remaining uncertainty. The coordinator owns integration, tests and the final answer.
+## Unified `/all-in-1-swarm:<subcommand>` Routing
 
-**Non-blocking coordinator rule:** Never invoke blocking `codex_run`, `codex_reply`, `codex_generate_image`, `codex_review`, `coding_agent_run`, `coding_agent_reply`, or `coding_agent_review` directly in the main coordinator turn. Always dispatch external model work either through isolated `/swarm` workers (or background subagents) or via the non-blocking async job tools (`codex_start`/`codex_jobs`/`codex_log`/`codex_cancel` and `coding_agent_start`/`coding_agent_jobs`/`coding_agent_log`/`coding_agent_cancel`) so follow-up user messages are handled promptly and never queued behind long-running subprocesses.
+- `/all-in-1-swarm:evolve` *(legacy alias `/all-in-1-swarm-evolve`)* → follow [Evolve](../all-in-1-swarm-evolve/SKILL.md) for scored discovery over a frozen baseline.
+- `/all-in-1-swarm:optimize` *(legacy alias `/all-in-1-swarm-optimize`)* → follow [Optimize](../all-in-1-swarm-optimize/SKILL.md) for bounded refinement of a working baseline.
+- `/all-in-1-swarm:allocate-rolecast`, `/all-in-1-swarm:deallocate-rolecast`, `/all-in-1-swarm:rolecasts`, `/all-in-1-swarm:<N>` / `/all-in-1-swarm:rolecast<N>` → follow [Rolecast protocol](references/rolecast-protocol.md).
 
-1. Follow [capabilities](references/capability-policy.md) for preflight and session permissions.
-2. Choose workers under [routing policy](references/routing-policy.md). Use [worker protocol](references/worker-protocol.md) for every handoff.
-3. For ordinary repository edits use [branch and review workflow](references/routing-and-briefs.md). For scored discovery use [Evolve](../all-in-1-swarm-evolve/SKILL.md). For bounded refinement use [Optimize](../all-in-1-swarm-optimize/SKILL.md).
+> **Explicit `swarm` tool authorization:** When `/all-in-1-swarm` is invoked for any implementation, review, research, or multi-stage task (including Rolecast recalls `/all-in-1-swarm:<N>` or `/all-in-1-swarm:rolecast<N>`), **you MUST act as the native Antigravity Swarm Coordinator** and explicitly call the `swarm` tool (`title`, `models`, `add`, `status`, `kill`) to run a native Swarm session with the **Swarm UI Overview & Message Board**. Skip starting a Swarm session only for pure Rolecast management queries (`rolecasts`, `deallocate-rolecast`, `allocate-rolecast` without a task, or empty-task Rolecast inspection).
+
+## Step 1: Mandatory Fresh Preflight & Swarm UI Setup
+
+Run these in parallel on every task invocation (never reuse stale readiness from earlier turns):
+
+1. **Load `swarm_pane`**: read the built-in `swarm_pane` skill so the Swarm UI Overview renders properly.
+2. **Inventory ready engines** per [capabilities](references/capability-policy.md): call `codex_status`, `coding_bridge_status(verify_new: true)`, and `swarm(action="models")` (or CLI equivalents). Build the **Verified Ready Allowlist** from this turn's results only; report unavailable workers and never spawn unready providers.
+3. **Name the swarm**: call `swarm(action="title", title="<short clear title>")`.
+
+## Step 2: Spawn Swarm Workers, `@monitor`, `plan.json`, and `open_board`
+
+Choose workers under [routing policy](references/routing-policy.md) and [worker protocol](references/worker-protocol.md) (or the user's explicit division / recalled Rolecast):
+
+1. **Non-blocking coordinator rule:** Never invoke blocking `codex_run`, `codex_reply`, `codex_generate_image`, `codex_review`, `coding_agent_run`, `coding_agent_reply`, or `coding_agent_review` directly in the main coordinator turn. Delegate external model work to isolated Swarm workers (`swarm(action="add")`) — or, when running a single standalone background job outside Swarm, use non-blocking `codex_start` / `coding_agent_start` (`*_jobs`, `*_log`, `*_cancel`).
+2. **Worker shell models & workspace isolation:**
+   - For external-bridge workers (`codex-worker`, `claude-oauth-worker`, `grok-oauth-worker`, `cursor-oauth-worker`, `devin-oauth-worker`, `glm-worker`, etc.) and `@monitor`, pass a lightweight shell model (`Gemini 4 Hydrogen`, or the lightest non-Opus model with quota from `swarm(action="models")`). For native Antigravity roles (or native fallback when zero external providers are ready), pass the requested/capable native model (e.g. `Gemini 4 Neon (High)`).
+   - Give workers that edit files or generate assets `workspace: "share"` (isolated working copy) and instruct them to commit in their workspace (except engine `workspaceSeed` tickets, where commits are forbidden). Give read-only investigators, reviewers, `@verifier`, and `@monitor` `workspace: "inherit"`.
+   - Every brief must be self-contained: exact `cwd`, owned/forbidden files, acceptance checks, session ID reporting (`thread_id` / `session_id`), and `@name` handoff target.
+3. **Add `@monitor`** (when `swarm_monitor` is available): spawn `monitor` (`Gemini 4 Hydrogen`, `workspace: "inherit"`) with brief `"You are this swarm's stall monitor. Load the swarm_monitor skill and follow it. Check the original command handle during a quiet generation. Post only for a confirmed stall or missing handoff."` Do not load `swarm_monitor` yourself.
+4. **Write `plan.json` & emit `open_board`:**
+   - Write `<appDataDir>/brain/<conversation-id>/.system_generated/swarm/plan.json` per `swarm_pane`, grouping tracks or Rolecast stages/lanes cleanly so the Swarm UI reflects every worker's role.
+   - End the swarm-creation turn with the exact `open_board` value from your latest `swarm(action="add")` or `swarm(action="status")` response on its own line.
+
+## Step 3: Coordinate on the Board, Land Work, and Close Cleanly
+
+1. On subsequent turns, coordinate via `swarm(action="status")`, `read_board(since=...)`, `post_message(...)`, and `swarm_wait(since=...)` (never poll in a loop).
+2. **NEVER auto-switch models (`swarm(action="model")` is user-only):** never call `swarm(action="model", ...)` in response to low-quota warnings; only switch when the user explicitly asks.
+3. For ordinary repository edits follow [branch and review workflow](references/routing-and-briefs.md). Land/integrate `workspace: "share"` changes **before** calling `swarm(action="kill")` (killing permanently deletes a `share` workspace).
+4. Run final verification across the integrated workspace, post one line `[done] <summary>` with **no `@` in it** on the board so `@monitor` goes dormant cleanly, then report the final answer, per-model contributions, and any caveats.
+
+## Step 4: Rolecast Division Memory & Auto-Save UX
+
+Follow the [Rolecast protocol](references/rolecast-protocol.md) for `/all-in-1-swarm:allocate-rolecast`, `deallocate-rolecast`, `rolecasts`, `rolecast<N>`, `:<N>`, aliases, and intentional natural-language divisions of workers across multiple roles or stages. Save explicit allocations immediately. For recalled Rolecasts or intentional natural-language divisions with a task, execute them through the native Swarm + Swarm UI workflow above, then run `all-in-1-swarm rolecast match --json` to suppress duplicates and offer to save new divisions in the user's input language (via `ask_question` on interactive Antigravity desktop; appended to the final reply on Feishu/headless sessions, saving only after explicit follow-up confirmation).

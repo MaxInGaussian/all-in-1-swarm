@@ -550,6 +550,9 @@ if (delayMs > 0) {
         self.assertIn("codex_start", main_skill)
         self.assertIn("coding_agent_start", main_skill)
         self.assertIn("Never invoke blocking", main_skill)
+        # Native Swarm + Swarm UI launch protocol must remain explicit.
+        for marker in ("Explicit `swarm` tool authorization", "swarm_pane", "plan.json", "open_board", "@monitor", 'swarm(action="title"'):
+            self.assertIn(marker, main_skill)
 
 
 if __name__ == "__main__":

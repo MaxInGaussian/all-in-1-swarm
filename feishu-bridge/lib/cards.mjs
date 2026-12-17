@@ -935,13 +935,13 @@ export function buildHelpCard({ allowWorkspaces = false, maxCardBytes = DEFAULT_
   lines.push(
     "",
     "**Scored Swarm Commands** *(auto-tracks active run per chat; `--run ID` optional)*",
-    "- `/all-in-1-swarm-evolve <goal>` — Explore improvements (batched interview → live round scores → best pick)",
-    "- `/all-in-1-swarm-optimize <goal>` — Refine a working baseline with focused diffs",
-    "- `/all-in-1-swarm-evolve status [--run ID]` — Instant score progression & status card",
-    "- `/all-in-1-swarm-evolve resume [--run ID] [clarification]` — Refresh readiness or resolve deadlock",
-    "- `/all-in-1-swarm-evolve stop [--run ID]` — Durably pause a run (send `/stop` first if a turn is active)",
-    "- `/all-in-1-swarm-evolve apply [--run ID]` — Review best pick digest & confirm apply (never auto-applies)",
-    "*(All subcommands also work with `/all-in-1-swarm-optimize`. Reply in plain text during interviews.)*"
+    "- `/all-in-1-swarm:evolve <goal>` *(or `/all-in-1-swarm-evolve <goal>`)* — Explore improvements (batched interview → live round scores → best pick)",
+    "- `/all-in-1-swarm:optimize <goal>` *(or `/all-in-1-swarm-optimize <goal>`)* — Refine a working baseline with focused diffs",
+    "- `/all-in-1-swarm:evolve status [--run ID]` — Instant score progression & status card",
+    "- `/all-in-1-swarm:evolve resume [--run ID] [clarification]` — Refresh readiness or resolve deadlock",
+    "- `/all-in-1-swarm:evolve stop [--run ID]` — Durably pause a run (send `/stop` first if a turn is active)",
+    "- `/all-in-1-swarm:evolve apply [--run ID]` — Review best pick digest & confirm apply (never auto-applies)",
+    "*(Also supports `/all-in-1-swarm:allocate-rolecast`, `/all-in-1-swarm:<N>`, `/all-in-1-swarm:rolecasts`, and legacy `/all-in-1-swarm-evolve` / `/all-in-1-swarm-optimize`. Reply in plain text during interviews.)*"
   );
 
   return buildNoticeCard({

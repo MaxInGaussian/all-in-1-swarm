@@ -246,6 +246,38 @@ test("command parser handles CJK bot mentions, full-width slashes, Chinese alias
   );
 });
 
+test("Rolecast commands reach the swarm once and preserve task punctuation", () => {
+  for (const suffix of [
+    ":allocate-rolecast 7 plan then review", ":deallocate-rolecast 7", ":rolecast1",
+    ":1", ":rolecast-999", ":rolecast-fast_review", ":rolecasts", ":rolecast",
+    " rolecast1", " allocate-rolecast plan", " deallocate-rolecast fast_review",
+  ]) {
+    for (const slash of ["/", "／"]) {
+      const raw = slash + "all-in-1-swarm" + (slash === "／" ? suffix.replace(":", "：") : suffix);
+      const canonical = "/all-in-1-swarm" + suffix;
+      const command = parseCommand(raw);
+      assert.equal(command.type, "message");
+      assert.equal(command.explicitSwarm, true, raw);
+      assert.equal(command.text, canonical);
+      assert.equal(buildFreshSessionPrompt(raw), canonical);
+    }
+  }
+  assert.equal(parseCommand("／all-in-1-swarm：1 检查：甲／乙").text, "/all-in-1-swarm:1 检查：甲／乙");
+  for (const suffix of [":1bad", ":1000", ":rolecast-", ":other"]) {
+    assert.equal(parseCommand("/all-in-1-swarm" + suffix).explicitSwarm, false);
+  }
+  for (const raw of [
+    "/all-in-1-swarm:evolve Improve throughput",
+    "／all-in-1-swarm：evolve Improve throughput",
+    "/all-in-1-swarm:optimize Tighten latency",
+    "／all-in-1-swarm：optimize status --run evo-1",
+  ]) {
+    const parsed = parseCommand(raw);
+    assert.equal(parsed.type, "evolve", raw);
+    assert.equal(parsed.mode, raw.includes("optimize") ? "optimize" : "evolve");
+  }
+});
+
 test("evolution slash commands parse typed sub-intents, mobile IME forms, and safe run IDs", () => {
   for (const mode of ["evolve", "optimize"]) {
     const command = `/all-in-1-swarm-${mode}`;

@@ -10,7 +10,7 @@ import { evolutionDetail, groupSnapshot } from "../lib/cards.mjs";
 import { writeFileSync } from "node:fs";
 
 test("short aliases and long commands never turn a log request into a goal",()=>{
-  for(const cmd of ["evolve","optimize","all-in-1-swarm-evolve","all-in-1-swarm-optimize"]) {
+  for(const cmd of ["evolve","optimize","all-in-1-swarm:evolve","all-in-1-swarm:optimize","all-in-1-swarm-evolve","all-in-1-swarm-optimize"]) {
     for(const sub of ["status","log","report","why","budget","stop","resume","apply"]) {
       const result=parseEvolveCommand("/"+cmd+" "+sub+" --run R"+(sub==="log"?" --tail 5":""));
       assert.equal(result.subcommand,sub);

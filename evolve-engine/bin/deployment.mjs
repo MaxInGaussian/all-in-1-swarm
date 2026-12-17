@@ -49,6 +49,43 @@ function validateParents(root,file,{allowMissing=false}={}) {
   }
 }
 
+function isScannedConfigTarget(config, target) {
+  return target.startsWith(join(config, "plugins") + path.sep) ||
+    target.startsWith(join(config, "skills") + path.sep);
+}
+
+function makeBackupTarget(config, target, bucket, suffix) {
+  if (!isScannedConfigTarget(config, target)) return target + suffix;
+  const rel = path.relative(config, target);
+  const dest = join(config, ".backups", bucket, rel);
+  let dir = config;
+  for (const segment of path.relative(config, path.dirname(dest)).split(path.sep).filter(Boolean)) {
+    if (segment === "..") throw Error("Unsafe backup target " + dest);
+    dir = join(dir, segment);
+    realDirectory(dir, true);
+  }
+  return dest;
+}
+
+function relocateLegacyScannedBackups(config, bucket) {
+  const managed = [
+    ["plugins", /^(?:codex-bridge|coding-bridge)\.(?:previous|uninstalled)-/],
+    ["skills", /^all-in-1-swarm(?:-evolve|-optimize)?\.(?:previous|uninstalled)-/],
+  ];
+  for (const [sub, pattern] of managed) {
+    const parent = join(config, sub);
+    if (!stat(parent)?.isDirectory()) continue;
+    for (const entry of fs.readdirSync(parent)) {
+      if (!pattern.test(entry)) continue;
+      const src = join(parent, entry);
+      const dest = makeBackupTarget(config, join(parent, "legacy", entry), bucket, "");
+      if (!stat(dest)) {
+        try { fs.renameSync(src, dest); } catch {}
+      }
+    }
+  }
+}
+
 // Installed skills may themselves be links. Only move their directory
 // entries, and never traverse a linked parent (including NTFS junctions).
 export function uninstall(home,windowsLayout=windows) {
@@ -60,19 +97,22 @@ export function uninstall(home,windowsLayout=windows) {
       "feishu-bridge","evolve-engine"].map(name=>join(config,name)),
   ];
   for(const target of targets) validateParents(home,target,{allowMissing:true});
-  const suffix=".uninstalled-"+randomUUID();
+  const id=randomUUID();
+  const suffix=".uninstalled-"+id;
+  const bucket="uninstalled-"+id;
   const moved=[];
   try {
     for(const target of targets) {
       validateParents(home,target,{allowMissing:true});
       if(!stat(target)) continue;
-      fs.renameSync(target,target+suffix);
-      moved.push(target);
+      const backup=makeBackupTarget(config,target,bucket,suffix);
+      fs.renameSync(target,backup);
+      moved.push({target,backup});
     }
   } catch(error) {
-    for(const target of moved.reverse()) {
+    for(const {target,backup} of moved.reverse()) {
       validateParents(home,target);
-      if(!stat(target)) fs.renameSync(target+suffix,target);
+      if(!stat(target)) fs.renameSync(backup,target);
     }
     throw error;
   }
@@ -136,7 +176,8 @@ export function deploy({home,base,source,refresh=false,publishSource=false,prepa
     realDirectory(dir,!refresh);
   if(refresh) for(const rel of Object.values(routes)) validateParents(config,join(config,rel));
   const stage=fs.mkdtempSync(join(config,".stage-")), scripts=fs.mkdtempSync(join(bin,".stage-"));
-  const suffix=".previous-"+randomUUID(), changes=[], done=[];
+  const id=randomUUID();
+  const suffix=".previous-"+id, bucket="previous-"+id, changes=[], done=[];
   const temporary=[stage,scripts];
   const scratch=parent=>{
     const dir=fs.mkdtempSync(join(parent,".stage-"));
@@ -232,11 +273,12 @@ export function deploy({home,base,source,refresh=false,publishSource=false,prepa
     for(const [src,target,createOnly] of changes) {
       if(target.startsWith(config+path.sep)) validateParents(config,target);
       if(createOnly && stat(target)) throw Error("Concurrent installation at "+target);
-      const backup=stat(target)?target+suffix:null;
+      const backup=stat(target)?makeBackupTarget(config,target,bucket,suffix):null;
       if(backup) fs.renameSync(target,backup);
       done.push({src,target,backup});
       fs.renameSync(src,target);
     }
+    relocateLegacyScannedBackups(config,bucket);
   } catch(error) {
     for(const {src,target,backup} of done.reverse()) {
       if(stat(target)) fs.renameSync(target,src);

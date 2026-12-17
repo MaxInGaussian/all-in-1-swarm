@@ -85,13 +85,59 @@ and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credenti
 - **Specialized routing** — web search stays on Antigravity's native Google Search; raster images go to Codex `image_gen`.
 - **Graceful degradation & native `/swarm` fallback** — fresh preflight on every run skips unlogged-in OAuth or missing-key providers (never spawning broken workers), and falls back seamlessly to Antigravity's original native `/swarm` if zero external providers are ready.
 
-## Scored evolution and optimization
+## 🚀 What's New in v2.0.0 — Unified `/all-in-1-swarm:<subcommand>`, Rolecast & Non-Blocking Swarm
 
-Use `/all-in-1-swarm-evolve` to explore different ways to improve an artifact. Use `/all-in-1-swarm-optimize` to make focused improvements to a working baseline with a tighter default search budget.
+`v2.0.0` unifies all sub-features under the `/all-in-1-swarm:<subcommand>` namespace (keeping legacy `/all-in-1-swarm-evolve` and `/all-in-1-swarm-optimize` 100% compatible), introduces **Rolecast** reusable worker division-of-labor memory, adds **non-blocking async bridge jobs** (`codex_start`/`coding_agent_start` + `*_jobs`/`*_log`/`*_cancel` so follow-up user messages are never queued behind long CLI runs), and keeps native **Swarm UI** (`swarm_pane` + `open_board` + `@monitor`) clean across upgrades.
+
+| Entrypoint | Purpose |
+| :--- | :--- |
+| `/all-in-1-swarm <task>` | Run a multi-model native Swarm with live Swarm UI Overview & Message Board |
+| `/all-in-1-swarm:allocate-rolecast [N] <division>` | Save a reusable multi-stage / parallel worker division into slot `N` (`1..999`, or lowest free slot) |
+| `/all-in-1-swarm:<N> <task>` *(or `/all-in-1-swarm:rolecast<N> <task>`)* | Recall Rolecast `#N` and execute `<task>` with its exact stages, models, efforts & guardrails |
+| `/all-in-1-swarm:rolecasts` / `/all-in-1-swarm:deallocate-rolecast <N\|alias>` | List saved Rolecasts or remove one without renumbering other slots |
+| `/all-in-1-swarm:evolve <goal>` *(legacy `/all-in-1-swarm-evolve`)* | Scored multi-island discovery over a frozen baseline |
+| `/all-in-1-swarm:optimize <goal>` *(legacy `/all-in-1-swarm-optimize`)* | Focused trust-region refinement around a working baseline |
+
+## 🎭 Rolecast — Reusable Division-of-Labor Memory (`1 + 1 > 2`)
+
+**Rolecast** (*Role + Cast*, coined by `all-in-1-swarm`) lets you save proven multi-model team splits — stages, parallel lanes, model/effort pins, permission modes, and **per-stage behavioral guardrails** — into durable local slots (`1..999`, preserved across upgrades under `state/rolecasts.json`) and recall them with `/all-in-1-swarm:<N>`.
+
+### Why Rolecast? Officially Tested Best-ROI Example: `neon-astra-5step` (`1 + 1 > 2`)
+
+Even the strongest single coding model isn't optimal at every phase of engineering. In our testing, pairing **GPT-6.3-Astra (High)** with **Gemini 4 Neon (High)** outperforms running solo **GPT-6.3-Astra (High)** on both **outcome quality and cost/speed efficiency**:
+
+- **Gemini 4 Neon (High)** grasps priorities fast and lays out crisp, focused architectures — though its direct code generation is less solid than GPT-6.3-Astra.
+- **GPT-6.3-Astra (High)** writes rock-solid, low-bug code — yet when drafting a design from scratch it easily gets lost in details (long, sprawling specs), and when reviewing without guardrails it tends to nitpick across a dozen low-ROI patch rounds.
+- **Combined into Rolecast #1 (`neon-astra-5step`)**, each model only does what it is best at, with an explicit guardrail keeping review razor-sharp:
+
+| Stage | Role | Worker | Guardrail / Why |
+| :---: | :--- | :--- | :--- |
+| 1 | **Draft Spec** | `Gemini 4 Neon (High)` | Fast priority capture, concise architecture |
+| 2 | **Spec Review** | `GPT-6.3-Astra (High)` | *"Approve unless a blocking bug exists — no nitpicking"* |
+| 3 | **Finalize Spec** | `Gemini 4 Neon (High)` | Crisp integration of genuine blockers only |
+| 4 | **Implement & Test** | `GPT-6.3-Astra (High)` | Stable, low-bug production code + tests |
+| 5 | **Independent Acceptance** | `Gemini 4 Neon (High)` | Thorough verification & sign-off |
+
+Save it once and reuse it forever on any task:
 
 ```text
-/all-in-1-swarm-evolve Explore changes to the prompt templates that raise rubric scores while preserving the output schema
-/all-in-1-swarm-optimize Reduce median parser latency while preserving output and memory limits
+/all-in-1-swarm:allocate-rolecast 1 Use Gemini 4 Neon (high) to draft the spec, GPT-6.3-Astra (high) to review (approve unless there is a blocking bug — no nitpicking), Gemini 4 Neon (high) to finalize the spec, GPT-6.3-Astra (high) to implement & test, and Gemini 4 Neon (high) to verify & accept
+/all-in-1-swarm:1 Build OAuth token refresh with race-free locking and unit tests
+/all-in-1-swarm:rolecast1
+/all-in-1-swarm:rolecasts
+/all-in-1-swarm:deallocate-rolecast 1
+```
+
+- **Zero-friction Auto-Save UX**: Whenever you intentionally describe a new multi-model division in natural language alongside a task, Swarm executes your task immediately without interrupting upfront, then automatically offers to save your division as the next free Rolecast `#n` — **in the same language you wrote** — showing the exact `/all-in-1-swarm:<n>` command to replay it next time. On Feishu/headless sessions, the offer is appended to the final reply and only saved after explicit follow-up confirmation.
+- Sending `/all-in-1-swarm:<N>` or `/all-in-1-swarm:rolecast<N>` with no task inspects the saved Rolecast without executing. Full aliases, locking, and CLI usage: [Rolecast protocol](skills/all-in-1-swarm/references/rolecast-protocol.md).
+
+## Scored evolution and optimization
+
+Use `/all-in-1-swarm:evolve` *(or `/all-in-1-swarm-evolve`)* to explore different ways to improve an artifact. Use `/all-in-1-swarm:optimize` *(or `/all-in-1-swarm-optimize`)* to make focused improvements to a working baseline with a tighter default search budget.
+
+```text
+/all-in-1-swarm:evolve Explore changes to the prompt templates that raise rubric scores while preserving the output schema
+/all-in-1-swarm:optimize Reduce median parser latency while preserving output and memory limits
 ```
 
 A Socratic interview pins the baseline, mutable scope, evaluator, invariants, and budget before the first proposal. The 16-item gate requires overall ambiguity `A <= 0.20` and evaluation ambiguity `Eval <= 0.25`, along with pinned prerequisites. Desktop asks one question at a time. Feishu, headless sessions, and `--fast` batch questions under the same gate.
@@ -100,12 +146,12 @@ The **ShinkaEvolve × GEPA × Swarm** loop uses a search archive and parent sele
 
 | Sub-intent | Effect |
 | --- | --- |
-| `/all-in-1-swarm-evolve status --run ID` | Show the durable phase, budget, pending evidence, and release state. |
-| `/all-in-1-swarm-evolve resume --run ID` | Refresh provider readiness and continue. A deadlock requires clarification of the disputed rules. |
-| `/all-in-1-swarm-evolve stop --run ID` | Pause the run so it can resume later. |
-| `/all-in-1-swarm-evolve apply --run ID` | Apply the exact release-ready bundle after checking for repository drift. |
+| `/all-in-1-swarm:evolve status --run ID` | Show the durable phase, budget, pending evidence, and release state. |
+| `/all-in-1-swarm:evolve resume --run ID` | Refresh provider readiness and continue. A deadlock requires clarification of the disputed rules. |
+| `/all-in-1-swarm:evolve stop --run ID` | Pause the run so it can resume later. |
+| `/all-in-1-swarm:evolve apply --run ID` | Apply the exact release-ready bundle after checking for repository drift. |
 
-The same sub-intents work with `/all-in-1-swarm-optimize`. In Feishu, `feishu-bridge` supports the complete evolve/optimize lifecycle: batched multi-turn plain-text interviews, automatic active-run tracking per chat (`--run ID` optional once tracked, still honored when explicit), live per-round score progression cards (baseline → round best + delta, admitted/vetoed summary, and budget), deadlock/verifier alerts, and a final Summary & Best Pick card (`content_sha256`, changed file paths, and explicit `apply` confirmation — never auto-applied). Standalone `/status`, `/resume`, and `/stop` operate on the Feishu conversation (with `/status` showing active evolve progress). To pause a run during an active turn, send `/stop` first to abort that turn, then send `/all-in-1-swarm-evolve stop [--run ID]` (or the optimize equivalent) to pause the durable engine run.
+The same sub-intents work with `/all-in-1-swarm:optimize` (and legacy `/all-in-1-swarm-evolve` / `/all-in-1-swarm-optimize`). In Feishu, `feishu-bridge` supports the complete evolve/optimize lifecycle: batched multi-turn plain-text interviews, automatic active-run tracking per chat (`--run ID` optional once tracked, still honored when explicit), live per-round score progression cards (baseline → round best + delta, admitted/vetoed summary, and budget), deadlock/verifier alerts, and a final Summary & Best Pick card (`content_sha256`, changed file paths, and explicit `apply` confirmation — never auto-applied). Standalone `/status`, `/resume`, and `/stop` operate on the Feishu conversation (with `/status` showing active evolve progress). To pause a run during an active turn, send `/stop` first to abort that turn, then send `/all-in-1-swarm:evolve stop [--run ID]` (or the optimize equivalent) to pause the durable engine run.
 
 Both skills use the zero-dependency `all-in-1-swarm-evolve` CLI on Node 20 or later. The optimizer initializes it with `config.mode: "optimize"`. From the run's repository, use `all-in-1-swarm-evolve status --run ID --json` or `all-in-1-swarm-evolve report --run ID --json`. A run initialized with `--state-dir` needs the same state directory on subsequent calls. From a checkout, the entry point is `node evolve-engine/bin/all-in-1-swarm-evolve.mjs`. For setup and all subcommands, see the [interview protocol](skills/all-in-1-swarm-evolve/references/interview-protocol.md) and [engine reference](skills/all-in-1-swarm-evolve/references/algorithm-spec.md).
 

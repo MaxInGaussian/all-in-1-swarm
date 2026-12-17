@@ -2,8 +2,8 @@
 name: all-in-1-swarm-evolve
 description: >-
   Run a scored, budgeted Swarm search over a frozen artifact baseline. Use
-  /all-in-1-swarm-evolve to explore improvements or to inspect, resume, stop,
-  or apply an existing evolution run.
+  /all-in-1-swarm:evolve (or legacy /all-in-1-swarm-evolve) to explore
+  improvements or to inspect, resume, stop, or apply an existing evolution run.
 ---
 
 # Scored discovery

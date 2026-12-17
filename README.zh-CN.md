@@ -83,13 +83,59 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 - **专业化路由** —— 网页搜索固定走 Antigravity 原生 Google 搜索；位图生成优先交给 Codex `image_gen`。
 - **优雅降级与原生 `/swarm` 回退** —— 每次调用都会实时预检，严格跳过未登录 OAuth 或未配置 API Key 的后端（绝不派发未就绪的工蜂）；当所有外部模型都未登录/未配置时，自动无缝回退到 Antigravity 原生 `/swarm`。
 
-## 带评分的演化与优化
+## 🚀 v2.0.0 核心升级 —— 统一 `/all-in-1-swarm:<子功能>` 入口、Rolecast 分工记忆与非阻塞蜂群
 
-用 `/all-in-1-swarm-evolve` 探索多种改进方案。用 `/all-in-1-swarm-optimize` 在已可用的基线上做针对性改进，默认搜索预算更紧凑。
+`v2.0.0` 将所有子能力统一收口到 `/all-in-1-swarm:<子功能>` 命名空间（完整向后兼容旧版 `/all-in-1-swarm-evolve` 与 `/all-in-1-swarm-optimize`），首创 **Rolecast** 可复用多模型分工记忆，新增 **非阻塞异步桥接任务**（`codex_start`/`coding_agent_start` + `*_jobs`/`*_log`/`*_cancel`，用户追问不再被长时间 CLI 阻塞），并确保原生 **Swarm UI**（`swarm_pane` + `open_board` + `@monitor`）与升级目录始终干净可用。
+
+| 统一入口 | 作用 |
+| :--- | :--- |
+| `/all-in-1-swarm <任务>` | 拉起多模型原生 Swarm 与实时 Swarm UI 看板 |
+| `/all-in-1-swarm:allocate-rolecast [编号] <分工>` | 将多阶段 / 并行工蜂分工保存至编号槽位（`1..999`，省略编号自动选最小空位） |
+| `/all-in-1-swarm:<N> <任务>` *（或 `/all-in-1-swarm:rolecast<N> <任务>`）* | 一键复刻 Rolecast `#N` 的阶段、模型、推理强度与护栏来执行 `<任务>` |
+| `/all-in-1-swarm:rolecasts` / `/all-in-1-swarm:deallocate-rolecast <编号\|别名>` | 查看全部已保存 Rolecast，或移除指定槽位（绝不重排其他编号） |
+| `/all-in-1-swarm:evolve <目标>` *（兼容 `/all-in-1-swarm-evolve`）* | 基于冻结基线的带评分多岛群演化探索 |
+| `/all-in-1-swarm:optimize <目标>` *（兼容 `/all-in-1-swarm-optimize`）* | 围绕可用基线的聚焦信赖域精调优化 |
+
+## 🎭 Rolecast —— 可复用的多模型分工记忆（真正实现 `1 + 1 > 2`）
+
+**Rolecast**（*Role + Cast*，`all-in-1-swarm` 原创概念）把你验证过好用的多模型协作编排 —— 包括串行阶段、并行泳道、模型与推理强度、读写权限以及**阶段级行为护栏** —— 持久化保存在本地槽位（`1..999`，存放于 `state/rolecasts.json`，升级自动保留），下次只需输入 `/all-in-1-swarm:<N>` 即可秒级复刻。
+
+### 为什么需要 Rolecast？官方实测最佳性价比范例：`neon-astra-5step`（`1 + 1 > 2`）
+
+即使公认最强的单一编码模型，也并非在研发的每个环节都是最优解。官方实测下来，用 **GPT-6.3-Astra + Gemini 4 Neon** 组合协作，在**最终产出质量与耗时/额度性价比上双双超越单用 GPT-6.3-Astra**：
+
+- **Gemini 4 Neon (High)** 抓重点极快、搭架构和写清晰紧凑的方案非常顺手，但直接手写复杂生产代码的稳定性不如 GPT-6.3-Astra；
+- **GPT-6.3-Astra (High)** 写代码极稳、Bug 极少，但让它从零写方案初稿时容易过度抠细节、写得又长又散；审稿时如果没有明确护栏，也很容易钻牛角尖、连续打回十几轮去打一堆低性价比的微补丁；
+- **编排成 Rolecast #1（`neon-astra-5step`）后，让每个模型只做自己最擅长的环节，并用护栏锁死审稿粒度，实现真正的 `1 + 1 > 2`**：
+
+| 阶段 | 角色 | 执笔模型 | 阶段护栏 / 价值 |
+| :---: | :--- | :--- | :--- |
+| 1 | **方案初稿** | `Gemini 4 Neon (High)` | 抓重点快，架构清晰不发散 |
+| 2 | **方案审查** | `GPT-6.3-Astra (High)` | **护栏：“没有阻塞性 bug 就放行，不抠细枝末节”** |
+| 3 | **方案定稿** | `Gemini 4 Neon (High)` | 精准吸收真正阻塞点，快速拍板定稿 |
+| 4 | **代码实现** | `GPT-6.3-Astra (High)` | 写代码稳、边界完备、少 Bug |
+| 5 | **独立验收** | `Gemini 4 Neon (High)` | 客观抽检、全量测试与验收放行 |
+
+一次定义，以后任意任务一键复刻：
 
 ```text
-/all-in-1-swarm-evolve 探索如何改进提示词模板，提高量表评分并保持输出结构
-/all-in-1-swarm-optimize 降低解析器的中位延迟，保持输出一致并遵守内存限制
+/all-in-1-swarm:allocate-rolecast 1 用 Neon (high) 写方案初稿，Astra (high) 审方案（没有阻塞性 bug 就放行，不要抠细节），Neon (high) 定稿，Astra (high) 实现代码并跑测试，Neon (high) 独立验收
+/all-in-1-swarm:1 给登录鉴权加上并发安全的 Token 刷新机制并补齐单测
+/all-in-1-swarm:rolecast1
+/all-in-1-swarm:rolecasts
+/all-in-1-swarm:deallocate-rolecast 1
+```
+
+- **零打扰自动记忆体验**：当你用自然语言显式为当前任务指定了一套新的多模型分工时，蜂群会**先不打断地直接执行任务**，完成后自动查重并**跟随你的输入语种**弹出保存提议（例如中文输入就用中文问你是否保存为 `Rolecast #n`，并直接告诉你下次用 `/all-in-1-swarm:<n>` 复刻）。在飞书或无头模式下，提议会附在最终回复末尾，仅在你明确回复确认后才写入。
+- 单独发送 `/all-in-1-swarm:<N>` 或 `/all-in-1-swarm:rolecast<N>`（不带任务）可查看分工详情而不立即执行。别名、并发锁与 CLI 用法见 [Rolecast 协议](skills/all-in-1-swarm/references/rolecast-protocol.md)。
+
+## 带评分的演化与优化
+
+用 `/all-in-1-swarm:evolve` *（或 `/all-in-1-swarm-evolve`）* 探索多种改进方案。用 `/all-in-1-swarm:optimize` *（或 `/all-in-1-swarm-optimize`）* 在已可用的基线上做针对性改进，默认搜索预算更紧凑。
+
+```text
+/all-in-1-swarm:evolve 探索如何改进提示词模板，提高量表评分并保持输出结构
+/all-in-1-swarm:optimize 降低解析器的中位延迟，保持输出一致并遵守内存限制
 ```
 
 首轮提案前，先通过苏格拉底式访谈明确基线、可修改范围、评估器、硬性约束和预算。16 项检查要求总歧义 `A <= 0.20`、评估歧义 `Eval <= 0.25`，并补齐所有必备条件。桌面端逐题提问。飞书、无头模式和 `--fast` 批量提问，采用相同门槛。
@@ -98,12 +144,12 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 
 | 子操作 | 用途 |
 | --- | --- |
-| `/all-in-1-swarm-evolve status --run ID` | 查看持久化状态、预算、待补证据和发布状态。 |
-| `/all-in-1-swarm-evolve resume --run ID` | 刷新模型就绪状态并继续。遇到僵局时，需要澄清存在争议的规则。 |
-| `/all-in-1-swarm-evolve stop --run ID` | 暂停运行，可在之后恢复。 |
-| `/all-in-1-swarm-evolve apply --run ID` | 检查仓库是否发生变动，并应用确切的待发布包。 |
+| `/all-in-1-swarm:evolve status --run ID` | 查看持久化状态、预算、待补证据和发布状态。 |
+| `/all-in-1-swarm:evolve resume --run ID` | 刷新模型就绪状态并继续。遇到僵局时，需要澄清存在争议的规则。 |
+| `/all-in-1-swarm:evolve stop --run ID` | 暂停运行，可在之后恢复。 |
+| `/all-in-1-swarm:evolve apply --run ID` | 检查仓库是否发生变动，并应用确切的待发布包。 |
 
-`/all-in-1-swarm-optimize` 支持同样的子操作。在飞书中，`feishu-bridge` 已支持完整的演化/优化闭环：多轮纯文本批量访谈、按会话自动追踪活跃 `runId`（`status`/`resume`/`stop`/`apply` 可省略 `--run ID`，显式传入同样生效）、实时分轮评分进度卡片（基线 → 当前最佳分数与增幅、入围/否决摘要与预算）、僵局/校验器告警卡片，以及最终总结与最佳方案卡片（完整 64 位 `content_sha256`、变更文件路径与显式 `apply` 确认指令，绝不自动应用）。单独发送 `/status`、`/resume` 或 `/stop` 管理飞书会话（`/status` 会同时展示当前演化进度）。如果要在回合进行中暂停运行，先发送 `/stop` 中止当前回合，再发送 `/all-in-1-swarm-evolve stop [--run ID]`（或对应的 optimize 命令）持久化暂停引擎运行。
+`/all-in-1-swarm:optimize`（以及旧版 `/all-in-1-swarm-evolve` / `/all-in-1-swarm-optimize`）支持同样的子操作。在飞书中，`feishu-bridge` 已支持完整的演化/优化闭环：多轮纯文本批量访谈、按会话自动追踪活跃 `runId`（`status`/`resume`/`stop`/`apply` 可省略 `--run ID`，显式传入同样生效）、实时分轮评分进度卡片（基线 → 当前最佳分数与增幅、入围/否决摘要与预算）、僵局/校验器告警卡片，以及最终总结与最佳方案卡片（完整 64 位 `content_sha256`、变更文件路径与显式 `apply` 确认指令，绝不自动应用）。单独发送 `/status`、`/resume` 或 `/stop` 管理飞书会话（`/status` 会同时展示当前演化进度）。如果要在回合进行中暂停运行，先发送 `/stop` 中止当前回合，再发送 `/all-in-1-swarm:evolve stop [--run ID]`（或对应的 optimize 命令）持久化暂停引擎运行。
 
 两个技能都使用零 npm 依赖的 `all-in-1-swarm-evolve` CLI，支持 Node 20 及以上版本。优化模式在初始化时设置 `config.mode: "optimize"`。在运行所属仓库下，可用 `all-in-1-swarm-evolve status --run ID --json` 或 `all-in-1-swarm-evolve report --run ID --json` 查看进度和报告。如果初始化时指定了 `--state-dir`，后续调用需使用同一目录。源码入口为 `node evolve-engine/bin/all-in-1-swarm-evolve.mjs`。配置细节和完整命令见[访谈协议](skills/all-in-1-swarm-evolve/references/interview-protocol.md)和[引擎参考](skills/all-in-1-swarm-evolve/references/algorithm-spec.md)。
 

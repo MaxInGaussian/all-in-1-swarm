@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { deploy,diagnose,uninstall } from "./deployment.mjs";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
 const [command,flag] = process.argv.slice(2);
 const home = os.homedir();
@@ -63,7 +64,82 @@ function prepareMigration(changes,scratch) {
   }
 }
 
-if(command==="install" || command==="install-source") {
+async function rolecast(action, args) {
+  const { RolecastStore, parseRolecast } = await import("../lib/rolecasts.mjs");
+  const { parseJSON, requireThat } = await import("../lib/canonical.mjs");
+  const store = new RolecastStore(state);
+  const options = { json: { type: "boolean" } };
+  if (action === "allocate" || action === "match") {
+    options.args = options["args-file"] = { type: "string" };
+  }
+  if (action === "allocate") {
+    options.slot = { type: "string" };
+    options.force = { type: "boolean" };
+  }
+  // Keep flags embedded in a task as literal text.
+  if (action === "parse") {
+    if (args.at(-1) === "--json") args = ["--json", "--", ...args.slice(0, -1)];
+    else if (args[0] === "--json") args = ["--json", "--", ...args.slice(1)];
+    else args = ["--", ...args];
+  }
+  const { values, positionals } = parseArgs({ args, options, allowPositionals: true });
+  function input() {
+    const file = values["args-file"];
+    requireThat(file === undefined || values.args === undefined, "CONFLICTING_INPUTS");
+    if (values.args !== undefined) return parseJSON(values.args);
+    requireThat(file !== undefined || !process.stdin.isTTY, "MISSING_INPUT");
+    return parseJSON(fs.readFileSync(file ?? 0));
+  }
+  const expected = action === "deallocate" || action === "get" ? 1 : 0;
+  requireThat(action === "parse" ? positionals.length > 0 : positionals.length === expected, "INVALID_ARGUMENTS");
+  let result, display;
+  switch (action) {
+    case "next-slot":
+      result = { next_slot: store.nextSlot() };
+      display = result.next_slot ?? "No free slots";
+      break;
+    case "allocate":
+      result = store.allocate(input(), values);
+      display = `Saved Rolecast #${result.slot} · ${result.name}\n/all-in-1-swarm:${result.slot} <task>\n/all-in-1-swarm:rolecast${result.slot} <task>`;
+      break;
+    case "deallocate":
+      result = store.deallocate(positionals[0]);
+      display = `Removed Rolecast #${result.slot}`;
+      break;
+    case "get":
+      result = store.get(positionals[0]);
+      break;
+    case "list":
+      result = store.list();
+      display = result.map(r => `#${r.slot}${r.alias ? " (" + r.alias + ")" : ""} · ${r.name} · ${r.summary}`).join("\n") || "No saved Rolecasts";
+      break;
+    case "parse":
+      result = parseRolecast(positionals.join(" "));
+      break;
+    case "match": {
+      const data = input();
+      result = store.findMatchingRolecast(Array.isArray(data) ? data : data?.steps);
+      break;
+    }
+    default:
+      console.log("all-in-1-swarm rolecast next-slot | allocate [--slot N] [--force] | deallocate <slot|alias> | get <slot|alias> | list | parse <text...> | match");
+      console.log("Use --json for machine output. Supply allocate or match with --args <json>, --args-file <path> or stdin.");
+      if (!["--help", "-h", "help", undefined].includes(action)) process.exitCode = 2;
+      return;
+  }
+  console.log(values.json ? JSON.stringify(result) : display ?? JSON.stringify(result, null, 2));
+}
+
+if (command === "rolecast") {
+  try {
+    await rolecast(flag, process.argv.slice(4));
+  } catch (error) {
+    // Do not echo rejected input or a JSON parser's source excerpt.
+    const code = error.code || "ROLECAST_ERROR";
+    console.error(process.argv.slice(4).includes("--json") ? JSON.stringify({ error: code }) : code);
+    process.exitCode = error.exit ?? 2;
+  }
+} else if(command==="install" || command==="install-source") {
   deploy({home,base,source:path.resolve(flag),publishSource:command==="install-source",prepare:prepareMigration});
 } else if(command==="migrate") {
   const changes=[],temps=[];
@@ -100,6 +176,6 @@ else if (command === "doctor") {
 } else if (command === "uninstall" && flag === "--keep-state" && installed) {
   uninstall(home);
 } else {
-  console.log("all-in-1-swarm doctor | version | refresh-binaries | uninstall --keep-state");
+  console.log("all-in-1-swarm doctor | version | refresh-binaries | uninstall --keep-state | rolecast");
   if(!["--help","-h","help",undefined].includes(command)) process.exitCode=2;
 }
