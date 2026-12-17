@@ -76,6 +76,9 @@ async function rolecast(action, args) {
     options.slot = { type: "string" };
     options.force = { type: "boolean" };
   }
+  if (action === "recent") {
+    options.limit = { type: "string" };
+  }
   // Keep flags embedded in a task as literal text.
   if (action === "parse") {
     if (args.at(-1) === "--json") args = ["--json", "--", ...args.slice(0, -1)];
@@ -90,7 +93,7 @@ async function rolecast(action, args) {
     requireThat(file !== undefined || !process.stdin.isTTY, "MISSING_INPUT");
     return parseJSON(fs.readFileSync(file ?? 0));
   }
-  const expected = action === "deallocate" || action === "get" ? 1 : 0;
+  const expected = action === "deallocate" || action === "get" || action === "use" ? 1 : 0;
   requireThat(action === "parse" ? positionals.length > 0 : positionals.length === expected, "INVALID_ARGUMENTS");
   let result, display;
   switch (action) {
@@ -113,6 +116,17 @@ async function rolecast(action, args) {
       result = store.list();
       display = result.map(r => `#${r.slot}${r.alias ? " (" + r.alias + ")" : ""} · ${r.name} · ${r.summary}`).join("\n") || "No saved Rolecasts";
       break;
+    case "use":
+      result = store.markUsed(positionals[0]);
+      display = `Marked Rolecast #${result.slot} as used`;
+      break;
+    case "recent": {
+      const rawLimit = values.limit;
+      const limit = rawLimit === undefined ? 3 : (/^[1-9]\d{0,2}$/.test(rawLimit) ? Number(rawLimit) : -1);
+      result = store.recent(limit);
+      display = result.recent.map(r => `#${r.slot}${r.alias ? " (" + r.alias + ")" : ""} · ${r.name} · ${r.summary}`).join("\n") || "No saved Rolecasts";
+      break;
+    }
     case "parse":
       result = parseRolecast(positionals.join(" "));
       break;
@@ -122,7 +136,7 @@ async function rolecast(action, args) {
       break;
     }
     default:
-      console.log("all-in-1-swarm rolecast next-slot | allocate [--slot N] [--force] | deallocate <slot|alias> | get <slot|alias> | list | parse <text...> | match");
+      console.log("all-in-1-swarm rolecast next-slot | allocate [--slot N] [--force] | deallocate <slot|alias> | get <slot|alias> | use <slot|alias> | recent [--limit N] | list | parse <text...> | match");
       console.log("Use --json for machine output. Supply allocate or match with --args <json>, --args-file <path> or stdin.");
       if (!["--help", "-h", "help", undefined].includes(action)) process.exitCode = 2;
       return;

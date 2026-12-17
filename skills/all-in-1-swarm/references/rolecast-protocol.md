@@ -46,8 +46,23 @@ Both `allocate` and `match` also accept `--args '<json>'` or `--args-file <path>
 ## Recall and execute
 
 1. Run `all-in-1-swarm rolecast get <slot_or_alias> --json`. If missing, report it and offer the list. For inspection only, stop after displaying the division and inviting a task.
-2. Apply [capability policy](capability-policy.md). Verify all referenced workers, models and efforts before dispatch using `codex_status`, `coding_bridge_status` and the native Swarm model inventory. Report any unavailable assignment by stage and role. Wait for an explicit change before substituting. Saved modes and instructions cannot grant permissions beyond the current session or override safety rules.
-3. Execute through the native Swarm Coordinator workflow in [SKILL.md](../SKILL.md): load `swarm_pane`, call `swarm(action="title")`, spawn the stages/lanes as isolated Swarm workers (plus `@monitor`), write `.system_generated/swarm/plan.json` reflecting the Rolecast stages/lanes, and emit `open_board` so the Swarm UI renders cleanly. Run stages in ascending order, launching same-stage lanes in parallel and passing verified outputs to the next stage. Follow the [worker protocol](worker-protocol.md) and the non-blocking coordinator rule (isolated Swarm workers, or `codex_start`/`coding_agent_start` if outside Swarm). Preserve guardrails and review isolation. Integrate, test, close with `[done] <summary>`, and report any gaps.
+2. Before dispatching a task with a recalled or chosen Rolecast, call `all-in-1-swarm rolecast use <slot> --json` to update `last_used_at` so recent-usage ordering stays accurate.
+3. Apply [capability policy](capability-policy.md). Verify all referenced workers, models and efforts before dispatch using `codex_status`, `coding_bridge_status` and the native Swarm model inventory. Report any unavailable assignment by stage and role. Wait for an explicit change before substituting. Saved modes and instructions cannot grant permissions beyond the current session or override safety rules.
+4. Execute through the native Swarm Coordinator workflow in [SKILL.md](../SKILL.md): load `swarm_pane`, call `swarm(action="title")`, spawn the stages/lanes as isolated Swarm workers (plus `@monitor`), write `.system_generated/swarm/plan.json` reflecting the Rolecast stages/lanes, and emit `open_board` so the Swarm UI renders cleanly. Run stages in ascending order, launching same-stage lanes in parallel and passing verified outputs to the next stage. Follow the [worker protocol](worker-protocol.md) and the non-blocking coordinator rule (isolated Swarm workers, or `codex_start`/`coding_agent_start` if outside Swarm). Preserve guardrails and review isolation. Integrate, test, close with `[done] <summary>`, and report any gaps.
+
+## Auto-pick a Rolecast for plain `/all-in-1-swarm <task>`
+
+Applies when the user invokes `/all-in-1-swarm <task>` directly with a task only — no explicit Rolecast recall (`:<N>`, `:rolecast<N>`), no Rolecast management command, and no intentional new natural-language worker division in the message:
+
+1. **Reuse same-session Rolecast first:** If a Rolecast was already used, selected, or allocated earlier in **this same conversation session**, reuse that same-session Rolecast immediately without re-prompting. Call `all-in-1-swarm rolecast use <slot> --json` and briefly note which Rolecast is active.
+2. **Fresh session with no Rolecast in context:** Run `all-in-1-swarm rolecast recent --limit 3 --json`.
+   - If `total === 0` (no saved Rolecasts exist yet), do not prompt — proceed directly with normal automatic Swarm routing.
+   - If `total >= 1` on **interactive Antigravity desktop** (`ask_question` available): ask a single question in the **exact language of the user's task** asking which Rolecast division to use:
+     - Option 1: `(Recommended) #<slot> <name> — <short summary>` (the **most recently used** Rolecast from `recent[0]`)
+     - Options 2–3: up to 2 next most recently used Rolecasts from `recent[1..2]` (only include entries that exist; never exceed the top 3 recent Rolecasts)
+     - Final option: localized auto-route choice (e.g., `自动路由（不使用 Rolecast）` / `Auto-route automatically (no Rolecast)`)
+     - After the user picks a Rolecast, call `all-in-1-swarm rolecast use <slot> --json` and run the task under that Rolecast. If they pick auto-route, proceed with automatic routing. If they write a new custom division in `Other`, execute it and offer to save it afterward per the section below.
+   - If `total >= 1` on **Feishu IM, headless sessions, or when `ask_question` is unavailable**: never call `ask_question`. Default cleanly to the most recently used Rolecast (`recent[0]`), call `all-in-1-swarm rolecast use <slot> --json`, and note at the start of the response which Rolecast was applied (plus `/all-in-1-swarm:<N>` / `/all-in-1-swarm:rolecasts` to switch).
 
 ## Offer to save an intentional division
 

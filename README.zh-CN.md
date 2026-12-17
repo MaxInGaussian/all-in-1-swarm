@@ -98,6 +98,12 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 
 ## 🎭 Rolecast —— 可复用的多模型分工记忆（真正实现 `1 + 1 > 2`）
 
+<p align="center">
+  <img src="assets/demo-rolecast.svg" alt="Rolecast 可复用多模型分工演示：neon-astra-5step 5 阶段接力实现 1 + 1 &gt; 2" width="900">
+  <br>
+  <em>左侧：<code>/all-in-1-swarm:allocate-rolecast 1</code> 一次保存（或自然语言分工自动记忆），随时 <code>/all-in-1-swarm:1</code> 一键复刻 · 右侧：<code>neon-astra-5step</code> Neon × Astra 五阶段接力与“仅阻塞性 bug”审稿护栏（<code>1 + 1 &gt; 2</code>）</em>
+</p>
+
 **Rolecast**（*Role + Cast*，`all-in-1-swarm` 原创概念）把你验证过好用的多模型协作编排 —— 包括串行阶段、并行泳道、模型与推理强度、读写权限以及**阶段级行为护栏** —— 持久化保存在本地槽位（`1..999`，存放于 `state/rolecasts.json`，升级自动保留），下次只需输入 `/all-in-1-swarm:<N>` 即可秒级复刻。
 
 ### 为什么需要 Rolecast？官方实测最佳性价比范例：`neon-astra-5step`（`1 + 1 > 2`）
@@ -126,6 +132,7 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 /all-in-1-swarm:deallocate-rolecast 1
 ```
 
+- **智能 Rolecast 快捷选单**：当你直接发送 `/all-in-1-swarm <任务>` 且未临时指定分工时，若当前会话上下文已使用或定义过某个 Rolecast，将自动沿用该配置；若是新会话且本地已有保存的 Rolecast，则会**跟随你的输入语种**弹出询问，列出**最近使用过的 3 个 Rolecast**（默认将最近用过的排在首位 `(Recommended)`，并附带自动路由选项），一点即用。
 - **零打扰自动记忆体验**：当你用自然语言显式为当前任务指定了一套新的多模型分工时，蜂群会**先不打断地直接执行任务**，完成后自动查重并**跟随你的输入语种**弹出保存提议（例如中文输入就用中文问你是否保存为 `Rolecast #n`，并直接告诉你下次用 `/all-in-1-swarm:<n>` 复刻）。在飞书或无头模式下，提议会附在最终回复末尾，仅在你明确回复确认后才写入。
 - 单独发送 `/all-in-1-swarm:<N>` 或 `/all-in-1-swarm:rolecast<N>`（不带任务）可查看分工详情而不立即执行。别名、并发锁与 CLI 用法见 [Rolecast 协议](skills/all-in-1-swarm/references/rolecast-protocol.md)。
 

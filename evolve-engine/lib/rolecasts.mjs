@@ -65,7 +65,7 @@ function signature(steps) {
 }
 
 const SPEC_FIELDS = ["name", "alias", "language", "summary", "topology", "steps"];
-const SAVED_FIELDS = [...SPEC_FIELDS, "slot", "signature", "created_at", "updated_at"];
+const SAVED_FIELDS = [...SPEC_FIELDS, "slot", "signature", "created_at", "updated_at", "last_used_at"];
 
 function normalizeSpec(input, saved = false) {
   fields(input, saved ? SAVED_FIELDS : SPEC_FIELDS);
@@ -163,7 +163,8 @@ export class RolecastStore {
       const spec = normalizeSpec(entry, true);
       requireThat(SLOT.test(key) && entry.slot === Number(key) && entry.signature === spec.signature &&
         entry.topology === spec.topology && entry.summary === spec.summary &&
-        Number.isFinite(Date.parse(entry.created_at)) && Number.isFinite(Date.parse(entry.updated_at)),
+        Number.isFinite(Date.parse(entry.created_at)) && Number.isFinite(Date.parse(entry.updated_at)) &&
+        (entry.last_used_at === undefined || Number.isFinite(Date.parse(entry.last_used_at))),
         "INVALID_ROLECAST_STATE");
       requireThat(!aliases.has(spec.alias), "ALIAS_CONFLICT");
       if (spec.alias) aliases.add(spec.alias);
@@ -195,9 +196,24 @@ export class RolecastStore {
       if (spec.alias) {
         requireThat(!Object.values(slots).some(item => item.slot !== n && item.alias === spec.alias), "ALIAS_CONFLICT");
       }
-      const entry = { slot: n, ...spec, created_at: slots[n]?.created_at ?? now, updated_at: now };
+      const entry = {
+        slot: n,
+        ...spec,
+        created_at: slots[n]?.created_at ?? now,
+        updated_at: now,
+        ...(slots[n]?.last_used_at ? { last_used_at: slots[n].last_used_at } : {}),
+      };
       slots[n] = entry;
       return entry;
+    });
+  }
+
+  markUsed(ref) {
+    return this.mutate((slots, now) => {
+      const entry = lookup(slots, ref);
+      const updated = { ...entry, last_used_at: now };
+      slots[entry.slot] = updated;
+      return updated;
     });
   }
 
@@ -212,6 +228,21 @@ export class RolecastStore {
   get(ref) { return lookup(this.readSlots(), ref); }
   list() { return Object.values(this.readSlots()); }
   nextSlot() { return nextSlot(this.readSlots()); }
+
+  recent(limit = 3) {
+    requireThat(Number.isSafeInteger(limit) && limit >= 1 && limit <= 999, "INVALID_LIMIT");
+    const all = Object.values(this.readSlots());
+    all.sort((a, b) => {
+      const aUsed = a.last_used_at ? Date.parse(a.last_used_at) : -Infinity;
+      const bUsed = b.last_used_at ? Date.parse(b.last_used_at) : -Infinity;
+      if (aUsed !== bUsed) return bUsed - aUsed;
+      const aUpd = Date.parse(a.updated_at || a.created_at || "") || 0;
+      const bUpd = Date.parse(b.updated_at || b.created_at || "") || 0;
+      if (aUpd !== bUpd) return bUpd - aUpd;
+      return a.slot - b.slot;
+    });
+    return { total: all.length, recent: all.slice(0, limit) };
+  }
 
   findMatchingRolecast(steps) {
     const digest = signature(normalizeSteps(steps));

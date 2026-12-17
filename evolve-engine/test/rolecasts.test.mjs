@@ -237,3 +237,47 @@ test("admin help, version, doctor and unknown command keep existing behavior", t
   assert.equal(call("unknown").status, 2);
   assert.ok(!fs.existsSync(state));
 });
+
+test("use and recent track MRU order, cap at top 3, and preserve signatures and legacy records", t => {
+  const { cli, store } = fixture(t);
+  assert.deepEqual(cli(["recent"]), { total: 0, recent: [] });
+
+  const entries = [];
+  for (let i = 1; i <= 4; i++) {
+    entries.push(cli(["allocate"], { ...spec, name: `Team ${i}`, alias: `team${i}` }));
+  }
+
+  // Legacy entries with no last_used_at return cleanly capped to 3.
+  const initial = cli(["recent"]);
+  assert.equal(initial.total, 4);
+  assert.equal(initial.recent.length, 3);
+
+  // Mark slot 2, then slot 4, then alias team1 as used with strictly ascending timestamps.
+  const raw = JSON.parse(fs.readFileSync(store.file, "utf8"));
+  raw.slots["2"].last_used_at = "2020-01-01T01:00:00.000Z";
+  raw.slots["4"].last_used_at = "2020-01-01T02:00:00.000Z";
+  fs.writeFileSync(store.file, JSON.stringify(raw, null, 2));
+
+  const marked = cli(["use", "team1"]);
+  assert.equal(marked.slot, 1);
+  assert.equal(marked.signature, entries[0].signature);
+  assert.equal(marked.created_at, entries[0].created_at);
+  assert.equal(marked.updated_at, entries[0].updated_at);
+  assert.ok(Number.isFinite(Date.parse(marked.last_used_at)));
+
+  // MRU top-3 must be: #1 (just used via CLI), #4 (02:00), #2 (01:00); never-used #3 excluded.
+  const top3 = cli(["recent"]);
+  assert.equal(top3.total, 4);
+  assert.deepEqual(top3.recent.map(r => r.slot), [1, 4, 2]);
+
+  // Custom --limit works and invalid limits fail closed.
+  const top2 = cli(["recent", "--limit", "2"]);
+  assert.deepEqual(top2.recent.map(r => r.slot), [1, 4]);
+  assert.equal(cli(["recent", "--limit", "0"], undefined, 2).error, "INVALID_LIMIT");
+  assert.equal(cli(["recent", "--limit", "abc"], undefined, 2).error, "INVALID_LIMIT");
+  assert.equal(cli(["use", "99"], undefined, 2).error, "ROLECAST_NOT_FOUND");
+
+  // Force-updating an occupied slot preserves last_used_at.
+  const replaced = cli(["allocate", "--slot", "1", "--force"], { ...spec, name: "Team 1 v2", alias: "team1" });
+  assert.equal(replaced.last_used_at, marked.last_used_at);
+});

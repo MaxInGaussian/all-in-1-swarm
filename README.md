@@ -100,6 +100,12 @@ and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credenti
 
 ## 🎭 Rolecast — Reusable Division-of-Labor Memory (`1 + 1 > 2`)
 
+<p align="center">
+  <img src="assets/demo-rolecast.svg" alt="Rolecast reusable multi-model workflow demo: neon-astra-5step achieving 1 + 1 &gt; 2" width="900">
+  <br>
+  <em>Left: save once with <code>/all-in-1-swarm:allocate-rolecast 1</code> (or auto-save) and recall anytime via <code>/all-in-1-swarm:1</code> · Right: <code>neon-astra-5step</code> 5-stage Neon × Astra baton with blockers-only review guardrail (<code>1 + 1 &gt; 2</code>)</em>
+</p>
+
 **Rolecast** (*Role + Cast*, coined by `all-in-1-swarm`) lets you save proven multi-model team splits — stages, parallel lanes, model/effort pins, permission modes, and **per-stage behavioral guardrails** — into durable local slots (`1..999`, preserved across upgrades under `state/rolecasts.json`) and recall them with `/all-in-1-swarm:<N>`.
 
 ### Why Rolecast? Officially Tested Best-ROI Example: `neon-astra-5step` (`1 + 1 > 2`)
@@ -128,6 +134,7 @@ Save it once and reuse it forever on any task:
 /all-in-1-swarm:deallocate-rolecast 1
 ```
 
+- **Smart Rolecast Auto-Picker**: When you run plain `/all-in-1-swarm <task>` without specifying a division, it automatically reuses any Rolecast already active in the current session — or, in a fresh session with saved Rolecasts, prompts you with your **3 most recently used Rolecasts** (defaulting `(Recommended)` to the most recently used one, plus an auto-route option) in your input language.
 - **Zero-friction Auto-Save UX**: Whenever you intentionally describe a new multi-model division in natural language alongside a task, Swarm executes your task immediately without interrupting upfront, then automatically offers to save your division as the next free Rolecast `#n` — **in the same language you wrote** — showing the exact `/all-in-1-swarm:<n>` command to replay it next time. On Feishu/headless sessions, the offer is appended to the final reply and only saved after explicit follow-up confirmation.
 - Sending `/all-in-1-swarm:<N>` or `/all-in-1-swarm:rolecast<N>` with no task inspects the saved Rolecast without executing. Full aliases, locking, and CLI usage: [Rolecast protocol](skills/all-in-1-swarm/references/rolecast-protocol.md).
 
