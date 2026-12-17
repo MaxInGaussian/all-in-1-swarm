@@ -29,7 +29,7 @@ function fingerprint(input,cfg,account) {
   return hash.digest("hex");
 }
 
-export async function inSession(input, reply, invoke) {
+export async function prepareSession(input, reply) {
   const idKey = "session_id";
   const key = "mode";
   const ranks = ["readonly","accept-edits","edit"];
@@ -69,7 +69,14 @@ export async function inSession(input, reply, invoke) {
   const identity=fingerprint(input,cfg,cfg.authMode==="oauth" ? status : null);
   if(reply && !identity) throw Error("SESSION_IDENTITY_UNAVAILABLE: Start a new run with a verifiable account.");
   if(reply && identity!==saved.fingerprint) throw Error("SESSION_MISMATCH defaults");
-  const result = await invoke(input,cfg);
+  return { id, identity, cfg, provider: cfg.provider };
+}
+
+export function commitSession(input, reply, { id, identity, provider, cfg }, result) {
+  const idKey = "session_id";
+  const key = "mode";
+  const ranks = ["readonly","accept-edits","edit"];
+  const resolvedProvider = provider ?? cfg?.provider;
   if (result.isError || input.ephemeral || input.dry_run) return result;
   const payload = JSON.parse(result.text);
   const session = payload[idKey] || id;
@@ -81,7 +88,7 @@ export async function inSession(input, reply, invoke) {
   if (session) {
     const saved = {fingerprint:identity,cwd:input.cwd, [key]:input[key] ?? ranks[0],
       allow_web_search:input.allow_web_search ?? false, model:input.model ?? payload.model ?? null,
-      provider:cfg.provider,effort:payload.effort !== undefined ? payload.effort : (input.effort ?? null)};
+      provider:resolvedProvider,effort:payload.effort !== undefined ? payload.effort : (input.effort ?? null)};
     if (saved.model?.startsWith("(")) saved.model = null;
     mkdirSync(root,{recursive:true,mode:0o700});
     // Resuming never changes the original permission ceiling.
@@ -94,4 +101,10 @@ export async function inSession(input, reply, invoke) {
     }
   }
   return result;
+}
+
+export async function inSession(input, reply, invoke) {
+  const prepared = await prepareSession(input, reply);
+  const result = await invoke(input, prepared.cfg);
+  return commitSession(input, reply, prepared, result);
 }

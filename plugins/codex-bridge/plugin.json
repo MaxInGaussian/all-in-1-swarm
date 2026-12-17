@@ -1,7 +1,7 @@
 {
   "name": "codex-bridge",
   "displayName": "Codex Bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Use your local ChatGPT OAuth Codex CLI as an MCP coding, image-generation, and cross-model review engine inside Antigravity and /swarm.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

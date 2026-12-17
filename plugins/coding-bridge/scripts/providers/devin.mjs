@@ -98,7 +98,7 @@ for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
   });
 }
 
-export async function runDevin({ cfg, cwd, prompt, model, effort, mode, timeoutSec, sessionId, allowWebSearch = false }) {
+export async function runDevin({ cfg, cwd, prompt, model, effort, mode, timeoutSec, sessionId, allowWebSearch = false, hooks = {} }) {
   const devinBin = resolveDevinBin();
   if (!devinBin) {
     throw new Error("Devin CLI (`devin`) is not installed.");
@@ -139,6 +139,10 @@ export async function runDevin({ cfg, cwd, prompt, model, effort, mode, timeoutS
       cwd,
       env: buildDevinEnv(),
       timeoutSec,
+      onSpawn: hooks.onSpawn,
+      onStdout: hooks.onStdout,
+      onStderr: hooks.onStderr,
+      signal: hooks.signal,
     });
 
     let exported = null;
@@ -152,7 +156,7 @@ export async function runDevin({ cfg, cwd, prompt, model, effort, mode, timeoutS
       .map((l) => l.trim())
       .filter((l) => l && !/^Conversation exported:/i.test(l));
     const untrusted = proc.exitCode !== 0 && /untrusted workspace/i.test(`${proc.stdout}\n${proc.stderr}`);
-    const ok = !proc.timedOut && proc.exitCode === 0 && !untrusted && finalMessage.length > 0;
+    const ok = !proc.cancelled && !proc.timedOut && proc.exitCode === 0 && !untrusted && finalMessage.length > 0;
 
     const metrics = exported?.final_metrics || null;
     const payload = {
@@ -173,6 +177,7 @@ export async function runDevin({ cfg, cwd, prompt, model, effort, mode, timeoutS
       request_id: null,
       exit_code: proc.exitCode,
       timed_out: proc.timedOut,
+      ...(proc.cancelled ? { cancelled: true } : {}),
       final_message: truncateText(finalMessage),
       usage: metrics
         ? {

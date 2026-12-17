@@ -11,10 +11,11 @@ import { createInterface } from "node:readline";
 import { TIMEOUT_SCHEMA } from "./lib/process.mjs";
 import { handleCodexStatus } from "./lib/diagnostics.mjs";
 import { VALID_REASONING_EFFORTS, handleCodexRun, handleCodexReply, handleCodexGenerateImage, handleCodexReview } from "./lib/requests.mjs";
+import { handleCodexStart, handleCodexJobs, handleCodexLog, handleCodexCancel } from "./lib/jobs.mjs";
 
 const SERVER_INFO = {
   name: "codex-bridge",
-  version: "1.1.0",
+  version: "1.2.0",
 };
 
 const TOOLS = [
@@ -31,7 +32,7 @@ const TOOLS = [
   {
     name: "codex_run",
     description:
-      "Run a new OpenAI Codex coding/research task using the local ChatGPT OAuth session (`codex exec`). Use `thread_id` with `codex_reply` for follow-ups when login identity can be verified. A response with resumable=false requires a new run.",
+      "Synchronously run a new OpenAI Codex coding/research task using the local ChatGPT OAuth session (`codex exec`), blocking until exit. Reserve for isolated /swarm workers, background subagents, or CLI calls; from the main coordinator turn prefer non-blocking `codex_start` + `codex_jobs`/`codex_log`/`codex_cancel` so follow-up user messages are never blocked. Use `thread_id` with `codex_reply` for follow-ups when login identity can be verified. A response with resumable=false requires a new run.",
     inputSchema: {
       type: "object",
       properties: {
@@ -93,7 +94,7 @@ const TOOLS = [
   {
     name: "codex_reply",
     description:
-      "Continue an existing Codex thread returned by `codex_run` or `codex_generate_image` (e.g., to fix issues reported by a Swarm @verifier or refine a generated image without losing context).",
+      "Synchronously continue an existing Codex thread returned by `codex_run` or `codex_generate_image`, blocking until exit. From the main coordinator turn prefer `codex_start` with `action: 'reply'` (or delegate to an isolated /swarm worker) so user follow-ups stay responsive.",
     inputSchema: {
       type: "object",
       properties: {
@@ -138,7 +139,7 @@ const TOOLS = [
   {
     name: "codex_generate_image",
     description:
-      "Generate or edit a raster image using Codex CLI's built-in `image_gen` tool (ChatGPT OAuth, no OPENAI_API_KEY needed), save it to `output_path`, and return verified file dimensions, size, alpha info, and `thread_id` for iterative refinement.",
+      "Synchronously generate or edit a raster image using Codex CLI's built-in `image_gen` tool (ChatGPT OAuth, no OPENAI_API_KEY needed), blocking until exit. From the main coordinator turn prefer `codex_start` with `action: 'generate_image'` or an isolated /swarm worker so user follow-ups stay responsive.",
     inputSchema: {
       type: "object",
       properties: {
@@ -206,7 +207,7 @@ const TOOLS = [
   {
     name: "codex_review",
     description:
-      "Run an independent read-only code review with OpenAI Codex (ideal for Swarm @verifier cross-model auditing).",
+      "Synchronously run an independent read-only code review with OpenAI Codex, blocking until exit (ideal inside an isolated Swarm @verifier worker). From the main coordinator turn prefer `codex_start` with `action: 'review'` or delegate to an isolated worker.",
     inputSchema: {
       type: "object",
       properties: {
@@ -253,6 +254,163 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "codex_start",
+    description:
+      "Launch an asynchronous background Codex job (`action`: 'run', 'reply', 'review', or 'generate_image') and return `job_id` immediately without blocking the coordinator turn. Inspect status/results with `codex_jobs`, stream progress with `codex_log`, and stop with `codex_cancel`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["run", "reply", "review", "generate_image", "generate-image"],
+          default: "run",
+          description: "Codex operation to execute in the background (default 'run').",
+        },
+        prompt: {
+          type: "string",
+          description: "Task instructions, reply follow-up, image prompt, or optional custom review focus.",
+        },
+        cwd: {
+          type: "string",
+          description: "Absolute path to the repository or Swarm worker working copy directory.",
+        },
+        thread_id: {
+          type: "string",
+          description: "Existing `thread_id` (required when `action` is 'reply').",
+        },
+        sandbox: {
+          type: "string",
+          enum: ["workspace-write", "read-only", "danger-full-access"],
+          description: "Codex sandbox mode ('read-only' default for run/review; 'workspace-write' for coding or generate_image).",
+        },
+        model: { type: "string", description: "Optional Codex model override." },
+        speed: { type: "string", enum: ["fast", "standard"] },
+        allow_web_search: { type: "boolean" },
+        strict_config: { type: "boolean" },
+        profile: { type: "string" },
+        output_schema: { type: "string" },
+        reasoning_effort: {
+          type: "string",
+          enum: VALID_REASONING_EFFORTS,
+          description: "Optional Codex reasoning effort override.",
+        },
+        skip_git_repo_check: { type: "boolean", default: true },
+        ephemeral: { type: "boolean", default: false },
+        images: { type: "array", items: { type: "string" } },
+        output_path: {
+          type: "string",
+          description: "Destination image path (required when `action` is 'generate_image').",
+        },
+        size: { type: "string", default: "auto" },
+        transparent: { type: "boolean", default: false },
+        reference_images: { type: "array", items: { type: "string" } },
+        overwrite: { type: "boolean", default: true },
+        target: {
+          type: "string",
+          enum: ["uncommitted", "base", "commit"],
+          default: "uncommitted",
+          description: "Diff scope when `action` is 'review'.",
+        },
+        base_branch: { type: "string" },
+        commit_sha: { type: "string" },
+        timeout_seconds: TIMEOUT_SCHEMA,
+      },
+      required: ["cwd"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "codex_jobs",
+    description:
+      "Non-blocking inspection of background Codex jobs started via `codex_start`. Pass `job_id` to inspect a specific job (including its final `result` once finished), or omit `job_id` to list recent jobs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Optional job ID returned by `codex_start` to inspect a single job.",
+        },
+        status: {
+          type: "string",
+          enum: ["all", "running", "cancelling", "completed", "failed", "cancelled", "timed_out"],
+          default: "all",
+          description: "Filter when listing jobs.",
+        },
+        include_result: {
+          type: "boolean",
+          description: "Include full finished result payload (default true when `job_id` is given, false when listing).",
+        },
+        limit: {
+          type: "number",
+          default: 50,
+          description: "Maximum jobs to return when listing (1–200).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "codex_log",
+    description:
+      "Read live or final stdout, stderr, or parsed JSONL progress events from a background Codex job without blocking.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job ID returned by `codex_start`.",
+        },
+        stream: {
+          type: "string",
+          enum: ["combined", "stdout", "stderr", "events"],
+          default: "combined",
+          description: "Log view to return (default 'combined').",
+        },
+        offset: {
+          type: "number",
+          description: "Optional byte offset (for stdout/stderr) or event index (for events) for incremental reads.",
+        },
+        tail_lines: {
+          type: "number",
+          default: 100,
+          description: "Number of trailing lines/events when `offset` is omitted (1–2000).",
+        },
+        max_chars: {
+          type: "number",
+          default: 16000,
+          description: "Maximum characters returned (256–64000).",
+        },
+      },
+      required: ["job_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "codex_cancel",
+    description:
+      "Cancel a running background Codex job cleanly without blocking. Safe and idempotent on already-finished jobs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job ID returned by `codex_start`.",
+        },
+        force: {
+          type: "boolean",
+          default: false,
+          description: "If true, immediately force-terminate the underlying process tree instead of waiting for graceful shutdown.",
+        },
+        reason: {
+          type: "string",
+          description: "Optional reason recorded in job metadata.",
+        },
+      },
+      required: ["job_id"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function sendMessage(msg) {
@@ -289,6 +447,18 @@ async function dispatchTool(toolName, args) {
   }
   if (toolName === "codex_review" || toolName === "review") {
     return handleCodexReview(args);
+  }
+  if (toolName === "codex_start" || toolName === "start") {
+    return handleCodexStart(args);
+  }
+  if (toolName === "codex_jobs" || toolName === "jobs") {
+    return handleCodexJobs(args);
+  }
+  if (toolName === "codex_log" || toolName === "log") {
+    return handleCodexLog(args);
+  }
+  if (toolName === "codex_cancel" || toolName === "cancel") {
+    return handleCodexCancel(args);
   }
   return null;
 }
@@ -366,6 +536,10 @@ function parseCliFlags(toolName, args) {
     ["reply",sources],
     ["generate-image",sources],
     ["generate_image",sources],
+    ["start",sources],
+    ["jobs",sources],
+    ["log",sources],
+    ["cancel",sources],
   ]);
   const allowed=options.get(toolName);
   if(!allowed) throw Error("Unknown tool: "+toolName);
@@ -384,6 +558,29 @@ function parseCliFlags(toolName, args) {
   return flags;
 }
 
+function readOptionalStdin(timeoutMs) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.off("data", onData);
+      process.stdin.off("end", finish);
+      process.stdin.off("error", finish);
+      process.stdin.pause();
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    };
+    const onData = (chunk) => chunks.push(chunk);
+    const timer = setTimeout(finish, timeoutMs);
+    process.stdin.on("data", onData);
+    process.stdin.on("end", finish);
+    process.stdin.on("error", finish);
+    process.stdin.resume();
+  });
+}
+
 async function runCliMode(cliArgs) {
   const toolName = TOOLS.some(t=>t.name===cliArgs[0]) ? cliArgs[0].slice("codex_".length) : cliArgs[0];
   if (!toolName || toolName === "--help" || toolName === "-h") {
@@ -391,8 +588,8 @@ async function runCliMode(cliArgs) {
     process.stdout.write(
       [
         "Usage: codex-bridge <status [--brief|--json]|doctor [--offline] [--json]|models [--model ID] [--json]>",
-        "       codex-bridge <run [--dry-run]|reply|generate-image|review [--dry-run]> [--args '<json>' | --args-file <path> | stdin JSON]",
-        "Also accepts full MCP tool names: codex_status, codex_run, codex_reply, codex_generate_image, codex_review.",
+        "       codex-bridge <run [--dry-run]|reply|generate-image|review [--dry-run]|start|jobs|log|cancel> [--args '<json>' | --args-file <path> | stdin JSON]",
+        "Also accepts full MCP tool names: codex_status, codex_run, codex_reply, codex_generate_image, codex_review, codex_start, codex_jobs, codex_log, codex_cancel.",
       ].join("\n") + "\n"
     );
     return void (process.exitCode = 0);
@@ -422,6 +619,8 @@ async function runCliMode(cliArgs) {
   } else if (flags.has("--args-file")) {
     rawJson = readFileSync(flags.get("--args-file"), "utf8");
     if(!rawJson.trim()) throw Error("Expected JSON in --args-file");
+  } else if (toolName === "jobs" && !process.stdin.isTTY) {
+    rawJson = await readOptionalStdin(200);
   } else if (toolName!=="status" && !process.stdin.isTTY) {
     const chunks = [];
     for await (const chunk of process.stdin) {

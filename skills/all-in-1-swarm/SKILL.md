@@ -17,6 +17,8 @@ description: >-
 
 Use native Swarm coordination for ordinary work. Inventory available tools once, then assign independent tasks with explicit acceptance checks. Report unavailable workers and remaining uncertainty. The coordinator owns integration, tests and the final answer.
 
+**Non-blocking coordinator rule:** Never invoke blocking `codex_run`, `codex_reply`, `codex_generate_image`, `codex_review`, `coding_agent_run`, `coding_agent_reply`, or `coding_agent_review` directly in the main coordinator turn. Always dispatch external model work either through isolated `/swarm` workers (or background subagents) or via the non-blocking async job tools (`codex_start`/`codex_jobs`/`codex_log`/`codex_cancel` and `coding_agent_start`/`coding_agent_jobs`/`coding_agent_log`/`coding_agent_cancel`) so follow-up user messages are handled promptly and never queued behind long-running subprocesses.
+
 1. Follow [capabilities](references/capability-policy.md) for preflight and session permissions.
 2. Choose workers under [routing policy](references/routing-policy.md). Use [worker protocol](references/worker-protocol.md) for every handoff.
 3. For ordinary repository edits use [branch and review workflow](references/routing-and-briefs.md). For scored discovery use [Evolve](../all-in-1-swarm-evolve/SKILL.md). For bounded refinement use [Optimize](../all-in-1-swarm-optimize/SKILL.md).

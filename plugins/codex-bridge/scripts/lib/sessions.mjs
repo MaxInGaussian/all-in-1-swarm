@@ -47,7 +47,7 @@ function fingerprint(input) {
   return hash.digest("hex");
 }
 
-export async function inSession(input, reply, invoke) {
+export function prepareSession(input, reply) {
   const idKey = "thread_id";
   const key = "sandbox";
   const ranks = ["read-only","workspace-write","danger-full-access"];
@@ -78,7 +78,13 @@ export async function inSession(input, reply, invoke) {
   const identity=input.dry_run ? null : fingerprint(input);
   if(reply && !identity) throw Error("SESSION_IDENTITY_UNAVAILABLE: Start a new run with a verifiable account.");
   if(reply && identity!==saved.fingerprint) throw Error("SESSION_MISMATCH defaults");
-  const result = await invoke(input);
+  return { id, identity };
+}
+
+export function commitSession(input, reply, { id, identity }, result) {
+  const idKey = "thread_id";
+  const key = "sandbox";
+  const ranks = ["read-only","workspace-write","danger-full-access"];
   if (result.isError || input.ephemeral || input.dry_run) return result;
   const payload = JSON.parse(result.text);
   const session = payload[idKey] || id;
@@ -104,4 +110,10 @@ export async function inSession(input, reply, invoke) {
     }
   }
   return result;
+}
+
+export async function inSession(input, reply, invoke) {
+  const prepared = prepareSession(input, reply);
+  const result = await invoke(input);
+  return commitSession(input, reply, prepared, result);
 }

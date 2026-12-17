@@ -51,7 +51,7 @@ export async function checkGrokOAuthStatus(grokBin) {
     ...(!loggedIn ? { instructions } : {}) };
 }
 
-export async function runGrok({ cfg, cwd, prompt, model, effort, mode, timeoutSec, sessionId, allowWebSearch = false }) {
+export async function runGrok({ cfg, cwd, prompt, model, effort, mode, timeoutSec, sessionId, allowWebSearch = false, hooks = {} }) {
   const args = ["-p", prompt, "--output-format", "json", "--cwd", cwd];
   if (model) args.push("-m", model);
   if (effort) args.push("--reasoning-effort", effort);
@@ -63,14 +63,23 @@ export async function runGrok({ cfg, cwd, prompt, model, effort, mode, timeoutSe
     else args.push("--always-approve");
     if (!allowWebSearch) args.push("--disable-web-search");
   }
-  const proc = await runProcess(resolveGrokBin(), args, { cwd, env: buildGrokEnv(), timeoutSec });
+  const proc = await runProcess(resolveGrokBin(), args, {
+    cwd,
+    env: buildGrokEnv(),
+    timeoutSec,
+    onSpawn: hooks.onSpawn,
+    onStdout: hooks.onStdout,
+    onStderr: hooks.onStderr,
+    signal: hooks.signal,
+  });
   const parsed = parseClaudeJsonOutput(proc.stdout);
-  const ok = !proc.timedOut && proc.exitCode === 0 && parsed && parsed.type !== "error" && typeof parsed.text === "string" && parsed.text.trim().length > 0;
+  const ok = !proc.cancelled && !proc.timedOut && proc.exitCode === 0 && parsed && parsed.type !== "error" && typeof parsed.text === "string" && parsed.text.trim().length > 0;
   const payload = {
     ok: Boolean(ok), provider: cfg.provider, auth_mode: "oauth", model: model || "(grok-cli-default)",
     effort: effort || null, base_url: null, cwd, session_id: parsed?.sessionId || sessionId || null,
     request_id: parsed?.requestId || null, stop_reason: parsed?.stopReason || null,
     exit_code: proc.exitCode, timed_out: proc.timedOut,
+    ...(proc.cancelled ? { cancelled: true } : {}),
     final_message: truncateText(typeof parsed?.text === "string" ? parsed.text.trim() : ""),
   };
   if (!ok) {

@@ -133,7 +133,69 @@ export async function probeImageInfo(filePath) {
   return info;
 }
 
-export async function handleCodexRun(input) {
+export async function preflightCodexAction(action, input) {
+  const cwd = validateCwd(input.cwd);
+  if (action === "run") {
+    if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
+      throw new Error("`prompt` is required.");
+    }
+    const sandbox = input.sandbox === undefined ? "read-only" : input.sandbox;
+    if (!["workspace-write", "read-only", "danger-full-access"].includes(sandbox)) {
+      throw new Error("INVALID_SANDBOX");
+    }
+    resolveImageInputs(input.images, cwd);
+    await appendCommonModelArgs(["-a", "never", "exec"], input);
+    return;
+  }
+  if (action === "reply") {
+    if (!input.thread_id || typeof input.thread_id !== "string" || !input.thread_id.trim()) {
+      throw new Error("`thread_id` is required.");
+    }
+    if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
+      throw new Error("`prompt` is required.");
+    }
+    resolveImageInputs(input.images, cwd);
+    await appendCommonModelArgs(["-a", "never", "exec"], input);
+    return;
+  }
+  if (action === "generate_image") {
+    if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
+      throw new Error("`prompt` is required.");
+    }
+    if (!input.output_path || typeof input.output_path !== "string" || !input.output_path.trim()) {
+      throw new Error("`output_path` is required.");
+    }
+    const resolvedOutput = isAbsolute(input.output_path.trim())
+      ? input.output_path.trim()
+      : resolve(cwd, input.output_path.trim());
+    const overwrite = input.overwrite !== false;
+    if (!overwrite && existsSync(resolvedOutput)) {
+      throw new Error(`Destination file already exists and overwrite=false: ${resolvedOutput}`);
+    }
+    resolveImageInputs(input.reference_images, cwd);
+    await appendCommonModelArgs(["-a", "never", "exec"], {
+      ...input,
+      reasoning_effort: input.reasoning_effort ?? "low",
+    });
+    return;
+  }
+  if (action === "review") {
+    if (input.output_schema !== undefined) throw Error("REVIEW_SCHEMA_UNSUPPORTED");
+    const target = input.target === undefined ? "uncommitted" : input.target;
+    if (
+      !["uncommitted", "base", "commit"].includes(target) ||
+      (target === "base" && !/^[\w][\w./-]*$/.test(input.base_branch ?? "")) ||
+      (target === "commit" && !/^[a-f0-9]{7,64}$/i.test(input.commit_sha ?? ""))
+    ) {
+      throw new Error("INVALID_TARGET");
+    }
+    await appendCommonModelArgs(["-a", "never", "exec"], input);
+    return;
+  }
+  throw new Error("INVALID_ACTION");
+}
+
+export async function handleCodexRun(input, hooks = {}) {
   const cwd = validateCwd(input.cwd);
   if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
     throw new Error("`prompt` is required.");
@@ -143,7 +205,7 @@ export async function handleCodexRun(input) {
   if (!["workspace-write", "read-only", "danger-full-access"].includes(sandbox)) throw new Error("INVALID_SANDBOX");
   const skipGitRepoCheck = input.skip_git_repo_check !== false;
   const ephemeral = input.ephemeral === true;
-  const timeoutSec = clampTimeoutSec(input.timeout_seconds);
+  const timeoutSec = hooks.timeoutSecOverride !== undefined ? hooks.timeoutSecOverride : clampTimeoutSec(input.timeout_seconds);
   const resolvedImages = resolveImageInputs(input.images, cwd);
 
   const tmpDir = mkdtempSync(join(tmpdir(), "codex-mcp-"));
@@ -173,15 +235,26 @@ export async function handleCodexRun(input) {
       cwd,
       stdinText: input.prompt,
       timeoutSec,
+      onSpawn: hooks.onSpawn,
+      onStdout: hooks.onStdout,
+      onStderr: hooks.onStderr,
+      signal: hooks.signal,
     });
     const parsed = parseCodexJsonl(proc.stdout);
-    return formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
+    const res = formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
+    if (proc.cancelled) {
+      const payload = JSON.parse(res.text);
+      payload.ok = false;
+      payload.cancelled = true;
+      return { isError: true, text: JSON.stringify(payload, null, 2) };
+    }
+    return res;
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-export async function handleCodexReply(input) {
+export async function handleCodexReply(input, hooks = {}) {
   if(input.dry_run) throw Error("UNSUPPORTED_DRY_RUN");
   const cwd = validateCwd(input.cwd);
   if (!input.thread_id || typeof input.thread_id !== "string" || !input.thread_id.trim()) {
@@ -192,7 +265,7 @@ export async function handleCodexReply(input) {
   }
 
   const skipGitRepoCheck = input.skip_git_repo_check !== false;
-  const timeoutSec = clampTimeoutSec(input.timeout_seconds);
+  const timeoutSec = hooks.timeoutSecOverride !== undefined ? hooks.timeoutSecOverride : clampTimeoutSec(input.timeout_seconds);
   const resolvedImages = resolveImageInputs(input.images, cwd);
 
   const tmpDir = mkdtempSync(join(tmpdir(), "codex-mcp-"));
@@ -217,16 +290,27 @@ export async function handleCodexReply(input) {
       cwd,
       stdinText: input.prompt,
       timeoutSec,
+      onSpawn: hooks.onSpawn,
+      onStdout: hooks.onStdout,
+      onStderr: hooks.onStderr,
+      signal: hooks.signal,
     });
     const parsed = parseCodexJsonl(proc.stdout);
     if (!parsed.threadId) parsed.threadId = input.thread_id.trim();
-    return formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
+    const res = formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
+    if (proc.cancelled) {
+      const payload = JSON.parse(res.text);
+      payload.ok = false;
+      payload.cancelled = true;
+      return { isError: true, text: JSON.stringify(payload, null, 2) };
+    }
+    return res;
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-export async function handleCodexGenerateImage(input) {
+export async function handleCodexGenerateImage(input, hooks = {}) {
   if(input.dry_run) throw Error("UNSUPPORTED_DRY_RUN");
   const cwd = validateCwd(input.cwd);
   if (!input.prompt || typeof input.prompt !== "string" || !input.prompt.trim()) {
@@ -253,7 +337,7 @@ export async function handleCodexGenerateImage(input) {
   const size =
     typeof input.size === "string" && input.size.trim() ? input.size.trim() : "auto";
   const transparent = input.transparent === true;
-  const timeoutSec = clampTimeoutSec(input.timeout_seconds);
+  const timeoutSec = hooks.timeoutSecOverride !== undefined ? hooks.timeoutSecOverride : clampTimeoutSec(input.timeout_seconds);
   const reasoningEffort = input.reasoning_effort ?? "low";
   const instructionLines = [
     "Generate or edit an image using ONLY your built-in `image_gen` tool (ChatGPT OAuth mode; NEVER fall back to scripts/image_gen.py or ask for OPENAI_API_KEY).",
@@ -294,13 +378,17 @@ export async function handleCodexGenerateImage(input) {
       cwd,
       stdinText: instructionLines.join("\n"),
       timeoutSec,
+      onSpawn: hooks.onSpawn,
+      onStdout: hooks.onStdout,
+      onStderr: hooks.onStderr,
+      signal: hooks.signal,
     });
     const parsed = parseCodexJsonl(proc.stdout);
     const base = formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
     const payload = JSON.parse(base.text);
     const imgInfo = await probeImageInfo(resolvedOutput);
 
-    const ok = Boolean(payload.ok && imgInfo.exists && (imgInfo.file_size_bytes || 0) > 0);
+    const ok = Boolean(!proc.cancelled && payload.ok && imgInfo.exists && (imgInfo.file_size_bytes || 0) > 0);
     const enriched = {
       ok,
       output_path: resolvedOutput,
@@ -309,6 +397,7 @@ export async function handleCodexGenerateImage(input) {
       thread_id: payload.thread_id,
       exit_code: payload.exit_code,
       timed_out: payload.timed_out,
+      ...(proc.cancelled ? { cancelled: true } : {}),
       final_message: payload.final_message,
       usage: payload.usage,
     };
@@ -334,14 +423,14 @@ export async function handleCodexGenerateImage(input) {
   }
 }
 
-export async function handleCodexReview(input) {
+export async function handleCodexReview(input, hooks = {}) {
   if(input.output_schema!==undefined) throw Error("REVIEW_SCHEMA_UNSUPPORTED");
   const cwd = validateCwd(input.cwd);
   const target = input.target === undefined ? "uncommitted" : input.target;
   if (!["uncommitted","base","commit"].includes(target) ||
       (target === "base" && !/^[\w][\w./-]*$/.test(input.base_branch ?? "")) ||
       (target === "commit" && !/^[a-f0-9]{7,64}$/i.test(input.commit_sha ?? ""))) throw new Error("INVALID_TARGET");
-  const timeoutSec = clampTimeoutSec(input.timeout_seconds);
+  const timeoutSec = hooks.timeoutSecOverride !== undefined ? hooks.timeoutSecOverride : clampTimeoutSec(input.timeout_seconds);
   const customPrompt =
     typeof input.prompt === "string" && input.prompt.trim()
       ? input.prompt.trim()
@@ -394,9 +483,20 @@ export async function handleCodexReview(input) {
         cwd,
         stdinText: reviewPrompt,
         timeoutSec,
+        onSpawn: hooks.onSpawn,
+        onStdout: hooks.onStdout,
+        onStderr: hooks.onStderr,
+        signal: hooks.signal,
       });
       const parsed = parseCodexJsonl(proc.stdout);
-      return formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
+      const res = formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
+      if (proc.cancelled) {
+        const payload = JSON.parse(res.text);
+        payload.ok = false;
+        payload.cancelled = true;
+        return { isError: true, text: JSON.stringify(payload, null, 2) };
+      }
+      return res;
     }
 
     const args = ["-a", "never", "exec", "-s", "read-only", "review", "--json", "--ephemeral", "-o", lastMsgPath];
@@ -419,9 +519,20 @@ export async function handleCodexReview(input) {
     const proc = await runProcess(resolveCodexBin(), args, {
       cwd,
       timeoutSec,
+      onSpawn: hooks.onSpawn,
+      onStdout: hooks.onStdout,
+      onStderr: hooks.onStderr,
+      signal: hooks.signal,
     });
     const parsed = parseCodexJsonl(proc.stdout);
-    return formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
+    const res = formatCodexResult({ parsed, lastMessageFile: lastMsgPath, proc, cwd });
+    if (proc.cancelled) {
+      const payload = JSON.parse(res.text);
+      payload.ok = false;
+      payload.cancelled = true;
+      return { isError: true, text: JSON.stringify(payload, null, 2) };
+    }
+    return res;
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

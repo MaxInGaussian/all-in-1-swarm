@@ -25,10 +25,11 @@ import { VALID_EFFORTS } from "./lib/config.mjs";
 import { handleBridgeStatus,validateProbeControls } from "./lib/diagnostics.mjs";
 import { handleAgentRun, handleAgentReply } from "./lib/requests.mjs";
 import { handleAgentReview } from "./lib/review.mjs";
+import { handleCodingStart, handleCodingJobs, handleCodingLog, handleCodingCancel } from "./lib/jobs.mjs";
 
 const SERVER_INFO = {
   name: "coding-bridge",
-  version: "1.6.0",
+  version: "1.7.0",
 };
 
 const TOOLS = [
@@ -64,7 +65,7 @@ const TOOLS = [
   {
     name: "coding_agent_run",
     description:
-      "Run a coding or research task using any ready built-in provider (`'claude-oauth'`, `'grok-oauth'`, `'cursor-oauth'`, `'devin-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`) or any custom `<PREFIX>_*` provider discovered from ~/.config/coding-bridge.env via `grok -p` for Grok OAuth, `cursor-agent -p` for Cursor OAuth, `devin -p` for Devin OAuth, or isolated `claude -p` for other providers. Use `session_id` for `coding_agent_reply` only when the response does not mark the session non-resumable.",
+      "Synchronously run a coding or research task using any ready built-in or custom provider, blocking until exit. Reserve for isolated /swarm workers, background subagents, or CLI calls; from the main coordinator turn prefer non-blocking `coding_agent_start` + `coding_agent_jobs`/`coding_agent_log`/`coding_agent_cancel` so follow-up user messages are never blocked. Supports `'claude-oauth'`, `'grok-oauth'`, `'cursor-oauth'`, `'devin-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`, or custom `<PREFIX>_*` providers from ~/.config/coding-bridge.env. Use `session_id` for `coding_agent_reply` only when the response does not mark the session non-resumable.",
     inputSchema: {
       type: "object",
       properties: {
@@ -122,7 +123,7 @@ const TOOLS = [
   {
     name: "coding_agent_reply",
     description:
-      "Continue an existing session returned by `coding_agent_run` on the same provider (built-in or custom) without losing context.",
+      "Synchronously continue an existing session returned by `coding_agent_run` on the same provider, blocking until exit. From the main coordinator turn prefer `coding_agent_start` with `action: 'reply'` (or delegate to an isolated /swarm worker) so user follow-ups stay responsive.",
     inputSchema: {
       type: "object",
       properties: {
@@ -172,7 +173,7 @@ const TOOLS = [
   {
     name: "coding_agent_review",
     description:
-      "Run an independent read-only code review using any ready built-in or custom provider (ideal for Swarm @verifier cross-model auditing).",
+      "Synchronously run an independent read-only code review using any ready built-in or custom provider, blocking until exit (ideal inside an isolated Swarm @verifier worker). From the main coordinator turn prefer `coding_agent_start` with `action: 'review'` or delegate to an isolated worker.",
     inputSchema: {
       type: "object",
       properties: {
@@ -222,6 +223,161 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "coding_agent_start",
+    description:
+      "Launch an asynchronous background coding-bridge job (`action`: 'run', 'reply', or 'review') on any ready built-in or custom provider and return `job_id` immediately without blocking the coordinator turn. Inspect status/results with `coding_agent_jobs`, stream progress with `coding_agent_log`, and stop with `coding_agent_cancel`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["run", "reply", "review"],
+          default: "run",
+          description: "Operation to execute in the background (default 'run').",
+        },
+        provider: {
+          type: "string",
+          description: "Target provider slug (call `coding_bridge_status` to list ready providers).",
+        },
+        prompt: {
+          type: "string",
+          description: "Task instructions, reply follow-up, or optional custom review focus.",
+        },
+        cwd: {
+          type: "string",
+          description: "Absolute path to the repository or Swarm worker working copy directory.",
+        },
+        session_id: {
+          type: "string",
+          description: "Existing `session_id` (required when `action` is 'reply').",
+        },
+        mode: {
+          type: "string",
+          enum: ["edit", "read-only", "readonly", "accept-edits"],
+          default: "readonly",
+          description: "Execution permission mode ('readonly' default; 'edit' or 'accept-edits' for coding workers).",
+        },
+        model: { type: "string", description: "Optional model override." },
+        effort: {
+          type: "string",
+          enum: ["none", "minimal", ...VALID_EFFORTS],
+          description: "Optional reasoning effort override.",
+        },
+        ephemeral: { type: "boolean", default: false },
+        allow_web_search: { type: "boolean", default: false },
+        target: {
+          type: "string",
+          enum: ["uncommitted", "base", "commit", "range"],
+          description: "Diff scope when `action` is 'review'.",
+        },
+        base_sha: { type: "string" },
+        head_sha: { type: "string" },
+        expected_diff_sha256: { type: "string" },
+        require_complete: { type: "boolean" },
+        base_branch: { type: "string" },
+        commit_sha: { type: "string" },
+        timeout_seconds: TIMEOUT_SCHEMA,
+      },
+      required: ["provider", "cwd"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "coding_agent_jobs",
+    description:
+      "Non-blocking inspection of background coding-bridge jobs started via `coding_agent_start`. Pass `job_id` to inspect a specific job (including its final `result` once finished), or omit `job_id` to list recent jobs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Optional job ID returned by `coding_agent_start` to inspect a single job.",
+        },
+        provider: {
+          type: "string",
+          description: "Optional provider filter when listing jobs.",
+        },
+        status: {
+          type: "string",
+          enum: ["all", "running", "cancelling", "completed", "failed", "cancelled", "timed_out"],
+          default: "all",
+          description: "Filter when listing jobs.",
+        },
+        include_result: {
+          type: "boolean",
+          description: "Include full finished result payload (default true when `job_id` is given, false when listing).",
+        },
+        limit: {
+          type: "number",
+          default: 50,
+          description: "Maximum jobs to return when listing (1–200).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "coding_agent_log",
+    description:
+      "Read live or final stdout, stderr, or parsed output events from a background coding-bridge job without blocking.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job ID returned by `coding_agent_start`.",
+        },
+        stream: {
+          type: "string",
+          enum: ["combined", "stdout", "stderr", "events"],
+          default: "combined",
+          description: "Log view to return (default 'combined').",
+        },
+        offset: {
+          type: "number",
+          description: "Optional byte offset (for stdout/stderr) or event index (for events) for incremental reads.",
+        },
+        tail_lines: {
+          type: "number",
+          default: 100,
+          description: "Number of trailing lines/events when `offset` is omitted (1–2000).",
+        },
+        max_chars: {
+          type: "number",
+          default: 16000,
+          description: "Maximum characters returned (256–64000).",
+        },
+      },
+      required: ["job_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "coding_agent_cancel",
+    description:
+      "Cancel a running background coding-bridge job cleanly without blocking. Safe and idempotent on already-finished jobs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job ID returned by `coding_agent_start`.",
+        },
+        force: {
+          type: "boolean",
+          default: false,
+          description: "If true, immediately force-terminate the underlying process tree instead of waiting for graceful shutdown.",
+        },
+        reason: {
+          type: "string",
+          description: "Optional reason recorded in job metadata.",
+        },
+      },
+      required: ["job_id"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function sendMessage(msg) {
@@ -249,6 +405,18 @@ async function dispatchTool(toolName, args) {
   }
   if (toolName === "coding_agent_review" || toolName === "review") {
     return handleAgentReview(args);
+  }
+  if (toolName === "coding_agent_start" || toolName === "start") {
+    return handleCodingStart(args);
+  }
+  if (toolName === "coding_agent_jobs" || toolName === "jobs") {
+    return handleCodingJobs(args);
+  }
+  if (toolName === "coding_agent_log" || toolName === "log") {
+    return handleCodingLog(args);
+  }
+  if (toolName === "coding_agent_cancel" || toolName === "cancel") {
+    return handleCodingCancel(args);
   }
   return null;
 }
@@ -357,8 +525,8 @@ async function runCliMode(cliArgs) {
     if(cliArgs.length>1) throw Error("Unsupported arguments after help");
     process.stdout.write(
       [
-        "Usage: coding-bridge <status [--brief|--json] [--stdin]|doctor [--offline]|run|reply|review> [--args '<json>' | --args-file <path> | stdin JSON]",
-        "Also accepts full MCP tool names: coding_bridge_status, coding_agent_run, coding_agent_reply, coding_agent_review.",
+        "Usage: coding-bridge <status [--brief|--json] [--stdin]|doctor [--offline]|run|reply|review|start|jobs|log|cancel> [--args '<json>' | --args-file <path> | stdin JSON]",
+        "Also accepts full MCP tool names: coding_bridge_status, coding_agent_run, coding_agent_reply, coding_agent_review, coding_agent_start, coding_agent_jobs, coding_agent_log, coding_agent_cancel.",
       ].join("\n") + "\n"
     );
     return void (process.exitCode = 0);
@@ -366,7 +534,9 @@ async function runCliMode(cliArgs) {
 
   let rawJson = "";
   const status=["coding_bridge_status","status"].includes(toolName);
-  const isOptionalArgsTool=status || toolName==="doctor";
+  const jobs=["coding_agent_jobs","jobs"].includes(toolName);
+  const isOptionalArgsTool=status || jobs || toolName==="doctor";
+  const isProbeControlTool=status || toolName==="doctor";
   const sources=["--args","--args-file","--stdin"];
   const allowed=new Set(toolName==="doctor" ? ["--offline","--json"] :
     status ? [...sources,"--offline","--brief","--json"] : sources);
@@ -402,7 +572,7 @@ async function runCliMode(cliArgs) {
 
   if(flags.has("--stdin") && !rawJson.trim()) throw Error("Expected JSON on stdin");
   // A quiet pipe never authorizes probes, even if its writer is late.
-  let parsedArgs = isOptionalArgsTool ? {verify_new:false} : {};
+  let parsedArgs = isProbeControlTool ? {verify_new:false} : {};
   if (rawJson.trim()) {
     try {
       parsedArgs = JSON.parse(rawJson);
@@ -415,7 +585,7 @@ async function runCliMode(cliArgs) {
     }
   }
 
-  if(isOptionalArgsTool) {
+  if(isProbeControlTool) {
     validateProbeControls(parsedArgs);
     parsedArgs.verify_new ??= false;
   }

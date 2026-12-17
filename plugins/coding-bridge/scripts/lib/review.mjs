@@ -58,7 +58,7 @@ export async function collectReviewDiff(cwd, target, input, label = "Grok") {
   return {prefix,coverage,partitions};
 }
 
-export async function handleAgentReview(input) {
+export async function handleAgentReview(input, hooks = {}) {
   const target = input.target ?? "uncommitted";
   if (!["range","uncommitted","base","commit"].includes(target) ||
     (target === "base" && !input.base_branch) || (target === "commit" && !input.commit_sha)) throw new Error("INVALID_TARGET");
@@ -68,8 +68,9 @@ export async function handleAgentReview(input) {
   const reviews=[];
   const progress={...coverage,complete:false,files_prepared:coverage.files_examined,
     bytes_prepared:coverage.bytes_examined,files_examined:0,bytes_examined:0};
-  function incomplete(reason,part) {
-    return {isError:true,text:JSON.stringify({...progress,ok:false,error:"INCOMPLETE_REVIEW",reason,
+  function incomplete(reason,part,cancelled = false) {
+    return {isError:true,text:JSON.stringify({...progress,ok:false,error:cancelled ? "CANCELLED" : "INCOMPLETE_REVIEW",reason,
+      ...(cancelled ? {cancelled:true} : {}),
       failed_part:part,reviews,recovery:"Review the same digest locally and record file and hunk coverage."})};
   }
   if(!parts.length || parts.length>16) return incomplete("Evidence exceeds the automated review limits.");
@@ -78,14 +79,19 @@ export async function handleAgentReview(input) {
     progress.bytes_prepared=coverage.bytes_expected;
   }
   for(const [index,part] of parts.entries()) {
+    if (hooks.signal?.aborted) return incomplete("Review cancelled", index + 1, true);
+    if (typeof hooks.onProgress === "function") {
+      try { hooks.onProgress(`[review] starting part ${index + 1}/${parts.length}\n`); } catch {}
+    }
     const prompt=["Review only this Git evidence in read-only mode. Report severity, file and line.",
       "Part "+(index+1)+" of "+parts.length,input.prompt ?? "",part].join("\n");
     let payload;
     try {
-      const result=await handleAgentRun({...input,mode:"readonly",prompt,allow_web_search:false});
+      const result=await handleAgentRun({...input,mode:"readonly",prompt,allow_web_search:false}, undefined, hooks);
       payload=JSON.parse(result.text);
+      if (payload.cancelled || hooks.signal?.aborted) return incomplete("Review cancelled", index + 1, true);
       if(result.isError || !payload.ok) return incomplete(payload.error || "Reviewer failed",index+1);
-    } catch(error) { return incomplete(error.message,index+1); }
+    } catch(error) { return incomplete(error.message,index+1, Boolean(hooks.signal?.aborted)); }
     const files=split ? [...part.matchAll(/^diff --git /gm)].length : coverage.files_examined;
     progress.files_examined+=files;
     progress.bytes_examined+=Buffer.byteLength(part);

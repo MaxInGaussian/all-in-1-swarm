@@ -61,25 +61,61 @@ export function quoteWindowsCmdArg(arg) {
   return `"${escaped}"`;
 }
 
-export function terminateChildProcess(child, force = false) {
-  if (process.platform === "win32" && child.pid) {
+export function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+export function terminatePid(pid, force = false) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
     try {
       const killer = spawn(
         "taskkill",
-        ["/PID", String(child.pid), "/T", ...(force ? ["/F"] : [])],
+        ["/PID", String(pid), "/T", ...(force ? ["/F"] : [])],
         { stdio: "ignore", windowsHide: true }
       );
       killer.unref();
     } catch {}
     return;
   }
+  const sig = force ? "SIGKILL" : "SIGTERM";
   try {
-    if (child.pid) process.kill(-child.pid, force ? "SIGKILL" : "SIGTERM");
-  } catch {}
+    process.kill(-pid, sig);
+  } catch {
+    try {
+      process.kill(pid, sig);
+    } catch {}
+  }
 }
 
-export function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
+export function terminateChildProcess(child, force = false) {
+  if (child?.pid) terminatePid(child.pid, force);
+}
+
+export function runProcess(
+  bin,
+  args,
+  { cwd, stdinText, timeoutSec, onSpawn, onStdout, onStderr, signal, cancelGraceMs = 5000 } = {}
+) {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({
+        exitCode: -1,
+        signal: null,
+        stdout: "",
+        stderr: "Cancelled before start",
+        timedOut: false,
+        cancelled: true,
+      });
+      return;
+    }
+
     const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
     let spawnBin = bin;
     let spawnArgs = args;
@@ -103,17 +139,25 @@ export function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
           stdout: "",
           stderr: `Process spawn error: ${err.message}`,
           timedOut: false,
+          cancelled: false,
         });
         return;
       }
     }
 
     const child = spawn(spawnBin, spawnArgs, spawnOpts);
+    if (typeof onSpawn === "function" && child.pid) {
+      try {
+        onSpawn(child);
+      } catch {}
+    }
 
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let cancelled = false;
     let killTimer;
+    let cancelKillTimer;
 
     const timer =
       typeof timeoutSec === "number" && timeoutSec > 0
@@ -128,38 +172,69 @@ export function runProcess(bin, args, { cwd, stdinText, timeoutSec }) {
           }, timeoutSec * 1000)
         : null;
 
+    const onAbort = () => {
+      if (cancelled) return;
+      cancelled = true;
+      const force = Boolean(signal?.reason && typeof signal.reason === "object" && signal.reason.force);
+      terminateChildProcess(child, force);
+      if (!force) {
+        cancelKillTimer = setTimeout(() => {
+          if (process.platform !== "win32" || child.exitCode === null && child.signalCode === null) {
+            terminateChildProcess(child, true);
+          }
+        }, cancelGraceMs).unref();
+      }
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    }
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      clearTimeout(cancelKillTimer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+
     child.stdin.on("error", () => {});
     child.stdout.setEncoding("utf8").on("data", chunk => {
+      if (typeof onStdout === "function") {
+        try { onStdout(chunk); } catch {}
+      }
       if (stdout.length + chunk.length > 8_388_608) {
         stderr = "OUTPUT_LIMIT";
         terminateChildProcess(child, true);
       } else stdout += chunk;
     });
     child.stderr.setEncoding("utf8").on("data", chunk => {
+      if (typeof onStderr === "function") {
+        try { onStderr(chunk); } catch {}
+      }
       stderr = (stderr + chunk).slice(-65536);
     });
 
     child.on("error", (err) => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
+      cleanup();
       resolve({
         exitCode: -1,
         stdout,
         stderr: `${stderr}\nProcess spawn error: ${err.message}`.trim(),
         timedOut,
+        cancelled,
       });
     });
 
-    child.on("close", (code, signal) => {
-      if (timedOut && process.platform !== "win32") terminateChildProcess(child,true);
-      clearTimeout(timer);
-      clearTimeout(killTimer);
+    child.on("close", (code, closeSignal) => {
+      if ((timedOut || cancelled) && process.platform !== "win32") terminateChildProcess(child, true);
+      cleanup();
       resolve({
-        exitCode: code ?? (signal ? -1 : 0),
-        signal: signal || null,
+        exitCode: code ?? (closeSignal ? -1 : 0),
+        signal: closeSignal || null,
         stdout,
         stderr,
         timedOut,
+        cancelled,
       });
     });
 

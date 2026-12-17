@@ -33,9 +33,13 @@ The bridge runs `devin -p --prompt-file <0600 tmpfile> --permission-mode <MODE> 
 
 ## Tools Provided
 - `coding_bridge_status` — Auto-discover built-in and custom providers, inspect Claude/Grok/Cursor/Devin OAuth status and Cursor/Devin `available_models`, run first-time Anthropic `/v1/messages` handshake verification (cached by config fingerprint), and inspect `default_model` / `default_effort`
-- `coding_agent_run` — Run a task on a provider with current verified readiness (returns `session_id`)
-- `coding_agent_reply` — Resume an existing `session_id` with the same verified identity
-- `coding_agent_review` — Strict read-only cross-model code review for Swarm `@verifier`
+- `coding_agent_start` — Launch an asynchronous background job (`action`: `run`, `reply`, `review`) on any ready provider and return `job_id` immediately without blocking the coordinator turn
+- `coding_agent_jobs` — Non-blocking status & result inspection for a specific `job_id` or list of recent jobs
+- `coding_agent_log` — Non-blocking live stdout, stderr, or parsed output log reader for a `job_id`
+- `coding_agent_cancel` — Non-blocking graceful or forced cancellation of a running `job_id` (idempotent on finished jobs)
+- `coding_agent_run` — Synchronously run a task on a provider with current verified readiness (use inside isolated `/swarm` workers/subagents; returns `session_id`)
+- `coding_agent_reply` — Synchronously resume an existing `session_id` with the same verified identity
+- `coding_agent_review` — Synchronously run strict read-only cross-model code review for Swarm `@verifier`
 
 
 ## Readiness and review coverage

@@ -30,8 +30,9 @@ jobs:
 
       - name: Check bridge syntax
         run: |
-          node --check plugins/codex-bridge/scripts/codex-mcp-server.mjs
-          node --check plugins/coding-bridge/scripts/coding-mcp-server.mjs
+          while IFS= read -r -d '' file; do
+            node --check "$file"
+          done < <(find plugins/codex-bridge/scripts plugins/coding-bridge/scripts -type f -name '*.mjs' -print0)
           for f in feishu-bridge/bin/*.mjs feishu-bridge/lib/*.mjs feishu-bridge/test/*.test.mjs; do
             node --check "$f"
           done
@@ -65,8 +66,8 @@ jobs:
           import { createInterface } from "node:readline";
 
           const bridges = [
-            ["codex-bridge", "codex-mcp-server.mjs", ["codex_status", "codex_run", "codex_generate_image"]],
-            ["coding-bridge", "coding-mcp-server.mjs", ["coding_bridge_status", "coding_agent_run", "coding_agent_review"]],
+            ["codex-bridge", "codex-mcp-server.mjs", ["codex_status", "codex_run", "codex_generate_image", "codex_start", "codex_jobs", "codex_log", "codex_cancel"]],
+            ["coding-bridge", "coding-mcp-server.mjs", ["coding_bridge_status", "coding_agent_run", "coding_agent_review", "coding_agent_start", "coding_agent_jobs", "coding_agent_log", "coding_agent_cancel"]],
           ];
 
           for (const [name, script, expectedTools] of bridges) {
@@ -118,6 +119,9 @@ jobs:
 
       - name: Test bridge timeout behavior
         run: python3 tests/test_bridge_timeouts.py
+
+      - name: Test bridge async job lifecycle
+        run: python3 tests/test_async_jobs.py
 
       - name: Smoke test CLI status
         run: |
@@ -670,8 +674,10 @@ jobs:
       - name: Check bridge syntax on Windows
         shell: pwsh
         run: |
-          node --check plugins/codex-bridge/scripts/codex-mcp-server.mjs
-          node --check plugins/coding-bridge/scripts/coding-mcp-server.mjs
+          Get-ChildItem -Path plugins/codex-bridge/scripts,plugins/coding-bridge/scripts -Recurse -Filter *.mjs | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Smoke test MCP stdio on Windows
         shell: pwsh
@@ -683,8 +689,8 @@ jobs:
           import { createInterface } from "node:readline";
 
           const bridges = [
-            ["codex-bridge", "codex-mcp-server.mjs", ["codex_status", "codex_run", "codex_generate_image"]],
-            ["coding-bridge", "coding-mcp-server.mjs", ["coding_bridge_status", "coding_agent_run", "coding_agent_review"]],
+            ["codex-bridge", "codex-mcp-server.mjs", ["codex_status", "codex_run", "codex_generate_image", "codex_start", "codex_jobs", "codex_log", "codex_cancel"]],
+            ["coding-bridge", "coding-mcp-server.mjs", ["coding_bridge_status", "coding_agent_run", "coding_agent_review", "coding_agent_start", "coding_agent_jobs", "coding_agent_log", "coding_agent_cancel"]],
           ];
 
           for (const [name, script, expectedTools] of bridges) {

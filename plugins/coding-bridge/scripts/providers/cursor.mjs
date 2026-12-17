@@ -91,7 +91,7 @@ export async function listCursorModels(cursorBin) {
   return models;
 }
 
-export async function runCursor({ cfg, cwd, prompt, model, effort, mode, timeoutSec, sessionId }) {
+export async function runCursor({ cfg, cwd, prompt, model, effort, mode, timeoutSec, sessionId, hooks = {} }) {
   const cursorBin = resolveCursorBin();
   if (!cursorBin) {
     throw new Error("Cursor Agent CLI (`cursor-agent` / `agent`) is not installed.");
@@ -112,6 +112,10 @@ export async function runCursor({ cfg, cwd, prompt, model, effort, mode, timeout
     env: buildCursorEnv(),
     stdinText: prompt,
     timeoutSec,
+    onSpawn: hooks.onSpawn,
+    onStdout: hooks.onStdout,
+    onStderr: hooks.onStderr,
+    signal: hooks.signal,
   });
 
   const parsed = parseClaudeJsonOutput(proc.stdout);
@@ -120,7 +124,7 @@ export async function runCursor({ cfg, cwd, prompt, model, effort, mode, timeout
     parsed?.type === "error" ||
     parsed?.subtype === "error";
   const hasValidResult = Boolean(parsed && typeof parsed.result === "string" && parsed.result.trim());
-  const ok = !proc.timedOut && proc.exitCode === 0 && !isCursorError && hasValidResult;
+  const ok = !proc.cancelled && !proc.timedOut && proc.exitCode === 0 && !isCursorError && hasValidResult;
 
   const payload = {
     ok,
@@ -139,7 +143,8 @@ export async function runCursor({ cfg, cwd, prompt, model, effort, mode, timeout
     session_id: parsed?.session_id || sessionId || null,
     request_id: parsed?.request_id || null,
     exit_code: proc.exitCode,
-    timed_out: proc.timedOut,
+    timed_out: proc.timed_out ?? proc.timedOut,
+    ...(proc.cancelled ? { cancelled: true } : {}),
     duration_ms: parsed?.duration_ms ?? null,
     duration_api_ms: parsed?.duration_api_ms ?? null,
     final_message: truncateText(hasValidResult ? parsed.result.trim() : ""),
