@@ -276,6 +276,71 @@ test("Rolecast commands reach the swarm once and preserve task punctuation", () 
     assert.equal(parsed.type, "evolve", raw);
     assert.equal(parsed.mode, raw.includes("optimize") ? "optimize" : "evolve");
   }
+
+  // Evolve & Optimize Rolecast management / empty-goal inspection -> explicitSwarm message (no run ID reserved)
+  for (const mode of ["evolve", "optimize"]) {
+    for (const raw of [
+      `/all-in-1-swarm:${mode}:allocate-rolecast 2 Codex + Claude`,
+      `／all-in-1-swarm：${mode}：allocate-rolecast 2 Codex + Claude`,
+      `/all-in-1-swarm-${mode}:allocate-rolecast Codex + Claude`,
+      `/all-in-1-swarm:${mode} allocate-rolecast 2 Codex + Claude`,
+      `/all-in-1-swarm:${mode}:deallocate-rolecast 2`,
+      `/all-in-1-swarm:${mode} deallocate-rolecast fast_opt`,
+      `/all-in-1-swarm:${mode}:rolecasts`,
+      `/all-in-1-swarm:${mode} rolecasts`,
+      `/all-in-1-swarm:${mode}:2`,
+      `/all-in-1-swarm:${mode}:rolecast2`,
+      `/all-in-1-swarm:${mode}:rolecast-fast_opt`,
+      `/all-in-1-swarm:${mode} --rolecast 2`,
+      `/${mode}:rolecasts`,
+      `/${mode}:2`,
+    ]) {
+      const parsed = parseCommand(raw);
+      assert.equal(parsed.type, "message", raw);
+      assert.equal(parsed.explicitSwarm, true, raw);
+      assert.equal(buildFreshSessionPrompt(raw), parsed.text, raw);
+    }
+
+    // Evolve & Optimize Rolecast execution with goal -> typed `evolve` start carrying `rolecast`
+    for (const [raw, expectedRef, expectedGoal] of [
+      [`/all-in-1-swarm:${mode}:2 Improve parser throughput`, "2", "Improve parser throughput"],
+      [`／all-in-1-swarm：${mode}：2 提升吞吐：v2`, "2", "提升吞吐：v2"],
+      [`/all-in-1-swarm-${mode}:rolecast-fast_opt Tighten p95`, "fast_opt", "Tighten p95"],
+      [`/${mode}:rolecast3 Speed up index`, "3", "Speed up index"],
+      [`/all-in-1-swarm:${mode} --rolecast 2 Improve parser throughput`, "2", "Improve parser throughput"],
+      [`/all-in-1-swarm:${mode} —rolecast=fast_opt Tighten p95`, "fast_opt", "Tighten p95"],
+      [`/all-in-1-swarm:${mode} rolecast2 Improve parser throughput`, "2", "Improve parser throughput"],
+    ]) {
+      const parsed = parseCommand(raw);
+      assert.equal(parsed.type, "evolve", raw);
+      assert.equal(parsed.mode, mode, raw);
+      assert.equal(parsed.subcommand, "start", raw);
+      assert.equal(parsed.rolecast, expectedRef, raw);
+      assert.equal(parsed.args, expectedGoal, raw);
+      assert.equal(parsed.error, "", raw);
+    }
+
+    // Combined --run + --rolecast in either order
+    const both = parseCommand(`/all-in-1-swarm:${mode} --run run-9 --rolecast fast_opt Cut latency`);
+    assert.equal(both.type, "evolve");
+    assert.equal(both.runId, "run-9");
+    assert.equal(both.rolecast, "fast_opt");
+    assert.equal(both.args, "Cut latency");
+
+    // Validation failures for invalid/duplicate/misplaced --rolecast
+    assert.match(parseCommand(`/all-in-1-swarm:${mode} --rolecast 0 Cut latency`).error, /Invalid Rolecast/i);
+    assert.match(parseCommand(`/all-in-1-swarm:${mode} --rolecast --run r1 Cut latency`).error, /Missing Rolecast/i);
+    assert.match(parseCommand(`/all-in-1-swarm:${mode}:2 --rolecast 3 Cut latency`).error, /Duplicate/i);
+    assert.match(parseCommand(`/all-in-1-swarm:${mode} status --rolecast 2`).error, /only supported/i);
+    assert.equal(parseCommand(`/all-in-1-swarm:${mode}:1000 foo`).explicitSwarm, false);
+    assert.equal(parseCommand(`/all-in-1-swarm:${mode}:bogus foo`).explicitSwarm, false);
+    // Natural goal starting with a number remains plain start with no rolecast
+    const numericGoal = parseCommand(`/all-in-1-swarm:${mode} 2 stages of caching`);
+    assert.equal(numericGoal.type, "evolve");
+    assert.equal(numericGoal.subcommand, "start");
+    assert.equal(numericGoal.rolecast, undefined);
+    assert.equal(numericGoal.args, "2 stages of caching");
+  }
 });
 
 test("evolution slash commands parse typed sub-intents, mobile IME forms, and safe run IDs", () => {

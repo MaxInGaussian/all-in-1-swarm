@@ -30,10 +30,27 @@ const COMMAND_ALIASES = new Map([
   ["帮助", "help"],
 ]);
 
-const SWARM_COMMAND = /^[/／](?:all-in-1-swarm(?:[-:：]\s*(?:evolve|optimize)|[:：]\s*(?:(?:de)?allocate-rolecast|rolecasts?|(?:rolecast-?)?[1-9]\d{0,2}|rolecast-[a-z][a-z0-9_-]{1,39}))?|swarm|evolve|optimize)(?:\s|$)/i;
+const ROLECAST_SLOT_RE = /^[1-9]\d{0,2}$/;
+const ROLECAST_ALIAS_RE = /^[a-z][a-z0-9_-]{1,39}$/;
+const ROLECAST_TOKEN = `(?:(?:de)?allocate-rolecast|rolecasts?|(?:rolecast-?)?[1-9]\\d{0,2}|rolecast-[a-z][a-z0-9_-]{1,39})`;
+const ROLECAST_SPACE_TOKEN = `(?:(?:de)?allocate-rolecast|rolecasts?|rolecast-?[1-9]\\d{0,2}|rolecast-[a-z][a-z0-9_-]{1,39}|(?:--|[\\u2014\\u2013])rolecast(?:=|\\s|$))`;
+const SWARM_COMMAND = new RegExp(
+  `^[/／](?:all-in-1-swarm(?:[-:：]\\s*(?:evolve|optimize)(?:[:：]\\s*${ROLECAST_TOKEN}|\\s+${ROLECAST_SPACE_TOKEN})?|[:：]\\s*${ROLECAST_TOKEN})?|swarm|(?:evolve|optimize)(?:[:：]\\s*${ROLECAST_TOKEN}|\\s+${ROLECAST_SPACE_TOKEN})?)(?:\\s|$)`,
+  "i"
+);
+const EVOLVE_COLON_ROLECAST = /^\/(?:all-in-1-swarm[-:]\s*)?(evolve|optimize):\s*(\S+)(?:\s+([\s\S]*))?$/i;
 const EVOLVE_COMMAND = /^\/(?:all-in-1-swarm[-:]\s*)?(evolve|optimize)(?:\s+([\s\S]*))?$/i;
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const FORBIDDEN_IM_FLAGS = new Set(["--state-dir", "--repo", "--input"]);
+
+function parseRolecastRefToken(token, { allowBareSlot = false } = {}) {
+  if (!token) return "";
+  const hasPrefix = /^rolecast-?/.test(token);
+  const ref = hasPrefix ? token.replace(/^rolecast-?/, "") : token;
+  if (ROLECAST_SLOT_RE.test(ref) && (hasPrefix || allowBareSlot)) return ref;
+  if (token.startsWith("rolecast-") && ROLECAST_ALIAS_RE.test(ref)) return ref;
+  return "";
+}
 
 export function isSafeRunId(value) {
   if (typeof value !== "string") return false;
@@ -53,7 +70,9 @@ function normalizeMobileCommandText(rawText) {
   if (text.startsWith("\uFF0F")) {
     text = "/" + text.slice(1);
   }
-  return text.replace(/^(\/all-in-1-swarm)：/i, "$1:");
+  return text
+    .replace(/^(\/all-in-1-swarm)：/i, "$1:")
+    .replace(/^(\/(?:all-in-1-swarm[-:]\s*)?(?:evolve|optimize))：/i, "$1:");
 }
 
 function normalizeLeadingFlagToken(token) {
@@ -70,21 +89,46 @@ function normalizeLeadingFlagToken(token) {
  */
 export function parseEvolveCommand(rawText) {
   const text = normalizeMobileCommandText(rawText);
-  const match = text.match(EVOLVE_COMMAND);
-  if (!match) return null;
+  let mode = "";
+  let rest = "";
+  let rolecast = "";
+  let seenRolecast = false;
 
-  const mode = match[1].toLowerCase();
-  const rest = (match[2] || "").trim();
-  if (!rest) {
-    return {
-      type: "evolve",
-      mode,
-      subcommand: "help",
-      runId: "",
-      args: "",
-      error: "",
-      raw: text,
-    };
+  const colonMatch = text.match(EVOLVE_COLON_ROLECAST);
+  if (colonMatch) {
+    mode = colonMatch[1].toLowerCase();
+    const colonTok = colonMatch[2];
+    const afterColon = (colonMatch[3] || "").trim();
+    if (colonTok === "allocate-rolecast" || colonTok === "deallocate-rolecast") {
+      return null;
+    }
+    if ((colonTok === "rolecast" || colonTok === "rolecasts") && !afterColon) {
+      return null;
+    }
+    const ref = parseRolecastRefToken(colonTok, { allowBareSlot: true });
+    if (!ref || !afterColon) {
+      return null;
+    }
+    rolecast = ref;
+    seenRolecast = true;
+    rest = afterColon;
+  } else {
+    const match = text.match(EVOLVE_COMMAND);
+    if (!match) return null;
+
+    mode = match[1].toLowerCase();
+    rest = (match[2] || "").trim();
+    if (!rest) {
+      return {
+        type: "evolve",
+        mode,
+        subcommand: "help",
+        runId: "",
+        args: "",
+        error: "",
+        raw: text,
+      };
+    }
   }
 
   // Peek first token to disambiguate subcommands vs natural goals.
@@ -95,16 +139,30 @@ export function parseEvolveCommand(rawText) {
   let subcommand = "start";
   let tail = rest;
 
-  if (["status","log","report","why","budget"].includes(firstLower) || firstLower === "stop" || firstLower === "apply") {
-    // Only treat as subcommand when followed by EOL or a flag token (--..., —..., –...),
-    // so goals like `/all-in-1-swarm-optimize status endpoint latency` or `apply caching` route as `start`.
-    if (!afterFirst || /^(?:--|[\u2014\u2013][A-Za-z])/.test(afterFirst)) {
-      subcommand = firstLower;
+  if (!seenRolecast) {
+    if (firstSplit.token === "allocate-rolecast" || firstSplit.token === "deallocate-rolecast") {
+      return null;
+    }
+    if ((firstSplit.token === "rolecast" || firstSplit.token === "rolecasts") && !afterFirst) {
+      return null;
+    }
+    const spaceRef = parseRolecastRefToken(firstSplit.token, { allowBareSlot: false });
+    if (spaceRef) {
+      if (!afterFirst) return null;
+      rolecast = spaceRef;
+      seenRolecast = true;
+      tail = afterFirst;
+    } else if (["status","log","report","why","budget"].includes(firstLower) || firstLower === "stop" || firstLower === "apply") {
+      // Only treat as subcommand when followed by EOL or a flag token (--..., —..., –...),
+      // so goals like `/all-in-1-swarm-optimize status endpoint latency` or `apply caching` route as `start`.
+      if (!afterFirst || /^(?:--|[\u2014\u2013][A-Za-z])/.test(afterFirst)) {
+        subcommand = firstLower;
+        tail = afterFirst;
+      }
+    } else if (firstLower === "resume") {
+      subcommand = "resume";
       tail = afterFirst;
     }
-  } else if (firstLower === "resume") {
-    subcommand = "resume";
-    tail = afterFirst;
   }
 
   let runId = "";
@@ -187,6 +245,66 @@ export function parseEvolveCommand(rawText) {
           };
         }
         runId = val;
+        continue;
+      }
+
+      if (flagName === "--rolecast") {
+        if (subcommand !== "start") {
+          return {
+            type: "evolve",
+            mode,
+            subcommand,
+            runId: "",
+            args: "",
+            error: `Option \`--rolecast\` is only supported when starting a new \`/all-in-1-swarm:${mode}\` run.`,
+            raw: text,
+          };
+        }
+        if (seenRolecast) {
+          return {
+            type: "evolve",
+            mode,
+            subcommand,
+            runId: "",
+            args: "",
+            error: "Duplicate `--rolecast` option.",
+            raw: text,
+          };
+        }
+        seenRolecast = true;
+        let val = "";
+        if (inlineVal !== null) {
+          val = inlineVal.trim();
+          remainder = nextRest;
+        } else {
+          const valTok = extractFirstToken(nextRest);
+          if (!valTok.token || normalizeLeadingFlagToken(valTok.token).startsWith("--")) {
+            return {
+              type: "evolve",
+              mode,
+              subcommand,
+              runId: "",
+              args: "",
+              error: "Missing Rolecast slot or alias after `--rolecast`.",
+              raw: text,
+            };
+          }
+          val = valTok.token.trim();
+          remainder = valTok.rest;
+        }
+        const normalizedRef = parseRolecastRefToken(val, { allowBareSlot: true }) || (ROLECAST_ALIAS_RE.test(val) ? val : "");
+        if (!normalizedRef) {
+          return {
+            type: "evolve",
+            mode,
+            subcommand,
+            runId: "",
+            args: "",
+            error: `Invalid Rolecast reference \`${val}\`. Use a slot number (1-999) or alias (lowercase letters, digits, \`-\`, \`_\`).`,
+            raw: text,
+          };
+        }
+        rolecast = normalizedRef;
         continue;
       }
 
@@ -273,6 +391,9 @@ export function parseEvolveCommand(rawText) {
 
   const finalArgs = positional.join(" ").trim();
   if (subcommand === "start" && !finalArgs) {
+    if (rolecast && !runId) {
+      return null;
+    }
     return {
       type: "evolve",
       mode,
@@ -290,6 +411,7 @@ export function parseEvolveCommand(rawText) {
     subcommand,
     runId,
     args: finalArgs,
+    ...(rolecast ? { rolecast } : {}),
     ...(subcommand === "log" ? {tail:count ?? 5} : {}),
     error: "",
     raw: text,

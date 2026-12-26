@@ -210,11 +210,60 @@ test("slash grammar supports primary, space, IME, alias and inspection forms", t
       ["rolecast", { action: "list" }], ["rolecasts", { action: "list" }],
     ]) {
       const raw = prefix + suffix;
-      assert.deepEqual(parseRolecast(raw), { matched: true, action: null, slot: null, alias: null, task: "", spec: "", raw, ...expected });
+      assert.deepEqual(parseRolecast(raw), { matched: true, scope: "swarm", action: null, slot: null, alias: null, task: "", spec: "", raw, ...expected });
     }
   }
   for (const suffix of ["0", "1000", "rolecast0", "rolecast-A", "team", "evolve", "optimize", "deallocate-rolecast 1 extra", "allocate-rolecast 0 hello"]) {
     assert.equal(parseRolecast("/all-in-1-swarm:" + suffix).matched, false);
+  }
+  // Evolve and Optimize scoped Rolecast grammar (colon, legacy hyphen, short prefix, --rolecast flag, and IME)
+  for (const mode of ["evolve", "optimize"]) {
+    for (const prefix of [
+      `/all-in-1-swarm:${mode}:`, `/all-in-1-swarm-${mode}:`, `/${mode}:`,
+      `／all-in-1-swarm：${mode}：`, `／all-in-1-swarm-${mode}：`, `／${mode}：`,
+    ]) {
+      for (const [suffix, expected] of [
+        ["allocate-rolecast 2 Codex diff + Claude judge", { action: "allocate", slot: 2, spec: "Codex diff + Claude judge" }],
+        ["allocate-rolecast Codex diff + Claude judge", { action: "allocate", spec: "Codex diff + Claude judge" }],
+        ["deallocate-rolecast 2", { action: "deallocate", slot: 2 }],
+        ["deallocate-rolecast fast-opt", { action: "deallocate", alias: "fast-opt" }],
+        ["2 Improve latency", { action: "recall", slot: 2, task: "Improve latency" }],
+        ["rolecast2 Improve latency", { action: "recall", slot: 2, task: "Improve latency" }],
+        ["rolecast-fast_opt 降低延迟：p95", { action: "recall", alias: "fast_opt", task: "降低延迟：p95" }],
+        ["5", { action: "recall", slot: 5 }],
+        ["rolecast", { action: "list" }], ["rolecasts", { action: "list" }],
+      ]) {
+        const raw = prefix + suffix;
+        assert.deepEqual(parseRolecast(raw), { matched: true, scope: mode, action: null, slot: null, alias: null, task: "", spec: "", raw, ...expected });
+      }
+    }
+    for (const prefix of [`/all-in-1-swarm:${mode} `, `/all-in-1-swarm-${mode} `, `/${mode} `]) {
+      assert.deepEqual(parseRolecast(prefix + "--rolecast 3 Speed up parser"), {
+        matched: true, scope: mode, action: "recall", slot: 3, alias: null, task: "Speed up parser", spec: "", raw: prefix + "--rolecast 3 Speed up parser",
+      });
+      assert.deepEqual(parseRolecast(prefix + "--rolecast=fast-opt Speed up parser"), {
+        matched: true, scope: mode, action: "recall", slot: null, alias: "fast-opt", task: "Speed up parser", spec: "", raw: prefix + "--rolecast=fast-opt Speed up parser",
+      });
+      assert.deepEqual(parseRolecast(prefix + "—rolecast 3"), {
+        matched: true, scope: mode, action: "recall", slot: 3, alias: null, task: "", spec: "", raw: prefix + "—rolecast 3",
+      });
+      assert.deepEqual(parseRolecast(prefix + "rolecast2 Speed up"), {
+        matched: true, scope: mode, action: "recall", slot: 2, alias: null, task: "Speed up", spec: "", raw: prefix + "rolecast2 Speed up",
+      });
+      assert.deepEqual(parseRolecast(prefix + "allocate-rolecast 4 Codex + Claude"), {
+        matched: true, scope: mode, action: "allocate", slot: 4, alias: null, task: "", spec: "Codex + Claude", raw: prefix + "allocate-rolecast 4 Codex + Claude",
+      });
+      assert.deepEqual(parseRolecast(prefix + "rolecasts"), {
+        matched: true, scope: mode, action: "list", slot: null, alias: null, task: "", spec: "", raw: prefix + "rolecasts",
+      });
+      // Natural goals starting with a number, subcommand, or "rolecast <word>" must NOT hijack normal evolve/optimize runs.
+      for (const nonRolecast of ["2 stages of caching", "status --run evo-1", "rolecast tuning", "--rolecast 0 foo", "--rolecast"]) {
+        assert.equal(parseRolecast(prefix + nonRolecast).matched, false, prefix + nonRolecast);
+      }
+    }
+    for (const bad of ["0", "1000", "status", "rolecast-A"]) {
+      assert.equal(parseRolecast(`/all-in-1-swarm:${mode}:${bad}`).matched, false);
+    }
   }
   assert.equal(cli(["parse", "／all-in-1-swarm：1", "run", "--force"]).task, "run --force");
   assert.equal(cli(["deallocate"], undefined, 2).error, "INVALID_ARGUMENTS");
@@ -280,4 +329,97 @@ test("use and recent track MRU order, cap at top 3, and preserve signatures and 
   // Force-updating an occupied slot preserves last_used_at.
   const replaced = cli(["allocate", "--slot", "1", "--force"], { ...spec, name: "Team 1 v2", alias: "team1" });
   assert.equal(replaced.last_used_at, marked.last_used_at);
+});
+
+test("scoped Rolecasts support evolve/optimize/all, profile, focus_metric, and legacy rolecasts.json compatibility", t => {
+  const { cli, store, env } = fixture(t);
+  // 1. Legacy v2.0.0 rolecasts.json without explicit `scope` field loads cleanly with exact legacy signature.
+  const legacySwarm = cli(["allocate"], { ...spec, alias: "legacy_swarm" });
+  assert.equal(legacySwarm.scope, "swarm");
+  const disk = JSON.parse(fs.readFileSync(store.file, "utf8"));
+  delete disk.slots["1"].scope;
+  fs.writeFileSync(store.file, JSON.stringify(disk, null, 2));
+  const reloaded = cli(["get", "1"]);
+  assert.equal(reloaded.scope, "swarm");
+  assert.equal(reloaded.signature, legacySwarm.signature);
+
+  // 2. Allocate evolve, optimize, and cross-mode ("all") Rolecasts with profile and focus_metric.
+  const evolveSpec = {
+    name: "Evolve Core",
+    alias: "evo_core",
+    summary: "Codex rewrite + Neon pareto + Claude blind verifier",
+    profile: { slots: 2, research_mode: "on-demand", verifier_seats: 1 },
+    steps: [
+      { stage: 1, role: "structural_rewrite", task: "Architectural rewrites", mode: "edit", worker: { engine: "codex-bridge", effort: "high" } },
+      { stage: 1, role: "pareto_explore", focus_metric: "latency_p95", task: "Explore latency frontier", mode: "edit", worker: { engine: "native-swarm", display_model: "Gemini 4 Neon (High)" } },
+      { stage: 2, role: "verifier", task: "Blind vote", mode: "readonly", worker: { engine: "coding-bridge", provider: "claude-oauth" }, instructions: "Flag invariant regressions only" },
+    ],
+  };
+  const optSpec = {
+    name: "Optimize Tight",
+    alias: "opt_tight",
+    scope: "optimize",
+    summary: "Surgical diff + blind judge",
+    profile: { slots: 1, research_mode: "on-demand" },
+    steps: [
+      { stage: 1, role: "reflective_diff", task: "Focused diff", mode: "edit", worker: { engine: "codex-bridge", effort: "high" } },
+      { stage: 2, role: "verifier", task: "Blind vote", mode: "readonly", worker: { engine: "coding-bridge", provider: "claude-oauth" } },
+    ],
+  };
+  const sharedSpec = {
+    name: "Shared Duo",
+    alias: "shared_duo",
+    scope: "all",
+    summary: "Works in Swarm, Evolve, and Optimize",
+    steps: [plan, build],
+  };
+
+  const evo = cli(["allocate", "--scope", "evolve"], evolveSpec);
+  assert.equal(evo.slot, 2);
+  assert.equal(evo.scope, "evolve");
+  assert.deepEqual(evo.profile, { slots: 2, research_mode: "on-demand", verifier_seats: 1 });
+  assert.equal(evo.steps[1].focus_metric, "latency_p95");
+  // Non-JSON display shows scope-specific recall hints.
+  const humanOpt = spawnSync(process.execPath, [admin, "rolecast", "allocate", ...args(optSpec)], { env, encoding: "utf8" });
+  assert.equal(humanOpt.status, 0, humanOpt.stderr);
+  assert.ok(humanOpt.stdout.includes("/all-in-1-swarm:optimize:3 <goal>"));
+  assert.ok(humanOpt.stdout.includes("/all-in-1-swarm:optimize:rolecast3 <goal>"));
+
+  const shared = cli(["allocate"], sharedSpec);
+  assert.equal(shared.slot, 4);
+  assert.equal(shared.scope, "all");
+
+  // 3. Scoped list, recent, get, and match isolate swarm vs evolve vs optimize while including "all".
+  assert.deepEqual(cli(["list", "--scope", "swarm"]).map(r => r.slot), [1, 4]);
+  assert.deepEqual(cli(["list", "--scope", "evolve"]).map(r => r.slot), [2, 4]);
+  assert.deepEqual(cli(["list", "--scope", "optimize"]).map(r => r.slot), [3, 4]);
+  assert.deepEqual(cli(["list"]).map(r => r.slot), [1, 2, 3, 4]);
+
+  assert.equal(cli(["recent", "--scope", "evolve"]).total, 2);
+  assert.equal(cli(["recent", "--scope", "optimize"]).total, 2);
+  cli(["use", "evo_core"]);
+  assert.deepEqual(cli(["recent", "--scope", "evolve"]).recent.map(r => r.slot), [2, 4]);
+
+  assert.equal(cli(["get", "2", "--scope", "evolve"]).slot, 2);
+  assert.equal(cli(["get", "4", "--scope", "optimize"]).slot, 4);
+  assert.equal(cli(["get", "1", "--scope", "evolve"], undefined, 2).error, "ROLECAST_SCOPE_MISMATCH");
+  assert.equal(cli(["get", "2", "--scope", "optimize"], undefined, 2).error, "ROLECAST_SCOPE_MISMATCH");
+  assert.equal(cli(["allocate", "--scope", "evolve"], optSpec, 2).error, "ROLECAST_SCOPE_MISMATCH");
+
+  // 4. Scoped match checks steps + profile + scope (and also matches identical "all" templates).
+  assert.equal(cli(["match", "--scope", "evolve"], { steps: evolveSpec.steps, profile: evolveSpec.profile }).matched, true);
+  assert.equal(cli(["match", "--scope", "optimize"], { steps: evolveSpec.steps, profile: evolveSpec.profile }).matched, false);
+  assert.equal(cli(["match", "--scope", "evolve"], { steps: evolveSpec.steps, profile: { slots: 4 } }).matched, false);
+  assert.equal(cli(["match", "--scope", "evolve"], { steps: sharedSpec.steps }).rolecast.slot, 4);
+
+  // 5. Tampering with scope or profile invalidates signature fail-closed; invalid profile/scope fail closed.
+  assert.equal(cli(["allocate", "--scope", "bogus"], spec, 2).error, "INVALID_SCOPE");
+  assert.equal(cli(["allocate"], { ...evolveSpec, profile: { slots: 0 } }, 2).error, "INVALID_PROFILE");
+  assert.equal(cli(["allocate"], { ...evolveSpec, profile: { research_mode: "bogus" } }, 2).error, "INVALID_PROFILE");
+  assert.equal(cli(["allocate"], { ...evolveSpec, profile: {} }, 2).error, "INVALID_PROFILE");
+
+  const tampered = JSON.parse(fs.readFileSync(store.file, "utf8"));
+  tampered.slots["2"].scope = "optimize";
+  fs.writeFileSync(store.file, JSON.stringify(tampered, null, 2));
+  assert.throws(() => store.list(), { code: "INVALID_ROLECAST_STATE" });
 });

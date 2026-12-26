@@ -6,6 +6,7 @@ import { withLock } from "./store.mjs";
 
 const SLOT = /^[1-9]\d{0,2}$/;
 const ALIAS = /^[a-z][a-z0-9_-]{1,39}$/;
+const SCOPES = ["swarm", "evolve", "optimize", "all"];
 const SECRET_FIELD = /(?:key|secret|password|passwd|token|authorization|credential|cookie)$/i;
 const SECRET_VALUE = /\b(?:sk-[\w-]+|gh[pousr]_[\w-]{12,}|github_pat_[\w-]+|xai-[\w-]{12,}|AIza[\w-]{20,}|AKIA[A-Z0-9]{16}|Bearer\s+[\w.-]+)|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
 const SECRET_ASSIGNMENT = /(?:api[_-]?key|access[_-]?key|private[_-]?key|token|secret|password|passwd|authorization|credential|cookie)["']?\s*[:=]\s*\S/i;
@@ -34,14 +35,48 @@ function optionalStrings(input, names) {
   return result;
 }
 
+function normalizeScope(value) {
+  const scope = text(value).toLowerCase();
+  requireThat(SCOPES.includes(scope), "INVALID_SCOPE");
+  return scope;
+}
+
+function scopeMatches(entryScope, requestedScope) {
+  if (!requestedScope || requestedScope === "all") return true;
+  const effective = entryScope || "swarm";
+  return effective === requestedScope || effective === "all";
+}
+
+function normalizeProfile(input) {
+  if (input === undefined) return undefined;
+  fields(input, ["slots", "research_mode", "verifier_seats"]);
+  const profile = {};
+  if (input.slots !== undefined) {
+    requireThat(Number.isSafeInteger(input.slots) && input.slots >= 1 && input.slots <= 16, "INVALID_PROFILE");
+    profile.slots = input.slots;
+  }
+  if (input.research_mode !== undefined) {
+    const mode = text(input.research_mode);
+    requireThat(["auto", "on-demand"].includes(mode), "INVALID_PROFILE");
+    profile.research_mode = mode;
+  }
+  if (input.verifier_seats !== undefined) {
+    requireThat(Number.isSafeInteger(input.verifier_seats) && input.verifier_seats >= 1 && input.verifier_seats <= 8, "INVALID_PROFILE");
+    profile.verifier_seats = input.verifier_seats;
+  }
+  requireThat(Object.keys(profile).length > 0, "INVALID_PROFILE");
+  return profile;
+}
+
 function normalizeSteps(input) {
   requireThat(Array.isArray(input) && input.length, "INVALID_STEPS");
   const steps = input.map(step => {
-    fields(step, ["id", "stage", "role", "task", "worker", "mode", "instructions"]);
+    fields(step, ["id", "stage", "role", "task", "worker", "mode", "instructions", "focus_metric"]);
     const { stage, worker } = step;
     requireThat(Number.isSafeInteger(stage) && stage > 0, "INVALID_STAGE");
-    const extras = optionalStrings(step, ["id", "instructions"]);
+    const extras = optionalStrings(step, ["id", "instructions", "focus_metric"]);
     if (extras.id) requireThat(/^[a-z0-9][a-z0-9_-]*$/.test(extras.id), "INVALID_STEP_ID");
+    if (extras.focus_metric) requireThat([...extras.focus_metric].length <= 80, "INVALID_FOCUS_METRIC");
     const options = ["provider", "model", "display_model", "effort"];
     fields(worker, ["engine", ...options]);
     const engine = text(worker.engine);
@@ -58,29 +93,42 @@ function normalizeSteps(input) {
 }
 
 // Lane order within a parallel stage is immaterial. Preserve it for display.
-function signature(steps) {
+// Keep exact legacy digest when scope is "swarm" and profile is omitted so
+// pre-existing rolecasts.json entries remain valid without migration.
+function signature(steps, scope = "swarm", profile = undefined) {
   const lanes = steps.map(step => ({ stage: step.stage, json: canonical(step) }));
   lanes.sort((a, b) => a.stage - b.stage || (a.json < b.json ? -1 : a.json > b.json ? 1 : 0));
-  return sha256("[" + lanes.map(lane => lane.json).join(",") + "]");
+  const stepsPayload = "[" + lanes.map(lane => lane.json).join(",") + "]";
+  if (scope === "swarm" && profile === undefined) {
+    return sha256(stepsPayload);
+  }
+  const meta = canonical({ scope, ...(profile ? { profile } : {}) });
+  return sha256(meta + ":" + stepsPayload);
 }
 
-const SPEC_FIELDS = ["name", "alias", "language", "summary", "topology", "steps"];
+const SPEC_FIELDS = ["name", "alias", "scope", "language", "summary", "topology", "profile", "steps"];
 const SAVED_FIELDS = [...SPEC_FIELDS, "slot", "signature", "created_at", "updated_at", "last_used_at"];
 
 function normalizeSpec(input, saved = false) {
   fields(input, saved ? SAVED_FIELDS : SPEC_FIELDS);
   const name = text(input.name);
   requireThat([...name].length <= 120, "INVALID_NAME");
+  const scope = input.scope === undefined ? "swarm" : normalizeScope(input.scope);
   const extras = optionalStrings(input, ["alias", "language"]);
   if (extras.alias) requireThat(ALIAS.test(extras.alias), "INVALID_ALIAS");
   if (extras.language) requireThat(/^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2}$/i.test(extras.language), "INVALID_LANGUAGE");
+  const profile = normalizeProfile(input.profile);
   const steps = normalizeSteps(input.steps);
   const stages = new Set(steps.map(step => step.stage)).size;
   const inferred = stages === steps.length ? "pipeline" : stages === 1 ? "parallel" : "hybrid";
   const topology = input.topology === undefined ? inferred : text(input.topology);
   requireThat(["pipeline", "parallel", "hybrid"].includes(topology), "INVALID_TOPOLOGY");
   const summary = input.summary === undefined ? name : text(input.summary);
-  return { name, ...extras, summary, topology, signature: signature(steps), steps };
+  return {
+    name, ...extras, scope, summary, topology,
+    ...(profile ? { profile } : {}),
+    signature: signature(steps, scope, profile), steps,
+  };
 }
 
 function checkPath(file, directory) {
@@ -163,6 +211,7 @@ export class RolecastStore {
       const spec = normalizeSpec(entry, true);
       requireThat(SLOT.test(key) && entry.slot === Number(key) && entry.signature === spec.signature &&
         entry.topology === spec.topology && entry.summary === spec.summary &&
+        (entry.scope === undefined || entry.scope === spec.scope) &&
         Number.isFinite(Date.parse(entry.created_at)) && Number.isFinite(Date.parse(entry.updated_at)) &&
         (entry.last_used_at === undefined || Number.isFinite(Date.parse(entry.last_used_at))),
         "INVALID_ROLECAST_STATE");
@@ -184,9 +233,18 @@ export class RolecastStore {
     }, { waitMs: 5000 });
   }
 
-  allocate(input, { slot, force = false } = {}) {
+  allocate(input, { slot, force = false, scope } = {}) {
     return this.mutate((slots, now) => {
-      const spec = normalizeSpec(input);
+      let prepared = input;
+      if (scope !== undefined) {
+        const cliScope = normalizeScope(scope);
+        requireThat(isRecord(input), "INVALID_ROLECAST");
+        if (input.scope !== undefined) {
+          requireThat(normalizeScope(input.scope) === cliScope, "ROLECAST_SCOPE_MISMATCH");
+        }
+        prepared = { ...input, scope: cliScope };
+      }
+      const spec = normalizeSpec(prepared);
       if (slot !== undefined) {
         requireThat((typeof slot === "string" || typeof slot === "number") && SLOT.test(slot), "INVALID_SLOT");
       }
@@ -225,13 +283,27 @@ export class RolecastStore {
     });
   }
 
-  get(ref) { return lookup(this.readSlots(), ref); }
-  list() { return Object.values(this.readSlots()); }
+  get(ref, { scope } = {}) {
+    const wanted = scope === undefined ? undefined : normalizeScope(scope);
+    const entry = lookup(this.readSlots(), ref);
+    if (wanted !== undefined) {
+      requireThat(scopeMatches(entry.scope, wanted), "ROLECAST_SCOPE_MISMATCH");
+    }
+    return entry;
+  }
+
+  list({ scope } = {}) {
+    const wanted = scope === undefined ? undefined : normalizeScope(scope);
+    const all = Object.values(this.readSlots());
+    return wanted === undefined ? all : all.filter(item => scopeMatches(item.scope, wanted));
+  }
+
   nextSlot() { return nextSlot(this.readSlots()); }
 
-  recent(limit = 3) {
+  recent(limit = 3, { scope } = {}) {
     requireThat(Number.isSafeInteger(limit) && limit >= 1 && limit <= 999, "INVALID_LIMIT");
-    const all = Object.values(this.readSlots());
+    const wanted = scope === undefined ? undefined : normalizeScope(scope);
+    const all = Object.values(this.readSlots()).filter(item => wanted === undefined || scopeMatches(item.scope, wanted));
     all.sort((a, b) => {
       const aUsed = a.last_used_at ? Date.parse(a.last_used_at) : -Infinity;
       const bUsed = b.last_used_at ? Date.parse(b.last_used_at) : -Infinity;
@@ -244,31 +316,113 @@ export class RolecastStore {
     return { total: all.length, recent: all.slice(0, limit) };
   }
 
-  findMatchingRolecast(steps) {
-    const digest = signature(normalizeSteps(steps));
+  findMatchingRolecast(input, { scope } = {}) {
+    let steps, effectiveScope, profile;
+    const cliScope = scope === undefined ? undefined : normalizeScope(scope);
+    if (Array.isArray(input)) {
+      steps = normalizeSteps(input);
+      effectiveScope = cliScope ?? "swarm";
+      profile = undefined;
+    } else if (isRecord(input)) {
+      steps = normalizeSteps(input.steps);
+      const bodyScope = input.scope === undefined ? undefined : normalizeScope(input.scope);
+      if (cliScope !== undefined && bodyScope !== undefined) {
+        requireThat(bodyScope === cliScope, "ROLECAST_SCOPE_MISMATCH");
+      }
+      effectiveScope = cliScope ?? bodyScope ?? "swarm";
+      profile = normalizeProfile(input.profile);
+    } else {
+      requireThat(false, "INVALID_STEPS");
+    }
+    const exactDigest = signature(steps, effectiveScope, profile);
+    const allDigest = effectiveScope === "all" ? exactDigest : signature(steps, "all", profile);
     const slots = this.readSlots();
-    const rolecast = Object.values(slots).find(item => item.signature === digest) ?? null;
+    const values = Object.values(slots);
+    const rolecast = values.find(item => item.signature === exactDigest)
+      ?? (allDigest !== exactDigest ? values.find(item => item.signature === allDigest) : null)
+      ?? null;
     return { matched: !!rolecast, rolecast, next_slot: nextSlot(slots) };
   }
 }
 
-export function parseRolecast(raw) {
-  const empty = { matched: false, action: null, slot: null, alias: null, task: "", spec: "", raw };
-  const match = raw.trim().match(/^[/／]all-in-1-swarm(?:[:：]\s*|\s+)(\S+)(?:\s+([\s\S]*))?$/);
-  if (!match) return empty;
-  const [, command, rest = ""] = match;
-  const result = { ...empty, matched: true };
+const ROLECAST_FLAG = /^(?:--|[\u2014\u2013])rolecast(?:=([\s\S]*))?$/i;
+
+function parseRolecastTail({ empty, scope, command, rest, allowBareSlot, allowFlag }) {
+  const result = { ...empty, matched: true, scope };
   if (command === "allocate-rolecast") {
     const prefix = rest.match(/^([+-]?\d+)(?:\s+|$)/);
     if (prefix && !SLOT.test(prefix[1])) return empty;
-    return { ...result, action: "allocate", slot: prefix ? Number(prefix[1]) : null,
-      spec: rest.slice(prefix?.[0].length ?? 0) };
+    return {
+      ...result,
+      action: "allocate",
+      slot: prefix ? Number(prefix[1]) : null,
+      spec: rest.slice(prefix?.[0].length ?? 0),
+    };
   }
-  if (command === "rolecast" || command === "rolecasts") return rest ? empty : { ...result, action: "list" };
-  const remove = command === "deallocate-rolecast";
-  const ref = remove ? rest : command.replace(/^rolecast-?/, "");
-  if (SLOT.test(ref)) result.slot = Number(ref);
-  else if ((remove || command.startsWith("rolecast-")) && ALIAS.test(ref)) result.alias = ref;
-  else return empty;
-  return { ...result, action: remove ? "deallocate" : "recall", task: remove ? "" : rest };
+  if (command === "rolecast" || command === "rolecasts") {
+    return rest ? empty : { ...result, action: "list" };
+  }
+  if (command === "deallocate-rolecast") {
+    if (SLOT.test(rest)) return { ...result, action: "deallocate", slot: Number(rest) };
+    if (ALIAS.test(rest)) return { ...result, action: "deallocate", alias: rest };
+    return empty;
+  }
+  if (allowFlag) {
+    const flagMatch = command.match(ROLECAST_FLAG);
+    if (flagMatch) {
+      let ref = "";
+      let task = rest;
+      if (flagMatch[1] !== undefined) {
+        ref = flagMatch[1];
+      } else {
+        const tok = rest.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+        if (!tok) return empty;
+        ref = tok[1];
+        task = tok[2] ?? "";
+      }
+      if (SLOT.test(ref)) return { ...result, action: "recall", slot: Number(ref), task };
+      if (ALIAS.test(ref)) return { ...result, action: "recall", alias: ref, task };
+      return empty;
+    }
+  }
+  const hasPrefix = /^rolecast-?/.test(command);
+  const ref = hasPrefix ? command.replace(/^rolecast-?/, "") : command;
+  if (SLOT.test(ref) && (hasPrefix || allowBareSlot)) {
+    return { ...result, action: "recall", slot: Number(ref), task: rest };
+  }
+  if (command.startsWith("rolecast-") && ALIAS.test(ref)) {
+    return { ...result, action: "recall", alias: ref, task: rest };
+  }
+  return empty;
+}
+
+export function parseRolecast(raw) {
+  const empty = { matched: false, scope: null, action: null, slot: null, alias: null, task: "", spec: "", raw };
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return empty;
+  const scoped = trimmed.match(
+    /^[/／](?:all-in-1-swarm(?:[-:：]\s*|\s+))?(evolve|optimize)(?:([:：])\s*(\S+)|\s+(\S+))(?:\s+([\s\S]*))?$/i
+  );
+  if (scoped) {
+    const scope = scoped[1].toLowerCase();
+    const hasColon = Boolean(scoped[2]);
+    return parseRolecastTail({
+      empty,
+      scope,
+      command: scoped[3] || scoped[4],
+      rest: scoped[5] ?? "",
+      allowBareSlot: hasColon,
+      allowFlag: !hasColon,
+    });
+  }
+  const base = trimmed.match(/^[/／]all-in-1-swarm(?:[:：]\s*|\s+)(\S+)(?:\s+([\s\S]*))?$/i);
+  if (!base) return empty;
+  return parseRolecastTail({
+    empty,
+    scope: "swarm",
+    command: base[1],
+    rest: base[2] ?? "",
+    allowBareSlot: true,
+    allowFlag: true,
+  });
 }

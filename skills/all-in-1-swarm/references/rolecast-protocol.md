@@ -4,24 +4,27 @@ A Rolecast is a reusable division of labor. It records stages, parallel lanes, w
 
 ## Recognize and route commands
 
-Pass the original message as one argument to `all-in-1-swarm rolecast parse "<text>" --json` using an argument array or safe quoting. Never evaluate user text as shell code. The result contains `matched`, `action`, `slot`, `alias`, `task`, `spec` and `raw`. A space can replace the colon. Full-width `／` and `：` also work. For malformed management requests or an empty allocation spec, show the syntax and leave state unchanged.
+Pass the original message as one argument to `all-in-1-swarm rolecast parse "<text>" --json` using an argument array or safe quoting. Never evaluate user text as shell code. The result contains `matched`, `scope` (`"swarm"`, `"evolve"`, or `"optimize"`), `action`, `slot`, `alias`, `task`, `spec` and `raw`. A space can replace the colon (for `evolve` / `optimize`, bare numeric slots require a colon such as `:evolve:2`, or use `:evolve rolecast2` / `:evolve --rolecast 2`). Full-width `／` and `：` and legacy `/all-in-1-swarm-evolve:...` / `/all-in-1-swarm-optimize:...` prefixes also work. For malformed management requests or an empty allocation spec, show the syntax and leave state unchanged.
 
 | User input | Coordinator action |
 | --- | --- |
-| `/all-in-1-swarm:allocate-rolecast [slot] <spec>` | Translate the division into the template below. Immediately run `all-in-1-swarm rolecast allocate [--slot N] --json` with the JSON on stdin. Return the actual slot and both recall commands. |
-| `/all-in-1-swarm:deallocate-rolecast <slot_or_alias>` | Run `all-in-1-swarm rolecast deallocate <slot_or_alias> --json` and report the removed slot. Other numbers stay fixed. |
-| `/all-in-1-swarm:rolecasts` or `/all-in-1-swarm:rolecast` | Run `all-in-1-swarm rolecast list --json`. Show each number, alias, name and summary. |
-| `/all-in-1-swarm:7`, `/all-in-1-swarm:rolecast7`, `/all-in-1-swarm:rolecast-7` or `/all-in-1-swarm:rolecast-build-review` | Load by number or alias. An empty task means inspect. Print the stages, assignments and constraints, then invite the user to supply a task. |
-| `/all-in-1-swarm:7 Fix the login timeout` | Load the assignment and run the supplied task using the recall procedure below. |
+| `/all-in-1-swarm:allocate-rolecast [slot] <spec>` *(or `:evolve:allocate-rolecast`, `:optimize:allocate-rolecast`)* | Translate the division into the template below (`scope`: `"swarm"`, `"evolve"`, `"optimize"`, or `"all"`). Immediately run `all-in-1-swarm rolecast allocate [--slot N] [--scope <scope>] --json` with the JSON on stdin. Return the actual slot and recall commands for that scope. |
+| `/all-in-1-swarm:deallocate-rolecast <slot_or_alias>` *(or `:evolve:deallocate-rolecast`, `:optimize:deallocate-rolecast`)* | Run `all-in-1-swarm rolecast deallocate <slot_or_alias> --json` and report the removed slot. Other numbers stay fixed. |
+| `/all-in-1-swarm:rolecasts` *(or `:evolve:rolecasts`, `:optimize:rolecasts`)* | Run `all-in-1-swarm rolecast list [--scope <scope>] --json`. Show each number, alias, scope, name and summary. |
+| `/all-in-1-swarm:7`, `:rolecast7`, `:rolecast-build-review` *(or `:evolve:7`, `:optimize:7`, `--rolecast 7`)* with no task/goal | Load by number or alias. An empty task/goal means inspect. Print the stages, assignments, optional `profile`, and constraints, then invite the user to supply a task or goal. |
+| `/all-in-1-swarm:7 <task>` *(or `:evolve:7 <goal>`, `:optimize:7 <goal>`, `--rolecast 7 <goal>`)* | Load the assignment and execute using the Swarm or Evolve/Optimize recall procedure below. |
 
 ### Build the template
 
-Use a short localized name (1–120 characters) and summary. An optional unique alias must match `^[a-z][a-z0-9_-]{1,39}$`. Number stages from 1. Steps sharing a stage run in parallel. Omit `topology` to infer `pipeline`, `parallel` or `hybrid`. Use stable role descriptions so the same division can match across tasks.
+Use a short localized name (1–120 characters) and summary. An optional unique alias must match `^[a-z][a-z0-9_-]{1,39}$`. Set optional `scope` to `"swarm"` (default), `"evolve"`, `"optimize"`, or `"all"` (shared across all three modes; slots `1..999` share one global numbering table so numbers stay memorable and never collide). Number stages from 1. Steps sharing a stage run in parallel. Omit `topology` to infer `pipeline`, `parallel` or `hybrid`. Use stable role descriptions so the same division can match across tasks.
+
+For `evolve` / `optimize` Rolecasts, you may also include an optional top-level `profile` (`slots`: `1..16`, `research_mode`: `"auto" | "on-demand"`, `verifier_seats`: `1..8`) and per-step `focus_metric` (for `pareto_explore` arms).
 
 ```json
 {
   "name": "Build and review",
   "alias": "build-review",
+  "scope": "swarm",
   "language": "en",
   "summary": "Codex implements, then Claude reviews for blockers.",
   "steps": [
@@ -39,9 +42,9 @@ Use a short localized name (1–120 characters) and summary. An optional unique 
 }
 ```
 
-Each step may have a slug `id`. Worker engines are `native-swarm`, `codex-bridge` and `coding-bridge`. Preserve requested `provider`, `model`, `display_model` and `effort` where supplied. Modes are `readonly` (default, also accepts `read-only`), `accept-edits` and `edit`. Use `instructions` for step-specific guardrails. Never store keys, tokens or environment assignments.
+Each step may have a slug `id` and optional `focus_metric` (<= 80 chars). Worker engines are `native-swarm`, `codex-bridge` and `coding-bridge`. Preserve requested `provider`, `model`, `display_model` and `effort` where supplied. Modes are `readonly` (default, also accepts `read-only`), `accept-edits` and `edit`. Use `instructions` for step-specific guardrails. Never store keys, tokens, run IDs, repository paths, baselines, evaluator rubrics, or credentials.
 
-Both `allocate` and `match` also accept `--args '<json>'` or `--args-file <path>`. Omit `--slot` for the lowest free number in 1–999. If `SLOT_OCCUPIED` or `ALIAS_CONFLICT` occurs, keep the existing records and offer another available choice. Use `--force --slot N` only for an explicitly requested replacement. It cannot take an alias from another slot.
+Both `allocate` and `match` also accept `--args '<json>'`, `--args-file <path>`, and `--scope swarm|evolve|optimize|all`. Omit `--slot` for the lowest free number in 1–999. If `SLOT_OCCUPIED`, `ALIAS_CONFLICT`, or `ROLECAST_SCOPE_MISMATCH` occurs, keep existing records intact and offer another valid choice. Use `--force --slot N` only for an explicitly requested replacement. It cannot take an alias from another slot.
 
 ## Recall and execute
 
@@ -55,7 +58,7 @@ Both `allocate` and `match` also accept `--args '<json>'` or `--args-file <path>
 Applies when the user invokes `/all-in-1-swarm <task>` directly with a task only — no explicit Rolecast recall (`:<N>`, `:rolecast<N>`), no Rolecast management command, and no intentional new natural-language worker division in the message:
 
 1. **Reuse same-session Rolecast first:** If a Rolecast was already used, selected, or allocated earlier in **this same conversation session**, reuse that same-session Rolecast immediately without re-prompting. Call `all-in-1-swarm rolecast use <slot> --json` and briefly note which Rolecast is active.
-2. **Fresh session with no Rolecast in context:** Run `all-in-1-swarm rolecast recent --limit 3 --json`.
+2. **Fresh session with no Rolecast in context:** Run `all-in-1-swarm rolecast recent --scope swarm --limit 3 --json`.
    - If `total === 0` (no saved Rolecasts exist yet), do not prompt — proceed directly with normal automatic Swarm routing.
    - If `total >= 1` on **interactive Antigravity desktop** (`ask_question` available): ask a single question in the **exact language of the user's task** asking which Rolecast division to use:
      - Option 1: `(Recommended) #<slot> <name> — <short summary>` (the **most recently used** Rolecast from `recent[0]`)
@@ -89,3 +92,73 @@ Never call `ask_question` here, even if exposed. Append a brief localized offer 
 > Codex 以高推理强度实现，随后 Claude 只审查阻塞性缺陷。要保存为 Rolecast #7 吗？可回复“保存”、指定其他编号或别名，或跳过。下次可用 `/all-in-1-swarm:7 <任务>` 或 `/all-in-1-swarm:rolecast7 <任务>`。
 
 After confirmation, allocate the agreed number with `--slot N` and include any chosen alias in the template. If the user chose to change the number or alias without specifying it, collect that detail first. An offer reserves no slot. On a conflict, obtain a new choice without forcing an overwrite. Confirm success with the actual number and both recall forms.
+
+## Evolve & Optimize Rolecasts (`scope: "evolve" | "optimize" | "all"`)
+
+Scored discovery (`/all-in-1-swarm:evolve` / `/all-in-1-swarm-evolve`) and focused refinement (`/all-in-1-swarm:optimize` / `/all-in-1-swarm-optimize`) support the exact same numbered Rolecast memory, MRU top-3 auto-picker, same-session reuse, and language-matched auto-save UX, scoped to each mode (`--scope evolve` or `--scope optimize`; entries with `scope: "all"` match all modes).
+
+### Evolve / Optimize Rolecast template example
+
+Store only the reusable worker division (proposer arms, optional native researcher, blind verifier panel, and `profile` defaults). Never store run goals, repo paths, baseline commits, evaluator rubrics, sealed holdouts, budgets, or billing credentials.
+
+```json
+{
+  "name": "Codex + Neon evolve, Claude blind verifier",
+  "alias": "evolve-core",
+  "scope": "evolve",
+  "language": "en",
+  "summary": "Codex handles structural rewrites & diffs, Neon runs research/recombination, Claude blind-verifies.",
+  "profile": { "slots": 2, "research_mode": "on-demand", "verifier_seats": 1 },
+  "steps": [
+    {
+      "stage": 1, "role": "structural_rewrite", "task": "Propose high-leverage architectural improvements",
+      "worker": { "engine": "codex-bridge", "effort": "high" },
+      "mode": "edit", "instructions": "Respect mutable units and invariants."
+    },
+    {
+      "stage": 1, "role": "reflective_diff", "task": "Propose targeted surgical edits from failure evidence",
+      "worker": { "engine": "codex-bridge", "effort": "high" },
+      "mode": "edit"
+    },
+    {
+      "stage": 1, "role": "research", "task": "Ground-truth web/docs research on demand",
+      "worker": { "engine": "native-swarm", "display_model": "Gemini 4 Neon (High)" },
+      "mode": "readonly"
+    },
+    {
+      "stage": 2, "role": "verifier", "task": "Independent blind verification vote",
+      "worker": { "engine": "coding-bridge", "provider": "claude-oauth" },
+      "mode": "readonly", "instructions": "Flag invariant or regression blockers only."
+    }
+  ]
+}
+```
+
+### Scoped recall and binding into `init`
+
+1. Run `all-in-1-swarm rolecast get <slot_or_alias> --scope <evolve|optimize> --json`.
+   - If `ROLECAST_SCOPE_MISMATCH`: inspect via `all-in-1-swarm rolecast get <slot_or_alias> --json`, explain that Rolecast `#<slot>` is scoped to `<entry.scope>`, and ask whether to adapt its worker division for `<mode>` (optionally saving a new `<mode>`/`all` Rolecast) or choose another slot.
+   - If `ROLECAST_NOT_FOUND`: report it and show `all-in-1-swarm rolecast list --scope <mode> --json`.
+   - If no goal was supplied, display the roster, `profile`, and constraints, and stop without starting an interview or reserving a run ID.
+2. Call `all-in-1-swarm rolecast use <slot> --json` to update MRU ordering.
+3. **Mandatory fresh live preflight:** Run `codex_status`, `coding_bridge_status(verify_new: true)`, and `swarm(action="models")` fresh. Verify every recalled arm and verifier seat is `READY`, and verify blind verifier seats remain family/principal-isolated from proposers per `algorithm-spec.md`. Never silently substitute an unready worker; report gaps by role and wait for explicit adjustment.
+4. **Pre-populate interview & `init` payload:** Map Stage 1 proposer/researcher steps onto `preflight.arms[]` (carrying `focus_metric` and `effort`), map verifier/reviewer seats onto `preflight.reviewers[]`, and map `profile` (`slots`, `research_mode`, `verifier_seats`) onto `config.profile` and reviewer seat count. Still complete the full Socratic ambiguity gate (`A <= 0.20`, `E <= 0.25`) for goal, baseline, scope, evaluator, invariants, and budget.
+5. **Respect frozen run contracts:** Existing-run subcommands (`status`, `log`, `report`, `why`, `budget`, `stop`, `resume`, `apply`) NEVER trigger Rolecast selection or mutate a frozen run's roster; switching Rolecast starts a new run.
+
+### Auto-pick for plain `/all-in-1-swarm:evolve <goal>` / `/all-in-1-swarm:optimize <goal>`
+
+Applies only when starting a **new** run with a goal, with no explicit Rolecast recall (`:<N>`, `:rolecast<N>`, `--rolecast <ref>`) and no intentional new natural-language worker division in the message:
+
+1. **Reuse same-session Rolecast first:** If a Rolecast compatible with `<mode>` (`scope === mode || scope === "all"`) was already used, selected, or allocated earlier in this same conversation session, reuse it automatically (`all-in-1-swarm rolecast use <slot> --json`) without re-asking.
+2. **Fresh session:** Run `all-in-1-swarm rolecast recent --scope <evolve|optimize> --limit 3 --json`.
+   - If `total === 0`: proceed directly into the Socratic interview with normal automatic worker selection (do NOT suggest unrelated `swarm`-only Rolecasts).
+   - If `total >= 1` on **interactive Antigravity desktop** (`ask_question` available): ask a single question in the user's input language before starting the Socratic interview — Option 1 `(Recommended)` is `recent[0]` (most recently used for this mode), Options 2–3 are `recent[1..2]`, plus a final auto-assign option. Call `all-in-1-swarm rolecast use <slot> --json` when selected.
+   - If `total >= 1` on **Feishu IM / headless**: never call `ask_question`. Default to `recent[0]`, call `all-in-1-swarm rolecast use <slot> --json`, and state at the top of the batched interview which Rolecast roster was applied and how to override it.
+
+### Offer to save intentional Evolve / Optimize worker divisions
+
+Trigger when the user intentionally specifies models or providers for at least two Evolve/Optimize roles (e.g. proposer arm(s) plus blind verifier seat(s), or multiple proposer arms) in natural language — either in the launch prompt or during the interview — and did not invoke an unchanged Rolecast or mark it one-off.
+
+1. Never interrupt an active round or candidate dispatch. Run `all-in-1-swarm rolecast match --scope <mode> --json` (passing `{ steps, profile }`) once the run reaches its final report (or immediately if the user only defined a division with no goal).
+2. On `matched: true`, skip the offer and optionally note the existing `/all-in-1-swarm:<mode>:<k>`.
+3. Otherwise present the summarized arm/verifier roster, `profile`, proposed slot **#n**, and copyable recall commands `/all-in-1-swarm:<mode>:<n> <goal>` and `/all-in-1-swarm:<mode>:rolecast<n> <goal>` in the **user's input language** (interactive desktop: single `ask_question` with Save `#n` / Change slot, alias, or `all` scope / Do not save; Feishu or headless: append text offer and save only after explicit follow-up confirmation).

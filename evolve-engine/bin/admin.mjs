@@ -76,6 +76,9 @@ async function rolecast(action, args) {
     options.slot = { type: "string" };
     options.force = { type: "boolean" };
   }
+  if (["allocate", "get", "list", "recent", "match"].includes(action)) {
+    options.scope = { type: "string" };
+  }
   if (action === "recent") {
     options.limit = { type: "string" };
   }
@@ -93,6 +96,20 @@ async function rolecast(action, args) {
     requireThat(file !== undefined || !process.stdin.isTTY, "MISSING_INPUT");
     return parseJSON(fs.readFileSync(file ?? 0));
   }
+  function formatEntry(r) {
+    const scopeTag = r.scope && r.scope !== "swarm" ? ` [${r.scope}]` : "";
+    return `#${r.slot}${r.alias ? " (" + r.alias + ")" : ""}${scopeTag} · ${r.name} · ${r.summary}`;
+  }
+  function formatSaved(r) {
+    const scope = r.scope || "swarm";
+    if (scope === "evolve" || scope === "optimize") {
+      return `Saved Rolecast #${r.slot} [${scope}] · ${r.name}\n/all-in-1-swarm:${scope}:${r.slot} <goal>\n/all-in-1-swarm:${scope}:rolecast${r.slot} <goal>`;
+    }
+    if (scope === "all") {
+      return `Saved Rolecast #${r.slot} [all] · ${r.name}\n/all-in-1-swarm:${r.slot} <task>\n/all-in-1-swarm:evolve:${r.slot} <goal>\n/all-in-1-swarm:optimize:${r.slot} <goal>`;
+    }
+    return `Saved Rolecast #${r.slot} · ${r.name}\n/all-in-1-swarm:${r.slot} <task>\n/all-in-1-swarm:rolecast${r.slot} <task>`;
+  }
   const expected = action === "deallocate" || action === "get" || action === "use" ? 1 : 0;
   requireThat(action === "parse" ? positionals.length > 0 : positionals.length === expected, "INVALID_ARGUMENTS");
   let result, display;
@@ -103,18 +120,18 @@ async function rolecast(action, args) {
       break;
     case "allocate":
       result = store.allocate(input(), values);
-      display = `Saved Rolecast #${result.slot} · ${result.name}\n/all-in-1-swarm:${result.slot} <task>\n/all-in-1-swarm:rolecast${result.slot} <task>`;
+      display = formatSaved(result);
       break;
     case "deallocate":
       result = store.deallocate(positionals[0]);
       display = `Removed Rolecast #${result.slot}`;
       break;
     case "get":
-      result = store.get(positionals[0]);
+      result = store.get(positionals[0], { scope: values.scope });
       break;
     case "list":
-      result = store.list();
-      display = result.map(r => `#${r.slot}${r.alias ? " (" + r.alias + ")" : ""} · ${r.name} · ${r.summary}`).join("\n") || "No saved Rolecasts";
+      result = store.list({ scope: values.scope });
+      display = result.map(formatEntry).join("\n") || "No saved Rolecasts";
       break;
     case "use":
       result = store.markUsed(positionals[0]);
@@ -123,20 +140,19 @@ async function rolecast(action, args) {
     case "recent": {
       const rawLimit = values.limit;
       const limit = rawLimit === undefined ? 3 : (/^[1-9]\d{0,2}$/.test(rawLimit) ? Number(rawLimit) : -1);
-      result = store.recent(limit);
-      display = result.recent.map(r => `#${r.slot}${r.alias ? " (" + r.alias + ")" : ""} · ${r.name} · ${r.summary}`).join("\n") || "No saved Rolecasts";
+      result = store.recent(limit, { scope: values.scope });
+      display = result.recent.map(formatEntry).join("\n") || "No saved Rolecasts";
       break;
     }
     case "parse":
       result = parseRolecast(positionals.join(" "));
       break;
     case "match": {
-      const data = input();
-      result = store.findMatchingRolecast(Array.isArray(data) ? data : data?.steps);
+      result = store.findMatchingRolecast(input(), { scope: values.scope });
       break;
     }
     default:
-      console.log("all-in-1-swarm rolecast next-slot | allocate [--slot N] [--force] | deallocate <slot|alias> | get <slot|alias> | use <slot|alias> | recent [--limit N] | list | parse <text...> | match");
+      console.log("all-in-1-swarm rolecast next-slot | allocate [--slot N] [--force] [--scope swarm|evolve|optimize|all] | deallocate <slot|alias> | get <slot|alias> [--scope ...] | use <slot|alias> | recent [--scope ...] [--limit N] | list [--scope ...] | parse <text...> | match [--scope ...]");
       console.log("Use --json for machine output. Supply allocate or match with --args <json>, --args-file <path> or stdin.");
       if (!["--help", "-h", "help", undefined].includes(action)) process.exitCode = 2;
       return;

@@ -1832,6 +1832,7 @@ export class FeishuBridge {
         template: "indigo",
         body:
           `- \`${cmd} <goal>\` — Start batched interview → live round scores → best pick\n` +
+          `- \`/all-in-1-swarm:${parsed.mode}:<N> <goal>\` / \`/all-in-1-swarm:${parsed.mode}:rolecasts\` — Recall or manage saved ${parsed.mode} Rolecasts\n` +
           `- \`${cmd} log|report|why|budget [--run ID]\` — Public evidence and costs\n` +
           `- \`${cmd} status [--run ID]\` — Instant score progression card\n` +
           `- \`${cmd} resume [--run ID] [clarification]\` — Resume or resolve deadlock\n` +
@@ -2380,9 +2381,13 @@ export class FeishuBridge {
         return;
       }
 
+      const rolecastFlag = parsed.rolecast ? ` --rolecast ${parsed.rolecast}` : "";
+      const rolecastNote = parsed.rolecast
+        ? ` Load saved Rolecast \`${parsed.rolecast}\` via \`all-in-1-swarm rolecast get ${parsed.rolecast} --scope ${parsed.mode} --json\`, record usage with \`all-in-1-swarm rolecast use\`, and still run fresh live preflight.`
+        : "";
       const prompt =
-        `${cmd} ${parsed.args}\n\n` +
-        `[Feishu mobile session: use batched numbered interview questions with proposed defaults. ` +
+        `${cmd}${rolecastFlag} ${parsed.args}\n\n` +
+        `[Feishu mobile session: use batched numbered interview questions with proposed defaults.${rolecastNote} ` +
         `When ready to initialize, pass --run ${runId} to all-in-1-swarm-evolve init.]`;
 
       await this.#launchTurn({

@@ -1496,3 +1496,46 @@ test("minimized metrics use physical direction and exclude an ineligible initial
   snap.rounds[0].prevBest=930000;
   assert.match(JSON.stringify(buildEvolveRoundCard(snap)),/▲ \+100.00/);
 });
+
+test("Evolve and Optimize Rolecast recalls preserve run reservation while management commands skip reserving a run",async t=>{
+  const root=makeTempDir("evolve-rolecast-"),repo=join(root,"repo"),evolveStateDir=join(root,"runs");
+  mkdirSync(repo);
+  const config=loadConfig({env:{FEISHU_ALLOWED_OPEN_IDS:"ou_owner1",FEISHU_DEFAULT_CWD:repo,
+    FEISHU_STATE_DIR:join(root,"bridge"),EVOLVE_STATE_DIR:evolveStateDir,AGY_HOME:root},homeDir:root,cwd:repo});
+  const lark=makeFakeLark();
+  const captured=[];
+  const bridge=new FeishuBridge(config,{
+    larkClient:lark,
+    runAgyTurnImpl:async({prompt,onInit})=>{
+      captured.push(prompt);
+      const cid=`00000000-0000-4000-8000-00000000000${captured.length}`;
+      onInit?.({conversationId:cid});
+      return {conversationId:cid,status:"SUCCESS",response:"ok",durationSeconds:1};
+    },
+  });
+  t.after(async()=>{await bridge.stop();rmSync(root,{recursive:true,force:true});});
+
+  // 1. Management command `/all-in-1-swarm:optimize:rolecasts` must NOT reserve an evolve run.
+  await bridge.handleIncomingEvent({
+    message_id:"m_rc_list",chat_id:"oc_dm_rc",chat_type:"p2p",sender_id:"ou_owner1",
+    sender_type:"user",message_type:"text",content:"/all-in-1-swarm:optimize:rolecasts",
+  });
+  const listRun=bridge.activeRuns.get("default:oc_dm_rc:ou_owner1");
+  if(listRun?.completionPromise) await listRun.completionPromise;
+  assert.equal(captured.length,1);
+  assert.equal(captured[0],"/all-in-1-swarm:optimize:rolecasts");
+  assert.equal(Object.keys(bridge.state.data.evolveRuns).length,0);
+
+  // 2. Execution recall `/all-in-1-swarm:evolve:2 Raise rubric accuracy` MUST reserve a run ID and forward `--rolecast 2`.
+  await bridge.handleIncomingEvent({
+    message_id:"m_rc_run",chat_id:"oc_dm_rc",chat_type:"p2p",sender_id:"ou_owner1",
+    sender_type:"user",message_type:"text",content:"/all-in-1-swarm:evolve:2 Raise rubric accuracy",
+  });
+  const execRun=bridge.activeRuns.get("default:oc_dm_rc:ou_owner1");
+  if(execRun?.completionPromise) await execRun.completionPromise;
+  assert.equal(captured.length,2);
+  assert.match(captured[1],/^\/all-in-1-swarm-evolve --rolecast 2 Raise rubric accuracy\b/);
+  assert.match(captured[1],/all-in-1-swarm rolecast get 2 --scope evolve --json/);
+  assert.match(captured[1],/--run evo-/);
+  assert.equal(Object.keys(bridge.state.data.evolveRuns).length,1);
+});

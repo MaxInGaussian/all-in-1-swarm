@@ -134,9 +134,19 @@ Save it once and reuse it forever on any task:
 /all-in-1-swarm:deallocate-rolecast 1
 ```
 
-- **Smart Rolecast Auto-Picker**: When you run plain `/all-in-1-swarm <task>` without specifying a division, it automatically reuses any Rolecast already active in the current session — or, in a fresh session with saved Rolecasts, prompts you with your **3 most recently used Rolecasts** (defaulting `(Recommended)` to the most recently used one, plus an auto-route option) in your input language.
-- **Zero-friction Auto-Save UX**: Whenever you intentionally describe a new multi-model division in natural language alongside a task, Swarm executes your task immediately without interrupting upfront, then automatically offers to save your division as the next free Rolecast `#n` — **in the same language you wrote** — showing the exact `/all-in-1-swarm:<n>` command to replay it next time. On Feishu/headless sessions, the offer is appended to the final reply and only saved after explicit follow-up confirmation.
-- Sending `/all-in-1-swarm:<N>` or `/all-in-1-swarm:rolecast<N>` with no task inspects the saved Rolecast without executing. Full aliases, locking, and CLI usage: [Rolecast protocol](skills/all-in-1-swarm/references/rolecast-protocol.md).
+- **Smart Rolecast Auto-Picker**: When you run plain `/all-in-1-swarm <task>` (or `/all-in-1-swarm:evolve <goal>` / `/all-in-1-swarm:optimize <goal>`) without specifying a division, it automatically reuses any compatible Rolecast already active in the current session — or, in a fresh session with saved Rolecasts for that mode, prompts you with your **3 most recently used Rolecasts** (defaulting `(Recommended)` to the most recently used one, plus an auto-route option) in your input language.
+- **Zero-friction Auto-Save UX**: Whenever you intentionally describe a new multi-model division in natural language alongside a task (or Evolve/Optimize worker/verifier split), Swarm executes without interrupting upfront, then automatically offers to save your division as the next free Rolecast `#n` — **in the same language you wrote** — showing the exact recall command to replay it next time. On Feishu/headless sessions, the offer is appended to the final reply and only saved after explicit follow-up confirmation.
+- **Also works in Evolve & Optimize** (`--scope evolve`, `--scope optimize`, or `--scope all`): save reusable proposer arms (`structural_rewrite`, `reflective_diff`, `pareto_explore` + `focus_metric`, `research`), independent blind verifier panels, and `profile` defaults (`slots`, `research_mode`, `verifier_seats`) while keeping every run's baseline, evaluator, and frozen contract separate:
+
+```text
+/all-in-1-swarm:evolve:allocate-rolecast 2 Codex (high) for structural_rewrite & reflective_diff, Neon (high) for on-demand research, Claude OAuth as blind verifier (2 slots)
+/all-in-1-swarm:evolve:2 Raise rubric accuracy while keeping latency flat
+/all-in-1-swarm:optimize:allocate-rolecast 3 Codex (high) reflective_diff + Claude blind verifier (1 slot)
+/all-in-1-swarm:optimize:3 Cut p95 parser latency without changing output
+/all-in-1-swarm:evolve:rolecasts
+```
+
+- Sending `/all-in-1-swarm:<N>`, `/all-in-1-swarm:evolve:<N>`, or `/all-in-1-swarm:optimize:<N>` with no task/goal inspects the saved Rolecast without executing or reserving a run. Full aliases, locking, scopes, and CLI usage: [Rolecast protocol](skills/all-in-1-swarm/references/rolecast-protocol.md).
 
 ## Scored evolution and optimization
 
@@ -144,7 +154,9 @@ Use `/all-in-1-swarm:evolve` *(or `/all-in-1-swarm-evolve`)* to explore differen
 
 ```text
 /all-in-1-swarm:evolve Explore changes to the prompt templates that raise rubric scores while preserving the output schema
+/all-in-1-swarm:evolve:2 Explore changes using saved Evolve Rolecast #2 (or `--rolecast 2`)
 /all-in-1-swarm:optimize Reduce median parser latency while preserving output and memory limits
+/all-in-1-swarm:optimize:3 Tighten parser latency using saved Optimize Rolecast #3
 ```
 
 A Socratic interview pins the baseline, mutable scope, evaluator, invariants, and budget before the first proposal. The 16-item gate requires overall ambiguity `A <= 0.20` and evaluation ambiguity `Eval <= 0.25`, along with pinned prerequisites. Desktop asks one question at a time. Feishu, headless sessions, and `--fast` batch questions under the same gate.

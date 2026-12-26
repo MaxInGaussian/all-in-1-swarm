@@ -132,9 +132,19 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 /all-in-1-swarm:deallocate-rolecast 1
 ```
 
-- **智能 Rolecast 快捷选单**：当你直接发送 `/all-in-1-swarm <任务>` 且未临时指定分工时，若当前会话上下文已使用或定义过某个 Rolecast，将自动沿用该配置；若是新会话且本地已有保存的 Rolecast，则会**跟随你的输入语种**弹出询问，列出**最近使用过的 3 个 Rolecast**（默认将最近用过的排在首位 `(Recommended)`，并附带自动路由选项），一点即用。
-- **零打扰自动记忆体验**：当你用自然语言显式为当前任务指定了一套新的多模型分工时，蜂群会**先不打断地直接执行任务**，完成后自动查重并**跟随你的输入语种**弹出保存提议（例如中文输入就用中文问你是否保存为 `Rolecast #n`，并直接告诉你下次用 `/all-in-1-swarm:<n>` 复刻）。在飞书或无头模式下，提议会附在最终回复末尾，仅在你明确回复确认后才写入。
-- 单独发送 `/all-in-1-swarm:<N>` 或 `/all-in-1-swarm:rolecast<N>`（不带任务）可查看分工详情而不立即执行。别名、并发锁与 CLI 用法见 [Rolecast 协议](skills/all-in-1-swarm/references/rolecast-protocol.md)。
+- **智能 Rolecast 快捷选单**：当你直接发送 `/all-in-1-swarm <任务>`（或 `/all-in-1-swarm:evolve <目标>` / `/all-in-1-swarm:optimize <目标>`）且未临时指定分工时，若当前会话上下文已使用或定义过兼容的 Rolecast，将自动沿用该配置；若是新会话且本地已有对应模式的 Rolecast，则会**跟随你的输入语种**弹出询问，列出该模式下**最近使用过的 3 个 Rolecast**（默认将最近用过的排在首位 `(Recommended)`，并附带自动路由选项），一点即用。
+- **零打扰自动记忆体验**：当你用自然语言显式为当前任务（或 Evolve / Optimize 的提案工蜂与盲审验证官）指定了一套新的多模型分工时，蜂群会**先不打断地直接执行**，完成后自动查重并**跟随你的输入语种**弹出保存提议（例如中文输入就用中文问你是否保存为 `Rolecast #n`，并直接给出下次复刻命令）。在飞书或无头模式下，提议会附在最终回复末尾，仅在你明确回复确认后才写入。
+- **Evolve 与 Optimize 同步支持 Rolecast**（`--scope evolve`、`--scope optimize` 或跨模式 `--scope all`）：可记住提案工蜂分工（`structural_rewrite`、`reflective_diff`、`pareto_explore` + `focus_metric`、`research`）、独立盲审验证官席位以及 `profile` 默认配置（`slots`、`research_mode`、`verifier_seats`），同时每次运行依然独立执行实时 preflight 与基线/评估冻结：
+
+```text
+/all-in-1-swarm:evolve:allocate-rolecast 2 Codex (high) 负责 structural_rewrite 与 reflective_diff，Neon (high) 负责按需 research，Claude OAuth 任独立盲审 verifier（2 并发槽位）
+/all-in-1-swarm:evolve:2 提高量表准确率并保持延迟不变
+/all-in-1-swarm:optimize:allocate-rolecast 3 Codex (high) 做聚焦 reflective_diff + Claude 盲审 verifier（1 槽位）
+/all-in-1-swarm:optimize:3 降低解析器 p95 延迟且输出完全一致
+/all-in-1-swarm:evolve:rolecasts
+```
+
+- 单独发送 `/all-in-1-swarm:<N>`、`/all-in-1-swarm:evolve:<N>` 或 `/all-in-1-swarm:optimize:<N>`（不带任务/目标）仅查看分工详情，不会启动任务或占用 Run ID。别名、作用域、并发锁与 CLI 用法见 [Rolecast 协议](skills/all-in-1-swarm/references/rolecast-protocol.md)。
 
 ## 带评分的演化与优化
 
@@ -142,7 +152,9 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 
 ```text
 /all-in-1-swarm:evolve 探索如何改进提示词模板，提高量表评分并保持输出结构
+/all-in-1-swarm:evolve:2 用已保存的 Evolve Rolecast #2 执行探索（也可用 `--rolecast 2`）
 /all-in-1-swarm:optimize 降低解析器的中位延迟，保持输出一致并遵守内存限制
+/all-in-1-swarm:optimize:3 用已保存的 Optimize Rolecast #3 收紧解析器延迟
 ```
 
 首轮提案前，先通过苏格拉底式访谈明确基线、可修改范围、评估器、硬性约束和预算。16 项检查要求总歧义 `A <= 0.20`、评估歧义 `Eval <= 0.25`，并补齐所有必备条件。桌面端逐题提问。飞书、无头模式和 `--fast` 批量提问，采用相同门槛。
