@@ -65,7 +65,7 @@ const TOOLS = [
   {
     name: "coding_agent_run",
     description:
-      "Synchronously run a coding or research task using any ready built-in or custom provider, blocking until exit. Reserve for isolated /swarm workers, background subagents, or CLI calls; from the main coordinator turn prefer non-blocking `coding_agent_start` + `coding_agent_jobs`/`coding_agent_log`/`coding_agent_cancel` so follow-up user messages are never blocked. Supports `'claude-oauth'`, `'grok-oauth'`, `'cursor-oauth'`, `'devin-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`, or custom `<PREFIX>_*` providers from ~/.config/coding-bridge.env. Use `session_id` for `coding_agent_reply` only when the response does not mark the session non-resumable.",
+      "Synchronously run a coding or research task using any ready built-in or custom provider, blocking until exit. Reserve for CLI calls (`~/.local/bin/coding-bridge run` inside isolated `/swarm` workers, since native `/swarm` workers do not have MCP tools) or MCP-enabled background subagents; from the main coordinator turn prefer non-blocking `coding_agent_start` + `coding_agent_jobs`/`coding_agent_log`/`coding_agent_cancel` so follow-up user messages are never blocked. Supports `'claude-oauth'`, `'grok-oauth'`, `'cursor-oauth'`, `'devin-oauth'`, `'anthropic'`, `'xai'`, `'glm'`, `'minimax'`, `'deepseek'`, `'kimi'`, `'qwen'`, `'mimo'`, `'hy4'`, `'openrouter'`, or custom `<PREFIX>_*` providers from ~/.config/coding-bridge.env. Use `session_id` for `coding_agent_reply` only when the response does not mark the session non-resumable.",
     inputSchema: {
       type: "object",
       properties: {
@@ -123,7 +123,7 @@ const TOOLS = [
   {
     name: "coding_agent_reply",
     description:
-      "Synchronously continue an existing session returned by `coding_agent_run` on the same provider, blocking until exit. From the main coordinator turn prefer `coding_agent_start` with `action: 'reply'` (or delegate to an isolated /swarm worker) so user follow-ups stay responsive.",
+      "Synchronously continue an existing session returned by `coding_agent_run` on the same provider, blocking until exit. From the main coordinator turn prefer `coding_agent_start` with `action: 'reply'`, or delegate to an isolated `/swarm` worker using CLI `~/.local/bin/coding-bridge reply` (native `/swarm` workers do not have MCP tools).",
     inputSchema: {
       type: "object",
       properties: {
@@ -173,7 +173,7 @@ const TOOLS = [
   {
     name: "coding_agent_review",
     description:
-      "Synchronously run an independent read-only code review using any ready built-in or custom provider, blocking until exit (ideal inside an isolated Swarm @verifier worker). From the main coordinator turn prefer `coding_agent_start` with `action: 'review'` or delegate to an isolated worker.",
+      "Synchronously run an independent read-only code review using any ready built-in or custom provider, blocking until exit. Inside an isolated `/swarm` worker use CLI `~/.local/bin/coding-bridge review` (native `/swarm` workers do not have MCP tools); from the main coordinator turn prefer `coding_agent_start` with `action: 'review'`.",
     inputSchema: {
       type: "object",
       properties: {

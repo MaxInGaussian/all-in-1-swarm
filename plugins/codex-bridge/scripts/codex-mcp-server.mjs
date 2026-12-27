@@ -32,7 +32,7 @@ const TOOLS = [
   {
     name: "codex_run",
     description:
-      "Synchronously run a new OpenAI Codex coding/research task using the local ChatGPT OAuth session (`codex exec`), blocking until exit. Reserve for isolated /swarm workers, background subagents, or CLI calls; from the main coordinator turn prefer non-blocking `codex_start` + `codex_jobs`/`codex_log`/`codex_cancel` so follow-up user messages are never blocked. Use `thread_id` with `codex_reply` for follow-ups when login identity can be verified. A response with resumable=false requires a new run.",
+      "Synchronously run a new OpenAI Codex coding/research task using the local ChatGPT OAuth session (`codex exec`), blocking until exit. Reserve for CLI calls (`~/.local/bin/codex-bridge run` inside isolated `/swarm` workers, since native `/swarm` workers do not have MCP tools) or MCP-enabled background subagents; from the main coordinator turn prefer non-blocking `codex_start` + `codex_jobs`/`codex_log`/`codex_cancel` so follow-up user messages are never blocked. Use `thread_id` with `codex_reply` for follow-ups when login identity can be verified. A response with resumable=false requires a new run.",
     inputSchema: {
       type: "object",
       properties: {
@@ -94,7 +94,7 @@ const TOOLS = [
   {
     name: "codex_reply",
     description:
-      "Synchronously continue an existing Codex thread returned by `codex_run` or `codex_generate_image`, blocking until exit. From the main coordinator turn prefer `codex_start` with `action: 'reply'` (or delegate to an isolated /swarm worker) so user follow-ups stay responsive.",
+      "Synchronously continue an existing Codex thread returned by `codex_run` or `codex_generate_image`, blocking until exit. From the main coordinator turn prefer `codex_start` with `action: 'reply'`, or delegate to an isolated `/swarm` worker using CLI `~/.local/bin/codex-bridge reply` (native `/swarm` workers do not have MCP tools).",
     inputSchema: {
       type: "object",
       properties: {
@@ -139,7 +139,7 @@ const TOOLS = [
   {
     name: "codex_generate_image",
     description:
-      "Synchronously generate or edit a raster image using Codex CLI's built-in `image_gen` tool (ChatGPT OAuth, no OPENAI_API_KEY needed), blocking until exit. From the main coordinator turn prefer `codex_start` with `action: 'generate_image'` or an isolated /swarm worker so user follow-ups stay responsive.",
+      "Synchronously generate or edit a raster image using Codex CLI's built-in `image_gen` tool (ChatGPT OAuth, no OPENAI_API_KEY needed), blocking until exit. From the main coordinator turn prefer `codex_start` with `action: 'generate_image'`, or delegate to an isolated `/swarm` worker using CLI `~/.local/bin/codex-bridge generate-image` (native `/swarm` workers do not have MCP tools).",
     inputSchema: {
       type: "object",
       properties: {
@@ -207,7 +207,7 @@ const TOOLS = [
   {
     name: "codex_review",
     description:
-      "Synchronously run an independent read-only code review with OpenAI Codex, blocking until exit (ideal inside an isolated Swarm @verifier worker). From the main coordinator turn prefer `codex_start` with `action: 'review'` or delegate to an isolated worker.",
+      "Synchronously run an independent read-only code review with OpenAI Codex, blocking until exit. Inside an isolated `/swarm` worker use CLI `~/.local/bin/codex-bridge review` (native `/swarm` workers do not have MCP tools); from the main coordinator turn prefer `codex_start` with `action: 'review'`.",
     inputSchema: {
       type: "object",
       properties: {
