@@ -249,8 +249,10 @@ test("command parser handles CJK bot mentions, full-width slashes, Chinese alias
 test("Rolecast commands reach the swarm once and preserve task punctuation", () => {
   for (const suffix of [
     ":allocate-rolecast 7 plan then review", ":deallocate-rolecast 7", ":rolecast1",
+    ":list-rolecast", ":list-rolecasts", ":edit-rolecast 7 update reviewer", ":edit-rolecast",
     ":1", ":rolecast-999", ":rolecast-fast_review", ":rolecasts", ":rolecast",
     " rolecast1", " allocate-rolecast plan", " deallocate-rolecast fast_review",
+    " list-rolecast", " edit-rolecast 1 switch model",
   ]) {
     for (const slash of ["/", "／"]) {
       const raw = slash + "all-in-1-swarm" + (slash === "／" ? suffix.replace(":", "：") : suffix);
@@ -288,11 +290,19 @@ test("Rolecast commands reach the swarm once and preserve task punctuation", () 
       `/all-in-1-swarm:${mode} deallocate-rolecast fast_opt`,
       `/all-in-1-swarm:${mode}:rolecasts`,
       `/all-in-1-swarm:${mode} rolecasts`,
+      `/all-in-1-swarm:${mode}:list-rolecast`,
+      `／all-in-1-swarm：${mode}：list-rolecast`,
+      `/all-in-1-swarm-${mode}:list-rolecast`,
+      `/all-in-1-swarm:${mode} list-rolecast`,
+      `/all-in-1-swarm:${mode}:edit-rolecast 2 bump slots`,
+      `/all-in-1-swarm:${mode} edit-rolecast fast_opt bump slots`,
       `/all-in-1-swarm:${mode}:2`,
       `/all-in-1-swarm:${mode}:rolecast2`,
       `/all-in-1-swarm:${mode}:rolecast-fast_opt`,
       `/all-in-1-swarm:${mode} --rolecast 2`,
       `/${mode}:rolecasts`,
+      `/${mode}:list-rolecast`,
+      `/${mode}:edit-rolecast 2`,
       `/${mode}:2`,
     ]) {
       const parsed = parseCommand(raw);

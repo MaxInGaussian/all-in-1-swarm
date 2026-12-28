@@ -1515,16 +1515,22 @@ test("Evolve and Optimize Rolecast recalls preserve run reservation while manage
   });
   t.after(async()=>{await bridge.stop();rmSync(root,{recursive:true,force:true});});
 
-  // 1. Management command `/all-in-1-swarm:optimize:rolecasts` must NOT reserve an evolve run.
-  await bridge.handleIncomingEvent({
-    message_id:"m_rc_list",chat_id:"oc_dm_rc",chat_type:"p2p",sender_id:"ou_owner1",
-    sender_type:"user",message_type:"text",content:"/all-in-1-swarm:optimize:rolecasts",
-  });
-  const listRun=bridge.activeRuns.get("default:oc_dm_rc:ou_owner1");
-  if(listRun?.completionPromise) await listRun.completionPromise;
-  assert.equal(captured.length,1);
-  assert.equal(captured[0],"/all-in-1-swarm:optimize:rolecasts");
-  assert.equal(Object.keys(bridge.state.data.evolveRuns).length,0);
+  // 1. Management commands (`:list-rolecast`, `:edit-rolecast`, `:rolecasts`) must NOT reserve an evolve run.
+  for (const [idx, cmdText] of [
+    [1, "/all-in-1-swarm:optimize:rolecasts"],
+    [2, "/all-in-1-swarm:evolve:list-rolecast"],
+    [3, "/all-in-1-swarm:evolve:edit-rolecast 2 bump slots to 3"],
+  ]) {
+    await bridge.handleIncomingEvent({
+      message_id:`m_rc_mgmt_${idx}`,chat_id:"oc_dm_rc",chat_type:"p2p",sender_id:"ou_owner1",
+      sender_type:"user",message_type:"text",content:cmdText,
+    });
+    const r=bridge.activeRuns.get("default:oc_dm_rc:ou_owner1");
+    if(r?.completionPromise) await r.completionPromise;
+    assert.equal(captured.length,idx);
+    assert.equal(captured[idx-1],cmdText);
+    assert.equal(Object.keys(bridge.state.data.evolveRuns).length,0);
+  }
 
   // 2. Execution recall `/all-in-1-swarm:evolve:2 Raise rubric accuracy` MUST reserve a run ID and forward `--rolecast 2`.
   await bridge.handleIncomingEvent({
@@ -1533,9 +1539,9 @@ test("Evolve and Optimize Rolecast recalls preserve run reservation while manage
   });
   const execRun=bridge.activeRuns.get("default:oc_dm_rc:ou_owner1");
   if(execRun?.completionPromise) await execRun.completionPromise;
-  assert.equal(captured.length,2);
-  assert.match(captured[1],/^\/all-in-1-swarm-evolve --rolecast 2 Raise rubric accuracy\b/);
-  assert.match(captured[1],/all-in-1-swarm rolecast get 2 --scope evolve --json/);
-  assert.match(captured[1],/--run evo-/);
+  assert.equal(captured.length,4);
+  assert.match(captured[3],/^\/all-in-1-swarm-evolve --rolecast 2 Raise rubric accuracy\b/);
+  assert.match(captured[3],/all-in-1-swarm rolecast get 2 --scope evolve --json/);
+  assert.match(captured[3],/--run evo-/);
   assert.equal(Object.keys(bridge.state.data.evolveRuns).length,1);
 });

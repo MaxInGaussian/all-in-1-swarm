@@ -208,12 +208,19 @@ test("slash grammar supports primary, space, IME, alias and inspection forms", t
       ["rolecast-fast_review fix\ntests", { action: "recall", alias: "fast_review", task: "fix\ntests" }],
       ["999", { action: "recall", slot: 999 }], ["rolecast1", { action: "recall", slot: 1 }],
       ["rolecast", { action: "list" }], ["rolecasts", { action: "list" }],
+      ["list-rolecast", { action: "list" }], ["list-rolecasts", { action: "list" }],
+      ["edit-rolecast", { action: "edit" }],
+      ["edit-rolecast 2", { action: "edit", slot: 2 }],
+      ["edit-rolecast 2 switch reviewer", { action: "edit", slot: 2, spec: "switch reviewer" }],
+      ["edit-rolecast rolecast2 switch reviewer", { action: "edit", slot: 2, spec: "switch reviewer" }],
+      ["edit-rolecast fast_review switch reviewer", { action: "edit", alias: "fast_review", spec: "switch reviewer" }],
+      ["edit-rolecast rolecast-fast_review switch reviewer", { action: "edit", alias: "fast_review", spec: "switch reviewer" }],
     ]) {
       const raw = prefix + suffix;
       assert.deepEqual(parseRolecast(raw), { matched: true, scope: "swarm", action: null, slot: null, alias: null, task: "", spec: "", raw, ...expected });
     }
   }
-  for (const suffix of ["0", "1000", "rolecast0", "rolecast-A", "team", "evolve", "optimize", "deallocate-rolecast 1 extra", "allocate-rolecast 0 hello"]) {
+  for (const suffix of ["0", "1000", "rolecast0", "rolecast-A", "team", "evolve", "optimize", "deallocate-rolecast 1 extra", "allocate-rolecast 0 hello", "list-rolecast extra", "edit-rolecast 0 foo", "edit-rolecast 1000 foo", "edit-rolecast BadAlias foo"]) {
     assert.equal(parseRolecast("/all-in-1-swarm:" + suffix).matched, false);
   }
   // Evolve and Optimize scoped Rolecast grammar (colon, legacy hyphen, short prefix, --rolecast flag, and IME)
@@ -232,6 +239,10 @@ test("slash grammar supports primary, space, IME, alias and inspection forms", t
         ["rolecast-fast_opt 降低延迟：p95", { action: "recall", alias: "fast_opt", task: "降低延迟：p95" }],
         ["5", { action: "recall", slot: 5 }],
         ["rolecast", { action: "list" }], ["rolecasts", { action: "list" }],
+        ["list-rolecast", { action: "list" }], ["list-rolecasts", { action: "list" }],
+        ["edit-rolecast", { action: "edit" }],
+        ["edit-rolecast 2 bump slots", { action: "edit", slot: 2, spec: "bump slots" }],
+        ["edit-rolecast fast_opt bump slots", { action: "edit", alias: "fast_opt", spec: "bump slots" }],
       ]) {
         const raw = prefix + suffix;
         assert.deepEqual(parseRolecast(raw), { matched: true, scope: mode, action: null, slot: null, alias: null, task: "", spec: "", raw, ...expected });
@@ -422,4 +433,56 @@ test("scoped Rolecasts support evolve/optimize/all, profile, focus_metric, and l
   tampered.slots["2"].scope = "optimize";
   fs.writeFileSync(store.file, JSON.stringify(tampered, null, 2));
   assert.throws(() => store.list(), { code: "INVALID_ROLECAST_STATE" });
+});
+
+test("edit updates saved Rolecasts in place or across slots, preserves history, and reports occupancy in list", t => {
+  const { cli, env } = fixture(t);
+  const first = cli(["allocate"], { ...spec, alias: "orig" });
+  const used = cli(["use", "1"]);
+  const second = cli(["allocate"], { ...spec, name: "Second", alias: "second", steps: [plan] });
+
+  // 1. In-place partial patch preserves created_at, last_used_at, steps, and updates name/summary.
+  const edited = cli(["edit", "orig", ...args({ name: "Build v2", summary: "Updated summary" })]);
+  assert.equal(edited.slot, 1);
+  assert.equal(edited.alias, "orig");
+  assert.equal(edited.name, "Build v2");
+  assert.equal(edited.summary, "Updated summary");
+  assert.equal(edited.created_at, first.created_at);
+  assert.equal(edited.last_used_at, used.last_used_at);
+  assert.equal(edited.signature, first.signature);
+
+  // 2. Editing steps re-infers topology (hybrid -> pipeline) and recomputes signature.
+  const retopologized = cli(["edit", "1", ...args({ steps: [plan, build] })]);
+  assert.equal(retopologized.topology, "pipeline");
+  assert.notEqual(retopologized.signature, first.signature);
+
+  // 3. Updating scope via CLI flag without JSON body works, and null clears optional alias/profile.
+  const scoped = cli(["edit", "1", "--scope", "all"]);
+  assert.equal(scoped.scope, "all");
+  const cleared = cli(["edit", "1", ...args({ alias: null })]);
+  assert.equal(cleared.alias, undefined);
+  assert.equal(cli(["get", "orig"], undefined, 2).error, "ROLECAST_NOT_FOUND");
+
+  // 4. Moving to a free slot frees the old slot; moving to an occupied slot requires --force.
+  assert.equal(cli(["edit", "1", "--slot", "2"], undefined, 2).error, "SLOT_OCCUPIED");
+  const moved = cli(["edit", "1", "--slot", "5"]);
+  assert.equal(moved.slot, 5);
+  assert.equal(moved.last_used_at, used.last_used_at);
+  assert.equal(cli(["get", "1"], undefined, 2).error, "ROLECAST_NOT_FOUND");
+  assert.equal(cli(["get", "5"]).name, "Build v2");
+
+  // 5. Alias conflict, secret detection, scope mismatch, and empty edit fail closed.
+  assert.equal(cli(["edit", "5", ...args({ alias: "second" })], undefined, 2).error, "ALIAS_CONFLICT");
+  assert.equal(cli(["edit", "5", ...args({ name: "sk-leak1234567890" })], undefined, 2).error, "SECRET_DETECTED");
+  assert.equal(cli(["edit", "5", "--scope", "evolve", ...args({ scope: "optimize" })], undefined, 2).error, "ROLECAST_SCOPE_MISMATCH");
+  assert.equal(cli(["edit", "5", ...args({})], undefined, 2).error, "EMPTY_ROLECAST_EDIT");
+  assert.equal(cli(["edit", "99", ...args({ name: "Missing" })], undefined, 2).error, "ROLECAST_NOT_FOUND");
+  assert.equal(second.slot, 2);
+
+  // 6. Non-JSON list output reports occupied slots and next free slot (#1 since slot 1 moved to 5).
+  const humanList = spawnSync(process.execPath, [admin, "rolecast", "list"], { env, encoding: "utf8" });
+  assert.equal(humanList.status, 0, humanList.stderr);
+  assert.ok(humanList.stdout.includes("#2 (second)"));
+  assert.ok(humanList.stdout.includes("#5 [all]"));
+  assert.ok(humanList.stdout.includes("2 occupied · next free slot: #1"));
 });

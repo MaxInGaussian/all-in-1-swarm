@@ -9,9 +9,10 @@ Pass the original message as one argument to `all-in-1-swarm rolecast parse "<te
 | User input | Coordinator action |
 | --- | --- |
 | `/all-in-1-swarm:allocate-rolecast [slot] <spec>` *(or `:evolve:allocate-rolecast`, `:optimize:allocate-rolecast`)* | Translate the division into the template below (`scope`: `"swarm"`, `"evolve"`, `"optimize"`, or `"all"`). Immediately run `all-in-1-swarm rolecast allocate [--slot N] [--scope <scope>] --json` with the JSON on stdin. Return the actual slot and recall commands for that scope. |
+| `/all-in-1-swarm:list-rolecast` *(aliases `:list-rolecasts`, `:rolecasts`, `:rolecast`; scoped `:evolve:list-rolecast`, `:optimize:list-rolecast`)* | Run `all-in-1-swarm rolecast list [--scope <scope>] --json` (omit `--scope` for top-level `:list-rolecast` so every occupied slot is shown) + `next-slot --json`. Show occupied slots, summaries, and next free slot, then offer interactive inspection/editing (see below). |
+| `/all-in-1-swarm:edit-rolecast [slot_or_alias] [changes]` *(or `:evolve:edit-rolecast`, `:optimize:edit-rolecast`)* | Load the target Rolecast (`rolecast get`), apply requested changes via `all-in-1-swarm rolecast edit <slot_or_alias> [--slot N] [--scope <scope>] --json` (or prompt interactively if slot or changes were omitted), and report the before/after summary. |
 | `/all-in-1-swarm:deallocate-rolecast <slot_or_alias>` *(or `:evolve:deallocate-rolecast`, `:optimize:deallocate-rolecast`)* | Run `all-in-1-swarm rolecast deallocate <slot_or_alias> --json` and report the removed slot. Other numbers stay fixed. |
-| `/all-in-1-swarm:rolecasts` *(or `:evolve:rolecasts`, `:optimize:rolecasts`)* | Run `all-in-1-swarm rolecast list [--scope <scope>] --json`. Show each number, alias, scope, name and summary. |
-| `/all-in-1-swarm:7`, `:rolecast7`, `:rolecast-build-review` *(or `:evolve:7`, `:optimize:7`, `--rolecast 7`)* with no task/goal | Load by number or alias. An empty task/goal means inspect. Print the stages, assignments, optional `profile`, and constraints, then invite the user to supply a task or goal. |
+| `/all-in-1-swarm:7`, `:rolecast7`, `:rolecast-build-review` *(or `:evolve:7`, `:optimize:7`, `--rolecast 7`)* with no task/goal | Load by number or alias. An empty task/goal means inspect. Print the stages, assignments, optional `profile`, and constraints, then invite the user to supply a task or goal (or edit it). |
 | `/all-in-1-swarm:7 <task>` *(or `:evolve:7 <goal>`, `:optimize:7 <goal>`, `--rolecast 7 <goal>`)* | Load the assignment and execute using the Swarm or Evolve/Optimize recall procedure below. |
 
 ### Build the template
@@ -44,7 +45,25 @@ For `evolve` / `optimize` Rolecasts, you may also include an optional top-level 
 
 Each step may have a slug `id` and optional `focus_metric` (<= 80 chars). Worker engines are `native-swarm`, `codex-bridge` and `coding-bridge`. Preserve requested `provider`, `model`, `display_model` and `effort` where supplied. Modes are `readonly` (default, also accepts `read-only`), `accept-edits` and `edit`. Use `instructions` for step-specific guardrails. Never store keys, tokens, run IDs, repository paths, baselines, evaluator rubrics, or credentials.
 
-Both `allocate` and `match` also accept `--args '<json>'`, `--args-file <path>`, and `--scope swarm|evolve|optimize|all`. Omit `--slot` for the lowest free number in 1–999. If `SLOT_OCCUPIED`, `ALIAS_CONFLICT`, or `ROLECAST_SCOPE_MISMATCH` occurs, keep existing records intact and offer another valid choice. Use `--force --slot N` only for an explicitly requested replacement. It cannot take an alias from another slot.
+Both `allocate`, `edit`, and `match` also accept `--args '<json>'`, `--args-file <path>`, and `--scope swarm|evolve|optimize|all`. Omit `--slot` on `allocate` for the lowest free number in 1–999. If `SLOT_OCCUPIED`, `ALIAS_CONFLICT`, or `ROLECAST_SCOPE_MISMATCH` occurs, keep existing records intact and offer another valid choice. Use `--force --slot N` only for an explicitly requested overwrite or slot move. It cannot take an alias from another slot.
+
+## List occupied slots & interactively edit saved Rolecasts
+
+Handles `/all-in-1-swarm:list-rolecast` (and `:list-rolecasts`, `:rolecasts`, `:evolve:list-rolecast`, `:optimize:list-rolecast`) plus `/all-in-1-swarm:edit-rolecast [slot_or_alias] [changes]` without starting a Swarm session or reserving an Evolve run ID:
+
+1. **Show slot occupancy (`:list-rolecast`):**
+   - Top-level `/all-in-1-swarm:list-rolecast` runs `all-in-1-swarm rolecast list --json` (no `--scope` filter, so **all** occupied slots across `swarm`, `evolve`, `optimize`, and `all` are displayed) plus `all-in-1-swarm rolecast next-slot --json`.
+   - Scoped `:evolve:list-rolecast` or `:optimize:list-rolecast` runs `all-in-1-swarm rolecast list --scope <mode> --json` plus `next-slot --json`.
+   - Render a clean table in the user's language showing occupied count, next free slot `#k`, and for every saved Rolecast: `#slot`, `alias`, `scope`, `name`, `topology`, stage/worker chain (with models/efforts and key guardrails), and `last_used_at`.
+2. **Offer immediate editing right after listing** (when at least 1 Rolecast exists):
+   - **Interactive Antigravity desktop (`ask_question` available):** ask a single localized question letting the user select a saved Rolecast to inspect/edit (include up to 3–4 slots directly as options, e.g. `Edit / inspect #<slot> <name>`, plus a `Done (view only)` option and `Allocate a new Rolecast`; users can also type any other slot or alias in `Other`).
+   - **Feishu IM / headless (never call `ask_question`):** append a concise localized footer showing `/all-in-1-swarm:edit-rolecast <N|alias> <changes>` and `/all-in-1-swarm:deallocate-rolecast <N|alias>`.
+3. **Edit a saved Rolecast (`:edit-rolecast` or after selecting a slot from `:list-rolecast`):**
+   - If the slot/alias is omitted (bare `:edit-rolecast`), run step 1 first so the user can choose which slot to edit.
+   - Load the current entry via `all-in-1-swarm rolecast get <slot_or_alias> --json`. If no inline `<changes>` were given, display its full current definition (slot, alias, scope, name, summary, optional `profile`, and every stage/lane with role, task, engine/provider/model/effort, mode, instructions, `focus_metric`) and ask what the user wants to modify.
+   - Translate the user's requested edits into a partial JSON patch containing only changed fields (passing `null` for `alias`, `language`, `profile`, or `topology` clears/re-infers that optional field; changing `steps` without specifying `topology` automatically re-infers `topology`). Never inject secrets or task-specific files.
+   - Persist atomically via `all-in-1-swarm rolecast edit <slot_or_alias> [--slot <newSlot>] [--scope <scope>] --json` (preserves `created_at` and `last_used_at`; pass `--force` only if the user explicitly confirms overwriting an occupied destination slot).
+   - Report a concise before → after diff summary and the recall command(s) for the updated slot and scope.
 
 ## Recall and execute
 

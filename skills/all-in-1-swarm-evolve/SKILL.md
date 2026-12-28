@@ -4,9 +4,9 @@ description: >-
   Run a scored, budgeted Swarm search over a frozen artifact baseline with
   reusable Rolecast worker rosters. Use /all-in-1-swarm:evolve (or legacy
   /all-in-1-swarm-evolve) to explore improvements, recall or manage saved
-  Rolecasts (:evolve:allocate-rolecast, :evolve:deallocate-rolecast,
-  :evolve:rolecasts, :evolve:<N>), or inspect, resume, stop, or apply an
-  existing evolution run.
+  Rolecasts (:evolve:allocate-rolecast, :evolve:list-rolecast,
+  :evolve:edit-rolecast, :evolve:deallocate-rolecast, :evolve:rolecasts,
+  :evolve:<N>), or inspect, resume, stop, or apply an existing evolution run.
 ---
 
 # Scored discovery
@@ -17,7 +17,7 @@ Follow [shared execution rules](../all-in-1-swarm/SKILL.md) for permissions, rea
 
 Follow [Evolve & Optimize Rolecasts](../all-in-1-swarm/references/rolecast-protocol.md#evolve--optimize-rolecasts-scope-evolve--optimize--all) before starting a new run:
 
-- **Manage or inspect:** Route `/all-in-1-swarm:evolve:allocate-rolecast`, `:deallocate-rolecast`, `:rolecasts`, and empty-goal recalls (`:evolve:<N>` / `:evolve:rolecast<N>` / `--rolecast <ref>`) directly to `all-in-1-swarm rolecast` with `--scope evolve` without starting an interview or reserving a run ID.
+- **Manage, list, or edit:** Route `/all-in-1-swarm:evolve:allocate-rolecast`, `:list-rolecast`, `:edit-rolecast`, `:deallocate-rolecast`, `:rolecasts`, and empty-goal recalls (`:evolve:<N>` / `:evolve:rolecast<N>` / `--rolecast <ref>`) directly to `all-in-1-swarm rolecast` with `--scope evolve` (supporting interactive editing after listing) without starting an interview or reserving a run ID.
 - **Explicit recall with a goal** (`:evolve:<N> <goal>`, `:evolve:rolecast-<alias> <goal>`, or `--rolecast <ref> <goal>`): load via `all-in-1-swarm rolecast get <ref> --scope evolve --json`, record usage via `all-in-1-swarm rolecast use <slot> --json`, run fresh live preflight, and map proposer arms, verifier seats, and `profile` (`slots`, `research_mode`, `verifier_seats`) into `init` while completing the full Socratic ambiguity gate.
 - **Plain new run (`/all-in-1-swarm:evolve <goal>` with no Rolecast recall and no new worker division):** reuse any evolve-compatible Rolecast already used in this same conversation session; otherwise run `all-in-1-swarm rolecast recent --scope evolve --limit 3 --json` and present the top 3 MRU Rolecasts (most recent as `(Recommended)`) via `ask_question` in the user's language on interactive desktop (or default to `recent[0]` on Feishu/headless; proceed automatically when `total === 0`).
 - **Auto-save intentional divisions:** when the user intentionally assigns models/providers to two or more Evolve roles in natural language, never interrupt an active round — after the run's final report (or immediately if no goal was given), run `all-in-1-swarm rolecast match --scope evolve --json` and offer to save new templates in the user's language (confirm before persisting on Feishu/headless).

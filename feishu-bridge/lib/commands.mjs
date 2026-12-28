@@ -32,8 +32,8 @@ const COMMAND_ALIASES = new Map([
 
 const ROLECAST_SLOT_RE = /^[1-9]\d{0,2}$/;
 const ROLECAST_ALIAS_RE = /^[a-z][a-z0-9_-]{1,39}$/;
-const ROLECAST_TOKEN = `(?:(?:de)?allocate-rolecast|rolecasts?|(?:rolecast-?)?[1-9]\\d{0,2}|rolecast-[a-z][a-z0-9_-]{1,39})`;
-const ROLECAST_SPACE_TOKEN = `(?:(?:de)?allocate-rolecast|rolecasts?|rolecast-?[1-9]\\d{0,2}|rolecast-[a-z][a-z0-9_-]{1,39}|(?:--|[\\u2014\\u2013])rolecast(?:=|\\s|$))`;
+const ROLECAST_TOKEN = `(?:(?:de)?allocate-rolecast|list-rolecasts?|edit-rolecast|rolecasts?|(?:rolecast-?)?[1-9]\\d{0,2}|rolecast-[a-z][a-z0-9_-]{1,39})`;
+const ROLECAST_SPACE_TOKEN = `(?:(?:de)?allocate-rolecast|list-rolecasts?|edit-rolecast|rolecasts?|rolecast-?[1-9]\\d{0,2}|rolecast-[a-z][a-z0-9_-]{1,39}|(?:--|[\\u2014\\u2013])rolecast(?:=|\\s|$))`;
 const SWARM_COMMAND = new RegExp(
   `^[/／](?:all-in-1-swarm(?:[-:：]\\s*(?:evolve|optimize)(?:[:：]\\s*${ROLECAST_TOKEN}|\\s+${ROLECAST_SPACE_TOKEN})?|[:：]\\s*${ROLECAST_TOKEN})?|swarm|(?:evolve|optimize)(?:[:：]\\s*${ROLECAST_TOKEN}|\\s+${ROLECAST_SPACE_TOKEN})?)(?:\\s|$)`,
   "i"
@@ -99,10 +99,10 @@ export function parseEvolveCommand(rawText) {
     mode = colonMatch[1].toLowerCase();
     const colonTok = colonMatch[2];
     const afterColon = (colonMatch[3] || "").trim();
-    if (colonTok === "allocate-rolecast" || colonTok === "deallocate-rolecast") {
+    if (colonTok === "allocate-rolecast" || colonTok === "deallocate-rolecast" || colonTok === "edit-rolecast") {
       return null;
     }
-    if ((colonTok === "rolecast" || colonTok === "rolecasts") && !afterColon) {
+    if ((colonTok === "rolecast" || colonTok === "rolecasts" || colonTok === "list-rolecast" || colonTok === "list-rolecasts") && !afterColon) {
       return null;
     }
     const ref = parseRolecastRefToken(colonTok, { allowBareSlot: true });
@@ -140,10 +140,10 @@ export function parseEvolveCommand(rawText) {
   let tail = rest;
 
   if (!seenRolecast) {
-    if (firstSplit.token === "allocate-rolecast" || firstSplit.token === "deallocate-rolecast") {
+    if (firstSplit.token === "allocate-rolecast" || firstSplit.token === "deallocate-rolecast" || firstSplit.token === "edit-rolecast") {
       return null;
     }
-    if ((firstSplit.token === "rolecast" || firstSplit.token === "rolecasts") && !afterFirst) {
+    if ((firstSplit.token === "rolecast" || firstSplit.token === "rolecasts" || firstSplit.token === "list-rolecast" || firstSplit.token === "list-rolecasts") && !afterFirst) {
       return null;
     }
     const spaceRef = parseRolecastRefToken(firstSplit.token, { allowBareSlot: false });

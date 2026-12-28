@@ -266,6 +266,62 @@ export class RolecastStore {
     });
   }
 
+  edit(ref, patch = {}, { slot, force = false, scope } = {}) {
+    return this.mutate((slots, now) => {
+      const entry = lookup(slots, ref);
+      fields(patch, SPEC_FIELDS);
+      let cliScope;
+      if (scope !== undefined) {
+        cliScope = normalizeScope(scope);
+        if (patch.scope !== undefined) {
+          requireThat(normalizeScope(patch.scope) === cliScope, "ROLECAST_SCOPE_MISMATCH");
+        }
+      }
+      requireThat(Object.keys(patch).length > 0 || slot !== undefined || cliScope !== undefined, "EMPTY_ROLECAST_EDIT");
+      if (slot !== undefined) {
+        requireThat((typeof slot === "string" || typeof slot === "number") && SLOT.test(slot), "INVALID_SLOT");
+      }
+      const merged = {
+        name: entry.name,
+        ...(entry.alias !== undefined ? { alias: entry.alias } : {}),
+        scope: entry.scope ?? "swarm",
+        ...(entry.language !== undefined ? { language: entry.language } : {}),
+        summary: entry.summary,
+        topology: entry.topology,
+        ...(entry.profile !== undefined ? { profile: entry.profile } : {}),
+        steps: entry.steps,
+      };
+      const clearable = new Set(["alias", "language", "profile", "topology"]);
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === null && clearable.has(key)) delete merged[key];
+        else merged[key] = value;
+      }
+      if (cliScope !== undefined) merged.scope = cliScope;
+      if (patch.steps !== undefined && patch.topology === undefined) delete merged.topology;
+      const spec = normalizeSpec(merged);
+      const dest = slot === undefined ? entry.slot : Number(slot);
+      if (dest !== entry.slot) {
+        requireThat(!slots[dest] || force === true, "SLOT_OCCUPIED");
+      }
+      if (spec.alias) {
+        requireThat(
+          !Object.values(slots).some(item => item.slot !== entry.slot && item.slot !== dest && item.alias === spec.alias),
+          "ALIAS_CONFLICT"
+        );
+      }
+      const updated = {
+        slot: dest,
+        ...spec,
+        created_at: entry.created_at,
+        updated_at: now,
+        ...(entry.last_used_at ? { last_used_at: entry.last_used_at } : {}),
+      };
+      if (dest !== entry.slot) delete slots[entry.slot];
+      slots[dest] = updated;
+      return updated;
+    });
+  }
+
   markUsed(ref) {
     return this.mutate((slots, now) => {
       const entry = lookup(slots, ref);
@@ -359,8 +415,23 @@ function parseRolecastTail({ empty, scope, command, rest, allowBareSlot, allowFl
       spec: rest.slice(prefix?.[0].length ?? 0),
     };
   }
-  if (command === "rolecast" || command === "rolecasts") {
+  if (command === "rolecast" || command === "rolecasts" || command === "list-rolecast" || command === "list-rolecasts") {
     return rest ? empty : { ...result, action: "list" };
+  }
+  if (command === "edit-rolecast") {
+    if (!rest) return { ...result, action: "edit" };
+    const tok = rest.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+    if (!tok) return empty;
+    const rawRef = tok[1];
+    const editSpec = tok[2] ?? "";
+    const stripped = rawRef.replace(/^rolecast-?/, "");
+    if (SLOT.test(stripped) && (rawRef === stripped || /^rolecast-?/.test(rawRef))) {
+      return { ...result, action: "edit", slot: Number(stripped), spec: editSpec };
+    }
+    if ((rawRef === stripped || rawRef.startsWith("rolecast-")) && ALIAS.test(stripped)) {
+      return { ...result, action: "edit", alias: stripped, spec: editSpec };
+    }
+    return empty;
   }
   if (command === "deallocate-rolecast") {
     if (SLOT.test(rest)) return { ...result, action: "deallocate", slot: Number(rest) };

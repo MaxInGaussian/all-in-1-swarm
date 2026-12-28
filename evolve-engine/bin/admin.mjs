@@ -69,14 +69,14 @@ async function rolecast(action, args) {
   const { parseJSON, requireThat } = await import("../lib/canonical.mjs");
   const store = new RolecastStore(state);
   const options = { json: { type: "boolean" } };
-  if (action === "allocate" || action === "match") {
+  if (action === "allocate" || action === "edit" || action === "match") {
     options.args = options["args-file"] = { type: "string" };
   }
-  if (action === "allocate") {
+  if (action === "allocate" || action === "edit") {
     options.slot = { type: "string" };
     options.force = { type: "boolean" };
   }
-  if (["allocate", "get", "list", "recent", "match"].includes(action)) {
+  if (["allocate", "edit", "get", "list", "recent", "match"].includes(action)) {
     options.scope = { type: "string" };
   }
   if (action === "recent") {
@@ -89,28 +89,35 @@ async function rolecast(action, args) {
     else args = ["--", ...args];
   }
   const { values, positionals } = parseArgs({ args, options, allowPositionals: true });
-  function input() {
+  function input(optional = false) {
     const file = values["args-file"];
     requireThat(file === undefined || values.args === undefined, "CONFLICTING_INPUTS");
     if (values.args !== undefined) return parseJSON(values.args);
-    requireThat(file !== undefined || !process.stdin.isTTY, "MISSING_INPUT");
-    return parseJSON(fs.readFileSync(file ?? 0));
+    if (file !== undefined) return parseJSON(fs.readFileSync(file));
+    if (!process.stdin.isTTY) {
+      const raw = fs.readFileSync(0, "utf8");
+      if (raw.trim()) return parseJSON(raw);
+      if (optional) return {};
+      requireThat(false, "MISSING_INPUT");
+    }
+    if (optional) return {};
+    requireThat(false, "MISSING_INPUT");
   }
   function formatEntry(r) {
     const scopeTag = r.scope && r.scope !== "swarm" ? ` [${r.scope}]` : "";
     return `#${r.slot}${r.alias ? " (" + r.alias + ")" : ""}${scopeTag} · ${r.name} · ${r.summary}`;
   }
-  function formatSaved(r) {
+  function formatSaved(r, verb = "Saved") {
     const scope = r.scope || "swarm";
     if (scope === "evolve" || scope === "optimize") {
-      return `Saved Rolecast #${r.slot} [${scope}] · ${r.name}\n/all-in-1-swarm:${scope}:${r.slot} <goal>\n/all-in-1-swarm:${scope}:rolecast${r.slot} <goal>`;
+      return `${verb} Rolecast #${r.slot} [${scope}] · ${r.name}\n/all-in-1-swarm:${scope}:${r.slot} <goal>\n/all-in-1-swarm:${scope}:rolecast${r.slot} <goal>`;
     }
     if (scope === "all") {
-      return `Saved Rolecast #${r.slot} [all] · ${r.name}\n/all-in-1-swarm:${r.slot} <task>\n/all-in-1-swarm:evolve:${r.slot} <goal>\n/all-in-1-swarm:optimize:${r.slot} <goal>`;
+      return `${verb} Rolecast #${r.slot} [all] · ${r.name}\n/all-in-1-swarm:${r.slot} <task>\n/all-in-1-swarm:evolve:${r.slot} <goal>\n/all-in-1-swarm:optimize:${r.slot} <goal>`;
     }
-    return `Saved Rolecast #${r.slot} · ${r.name}\n/all-in-1-swarm:${r.slot} <task>\n/all-in-1-swarm:rolecast${r.slot} <task>`;
+    return `${verb} Rolecast #${r.slot} · ${r.name}\n/all-in-1-swarm:${r.slot} <task>\n/all-in-1-swarm:rolecast${r.slot} <task>`;
   }
-  const expected = action === "deallocate" || action === "get" || action === "use" ? 1 : 0;
+  const expected = action === "deallocate" || action === "get" || action === "use" || action === "edit" ? 1 : 0;
   requireThat(action === "parse" ? positionals.length > 0 : positionals.length === expected, "INVALID_ARGUMENTS");
   let result, display;
   switch (action) {
@@ -122,6 +129,10 @@ async function rolecast(action, args) {
       result = store.allocate(input(), values);
       display = formatSaved(result);
       break;
+    case "edit":
+      result = store.edit(positionals[0], input(values.slot !== undefined || values.scope !== undefined), values);
+      display = formatSaved(result, "Updated");
+      break;
     case "deallocate":
       result = store.deallocate(positionals[0]);
       display = `Removed Rolecast #${result.slot}`;
@@ -129,10 +140,15 @@ async function rolecast(action, args) {
     case "get":
       result = store.get(positionals[0], { scope: values.scope });
       break;
-    case "list":
+    case "list": {
       result = store.list({ scope: values.scope });
-      display = result.map(formatEntry).join("\n") || "No saved Rolecasts";
+      const next = store.nextSlot();
+      const lines = result.map(formatEntry);
+      display = lines.length
+        ? `${lines.join("\n")}\n(${lines.length} occupied · next free slot: ${next ? "#" + next : "none"})`
+        : "No saved Rolecasts";
       break;
+    }
     case "use":
       result = store.markUsed(positionals[0]);
       display = `Marked Rolecast #${result.slot} as used`;
@@ -152,8 +168,8 @@ async function rolecast(action, args) {
       break;
     }
     default:
-      console.log("all-in-1-swarm rolecast next-slot | allocate [--slot N] [--force] [--scope swarm|evolve|optimize|all] | deallocate <slot|alias> | get <slot|alias> [--scope ...] | use <slot|alias> | recent [--scope ...] [--limit N] | list [--scope ...] | parse <text...> | match [--scope ...]");
-      console.log("Use --json for machine output. Supply allocate or match with --args <json>, --args-file <path> or stdin.");
+      console.log("all-in-1-swarm rolecast next-slot | allocate [--slot N] [--force] [--scope swarm|evolve|optimize|all] | edit <slot|alias> [--slot N] [--force] [--scope ...] | deallocate <slot|alias> | get <slot|alias> [--scope ...] | use <slot|alias> | recent [--scope ...] [--limit N] | list [--scope ...] | parse <text...> | match [--scope ...]");
+      console.log("Use --json for machine output. Supply allocate, edit or match with --args <json>, --args-file <path> or stdin.");
       if (!["--help", "-h", "help", undefined].includes(action)) process.exitCode = 2;
       return;
   }

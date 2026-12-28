@@ -12,7 +12,8 @@ description: >-
   provider, keeping Web Search on native Antigravity (Google Search) and
   prioritizing codex_generate_image for raster images. Unified sub-feature
   entrypoints: /all-in-1-swarm:evolve, /all-in-1-swarm:optimize,
-  /all-in-1-swarm:allocate-rolecast, /all-in-1-swarm:deallocate-rolecast,
+  /all-in-1-swarm:allocate-rolecast, /all-in-1-swarm:list-rolecast,
+  /all-in-1-swarm:edit-rolecast, /all-in-1-swarm:deallocate-rolecast,
   /all-in-1-swarm:rolecasts, and /all-in-1-swarm:<N> / /all-in-1-swarm:rolecast<N>.
 ---
 
@@ -20,11 +21,11 @@ description: >-
 
 ## Unified `/all-in-1-swarm:<subcommand>` Routing
 
-- `/all-in-1-swarm:evolve` *(legacy alias `/all-in-1-swarm-evolve`; supports Rolecasts `:evolve:allocate-rolecast`, `:evolve:rolecasts`, `:evolve:<N> <goal>`, `:evolve --rolecast <N|alias> <goal>`)* → follow [Evolve](../all-in-1-swarm-evolve/SKILL.md) for scored discovery over a frozen baseline.
-- `/all-in-1-swarm:optimize` *(legacy alias `/all-in-1-swarm-optimize`; supports Rolecasts `:optimize:allocate-rolecast`, `:optimize:rolecasts`, `:optimize:<N> <goal>`, `:optimize --rolecast <N|alias> <goal>`)* → follow [Optimize](../all-in-1-swarm-optimize/SKILL.md) for bounded refinement of a working baseline.
-- `/all-in-1-swarm:allocate-rolecast`, `/all-in-1-swarm:deallocate-rolecast`, `/all-in-1-swarm:rolecasts`, `/all-in-1-swarm:<N>` / `/all-in-1-swarm:rolecast<N>` → follow [Rolecast protocol](references/rolecast-protocol.md).
+- `/all-in-1-swarm:evolve` *(legacy alias `/all-in-1-swarm-evolve`; supports Rolecasts `:evolve:allocate-rolecast`, `:evolve:list-rolecast`, `:evolve:edit-rolecast`, `:evolve:rolecasts`, `:evolve:<N> <goal>`, `:evolve --rolecast <N|alias> <goal>`)* → follow [Evolve](../all-in-1-swarm-evolve/SKILL.md) for scored discovery over a frozen baseline.
+- `/all-in-1-swarm:optimize` *(legacy alias `/all-in-1-swarm-optimize`; supports Rolecasts `:optimize:allocate-rolecast`, `:optimize:list-rolecast`, `:optimize:edit-rolecast`, `:optimize:rolecasts`, `:optimize:<N> <goal>`, `:optimize --rolecast <N|alias> <goal>`)* → follow [Optimize](../all-in-1-swarm-optimize/SKILL.md) for bounded refinement of a working baseline.
+- `/all-in-1-swarm:allocate-rolecast`, `/all-in-1-swarm:list-rolecast`, `/all-in-1-swarm:edit-rolecast`, `/all-in-1-swarm:deallocate-rolecast`, `/all-in-1-swarm:rolecasts`, `/all-in-1-swarm:<N>` / `/all-in-1-swarm:rolecast<N>` → follow [Rolecast protocol](references/rolecast-protocol.md).
 
-> **Explicit `swarm` tool authorization:** When `/all-in-1-swarm` is invoked for any implementation, review, research, or multi-stage task (including Rolecast recalls `/all-in-1-swarm:<N>` or `/all-in-1-swarm:rolecast<N>`), **you MUST act as the native Antigravity Swarm Coordinator** and explicitly call the `swarm` tool (`title`, `models`, `add`, `status`, `kill`) to run a native Swarm session with the **Swarm UI Overview & Message Board**. Skip starting a Swarm session only for pure Rolecast management queries (`rolecasts`, `deallocate-rolecast`, `allocate-rolecast` without a task, or empty-task Rolecast inspection).
+> **Explicit `swarm` tool authorization:** When `/all-in-1-swarm` is invoked for any implementation, review, research, or multi-stage task (including Rolecast recalls `/all-in-1-swarm:<N>` or `/all-in-1-swarm:rolecast<N>`), **you MUST act as the native Antigravity Swarm Coordinator** and explicitly call the `swarm` tool (`title`, `models`, `add`, `status`, `kill`) to run a native Swarm session with the **Swarm UI Overview & Message Board**. Skip starting a Swarm session only for pure Rolecast management queries (`list-rolecast`, `edit-rolecast`, `rolecasts`, `deallocate-rolecast`, `allocate-rolecast` without a task, or empty-task Rolecast inspection).
 
 ## Step 1: Mandatory Fresh Preflight & Swarm UI Setup
 
@@ -61,7 +62,7 @@ Choose workers under [routing policy](references/routing-policy.md) and [worker 
 
 ## Step 4: Rolecast Division Memory, Auto-Picker & Auto-Save UX
 
-Follow the [Rolecast protocol](references/rolecast-protocol.md) for `/all-in-1-swarm:allocate-rolecast`, `deallocate-rolecast`, `rolecasts`, `rolecast<N>`, `:<N>`, aliases, plain-task Rolecast selection, and intentional natural-language divisions:
+Follow the [Rolecast protocol](references/rolecast-protocol.md) for `/all-in-1-swarm:allocate-rolecast`, `list-rolecast`, `edit-rolecast`, `deallocate-rolecast`, `rolecasts`, `rolecast<N>`, `:<N>`, aliases, plain-task Rolecast selection, and intentional natural-language divisions:
 
 1. **Plain `/all-in-1-swarm <task>` (no explicit Rolecast recall and no new worker division in this message):**
    - If a Rolecast was already used or allocated earlier in **this same conversation session**, automatically reuse that same-session Rolecast (refresh recency with `all-in-1-swarm rolecast use <slot> --json`) without re-asking.

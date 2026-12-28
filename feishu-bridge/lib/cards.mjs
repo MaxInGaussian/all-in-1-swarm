@@ -941,7 +941,7 @@ export function buildHelpCard({ allowWorkspaces = false, maxCardBytes = DEFAULT_
     "- `/all-in-1-swarm:evolve resume [--run ID] [clarification]` — Refresh readiness or resolve deadlock",
     "- `/all-in-1-swarm:evolve stop [--run ID]` — Durably pause a run (send `/stop` first if a turn is active)",
     "- `/all-in-1-swarm:evolve apply [--run ID]` — Review best pick digest & confirm apply (never auto-applies)",
-    "*(Rolecasts work across Swarm, Evolve & Optimize: `/all-in-1-swarm:allocate-rolecast`, `/all-in-1-swarm:<N>`, `/all-in-1-swarm:evolve:<N> <goal>`, `/all-in-1-swarm:optimize:<N> <goal>`, `/all-in-1-swarm:evolve:rolecasts`, and legacy `/all-in-1-swarm-evolve` / `/all-in-1-swarm-optimize`. Reply in plain text during interviews.)*"
+    "*(Rolecasts work across Swarm, Evolve & Optimize: `/all-in-1-swarm:allocate-rolecast`, `/all-in-1-swarm:list-rolecast`, `/all-in-1-swarm:edit-rolecast`, `/all-in-1-swarm:<N>`, `/all-in-1-swarm:evolve:<N> <goal>`, `/all-in-1-swarm:optimize:<N> <goal>`, and legacy `/all-in-1-swarm-evolve` / `/all-in-1-swarm-optimize`. Reply in plain text during interviews.)*"
   );
 
   return buildNoticeCard({

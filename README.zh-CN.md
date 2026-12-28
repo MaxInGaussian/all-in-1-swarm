@@ -83,18 +83,20 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 - **专业化路由** —— 网页搜索固定走 Antigravity 原生 Google 搜索；位图生成优先交给 Codex `image_gen`。
 - **优雅降级与原生 `/swarm` 回退** —— 每次调用都会实时预检，严格跳过未登录 OAuth 或未配置 API Key 的后端（绝不派发未就绪的工蜂）；当所有外部模型都未登录/未配置时，自动无缝回退到 Antigravity 原生 `/swarm`。
 
-## 🚀 v2.0.0 核心升级 —— 统一 `/all-in-1-swarm:<子功能>` 入口、Rolecast 分工记忆与非阻塞蜂群
+## 🚀 v2.2 核心升级 —— 统一 `/all-in-1-swarm:<子功能>` 入口、全模式 Rolecast 与交互式槽位管理
 
-`v2.0.0` 将所有子能力统一收口到 `/all-in-1-swarm:<子功能>` 命名空间（完整向后兼容旧版 `/all-in-1-swarm-evolve` 与 `/all-in-1-swarm-optimize`），首创 **Rolecast** 可复用多模型分工记忆，新增 **非阻塞异步桥接任务**（`codex_start`/`coding_agent_start` + `*_jobs`/`*_log`/`*_cancel`，用户追问不再被长时间 CLI 阻塞），并确保原生 **Swarm UI**（`swarm_pane` + `open_board` + `@monitor`）与升级目录始终干净可用。
+`v2.x` 将所有子能力统一收口到 `/all-in-1-swarm:<子功能>` 命名空间（完整向后兼容旧版 `/all-in-1-swarm-evolve` 与 `/all-in-1-swarm-optimize`），首创跨 **Swarm / Evolve / Optimize** 的 **Rolecast** 可复用多模型分工记忆，新增 `/all-in-1-swarm:list-rolecast` 占位一览与交互式原地编辑（`/all-in-1-swarm:edit-rolecast`）、**非阻塞异步桥接任务**（`codex_start`/`coding_agent_start` + `*_jobs`/`*_log`/`*_cancel`）、`/swarm` 外部模型工蜂 CLI 启动器直连，并确保原生 **Swarm UI**（`swarm_pane` + `open_board` + `@monitor`）与升级目录始终干净可用。
 
 | 统一入口 | 作用 |
 | :--- | :--- |
 | `/all-in-1-swarm <任务>` | 拉起多模型原生 Swarm 与实时 Swarm UI 看板 |
 | `/all-in-1-swarm:allocate-rolecast [编号] <分工>` | 将多阶段 / 并行工蜂分工保存至编号槽位（`1..999`，省略编号自动选最小空位） |
+| `/all-in-1-swarm:list-rolecast` *（别名 `:rolecasts`）* | 查看当前所有已占用的 Rolecast 槽位、作用域、分工链与下一个空闲编号，并可直接点选进一步编辑 |
+| `/all-in-1-swarm:edit-rolecast <编号\|别名> [修改说明]` | 原地编辑已存 Rolecast 的阶段、模型、推理强度、护栏、别名、作用域、`profile` 或迁移槽位 |
 | `/all-in-1-swarm:<N> <任务>` *（或 `/all-in-1-swarm:rolecast<N> <任务>`）* | 一键复刻 Rolecast `#N` 的阶段、模型、推理强度与护栏来执行 `<任务>` |
-| `/all-in-1-swarm:rolecasts` / `/all-in-1-swarm:deallocate-rolecast <编号\|别名>` | 查看全部已保存 Rolecast，或移除指定槽位（绝不重排其他编号） |
-| `/all-in-1-swarm:evolve <目标>` *（兼容 `/all-in-1-swarm-evolve`）* | 基于冻结基线的带评分多岛群演化探索 |
-| `/all-in-1-swarm:optimize <目标>` *（兼容 `/all-in-1-swarm-optimize`）* | 围绕可用基线的聚焦信赖域精调优化 |
+| `/all-in-1-swarm:deallocate-rolecast <编号\|别名>` | 移除指定槽位（绝不重排其他编号） |
+| `/all-in-1-swarm:evolve <目标>` *（或 `:evolve:<N>`，兼容 `/all-in-1-swarm-evolve`）* | 基于冻结基线的带评分多岛群演化探索（支持 Rolecast 记忆） |
+| `/all-in-1-swarm:optimize <目标>` *（或 `:optimize:<N>`，兼容 `/all-in-1-swarm-optimize`）* | 围绕可用基线的聚焦信赖域精调优化（支持 Rolecast 记忆） |
 
 ## 🎭 Rolecast —— 可复用的多模型分工记忆（真正实现 `1 + 1 > 2`）
 
@@ -127,10 +129,13 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 ```text
 /all-in-1-swarm:allocate-rolecast 1 用 Neon (high) 写方案初稿，Astra (high) 审方案（没有阻塞性 bug 就放行，不要抠细节），Neon (high) 定稿，Astra (high) 实现代码并跑测试，Neon (high) 独立验收
 /all-in-1-swarm:1 给登录鉴权加上并发安全的 Token 刷新机制并补齐单测
+/all-in-1-swarm:list-rolecast
+/all-in-1-swarm:edit-rolecast 1 把第 2 阶段审稿模型改为 Claude Opus (high)，作用域改为 all
 /all-in-1-swarm:rolecast1
-/all-in-1-swarm:rolecasts
 /all-in-1-swarm:deallocate-rolecast 1
 ```
+
+- **占位一览与交互式编辑（`/all-in-1-swarm:list-rolecast` & `:edit-rolecast`）**：随时输入 `/all-in-1-swarm:list-rolecast` 查看当前所有在占位的 Rolecast 槽位（编号、别名、作用域 `swarm`/`evolve`/`optimize`/`all`、分工链、最近使用时间及下一个空闲槽位），并在桌面端直接点选任意已有 Rolecast 进行详情查看或原地修改（改阶段、换模型/推理强度、调护栏、改别名/作用域/`profile` 或迁移槽位，底层走原子化 `all-in-1-swarm rolecast edit`，自动保留创建时间与最近使用记录）；也可直接一行编辑 `/all-in-1-swarm:edit-rolecast <编号|别名> <修改要求>`（同样支持 `:evolve:list-rolecast`、`:optimize:list-rolecast`）。
 
 - **智能 Rolecast 快捷选单**：当你直接发送 `/all-in-1-swarm <任务>`（或 `/all-in-1-swarm:evolve <目标>` / `/all-in-1-swarm:optimize <目标>`）且未临时指定分工时，若当前会话上下文已使用或定义过兼容的 Rolecast，将自动沿用该配置；若是新会话且本地已有对应模式的 Rolecast，则会**跟随你的输入语种**弹出询问，列出该模式下**最近使用过的 3 个 Rolecast**（默认将最近用过的排在首位 `(Recommended)`，并附带自动路由选项），一点即用。
 - **零打扰自动记忆体验**：当你用自然语言显式为当前任务（或 Evolve / Optimize 的提案工蜂与盲审验证官）指定了一套新的多模型分工时，蜂群会**先不打断地直接执行**，完成后自动查重并**跟随你的输入语种**弹出保存提议（例如中文输入就用中文问你是否保存为 `Rolecast #n`，并直接给出下次复刻命令）。在飞书或无头模式下，提议会附在最终回复末尾，仅在你明确回复确认后才写入。
@@ -141,7 +146,8 @@ irm https://raw.githubusercontent.com/MaxInGaussian/all-in-1-swarm/main/install.
 /all-in-1-swarm:evolve:2 提高量表准确率并保持延迟不变
 /all-in-1-swarm:optimize:allocate-rolecast 3 Codex (high) 做聚焦 reflective_diff + Claude 盲审 verifier（1 槽位）
 /all-in-1-swarm:optimize:3 降低解析器 p95 延迟且输出完全一致
-/all-in-1-swarm:evolve:rolecasts
+/all-in-1-swarm:evolve:list-rolecast
+/all-in-1-swarm:evolve:edit-rolecast 2 将并发槽位调到 3 并增加第 2 个独立盲审 verifier 席位
 ```
 
 - 单独发送 `/all-in-1-swarm:<N>`、`/all-in-1-swarm:evolve:<N>` 或 `/all-in-1-swarm:optimize:<N>`（不带任务/目标）仅查看分工详情，不会启动任务或占用 Run ID。别名、作用域、并发锁与 CLI 用法见 [Rolecast 协议](skills/all-in-1-swarm/references/rolecast-protocol.md)。

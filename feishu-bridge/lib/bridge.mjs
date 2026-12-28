@@ -1832,7 +1832,7 @@ export class FeishuBridge {
         template: "indigo",
         body:
           `- \`${cmd} <goal>\` — Start batched interview → live round scores → best pick\n` +
-          `- \`/all-in-1-swarm:${parsed.mode}:<N> <goal>\` / \`/all-in-1-swarm:${parsed.mode}:rolecasts\` — Recall or manage saved ${parsed.mode} Rolecasts\n` +
+          `- \`/all-in-1-swarm:${parsed.mode}:<N> <goal>\` / \`/all-in-1-swarm:${parsed.mode}:list-rolecast\` / \`edit-rolecast\` — Recall, inspect, or edit saved ${parsed.mode} Rolecasts\n` +
           `- \`${cmd} log|report|why|budget [--run ID]\` — Public evidence and costs\n` +
           `- \`${cmd} status [--run ID]\` — Instant score progression card\n` +
           `- \`${cmd} resume [--run ID] [clarification]\` — Resume or resolve deadlock\n` +

@@ -85,18 +85,20 @@ and seeds `~/.config/coding-bridge.env` at `0600` — never overwriting credenti
 - **Specialized routing** — web search stays on Antigravity's native Google Search; raster images go to Codex `image_gen`.
 - **Graceful degradation & native `/swarm` fallback** — fresh preflight on every run skips unlogged-in OAuth or missing-key providers (never spawning broken workers), and falls back seamlessly to Antigravity's original native `/swarm` if zero external providers are ready.
 
-## 🚀 What's New in v2.0.0 — Unified `/all-in-1-swarm:<subcommand>`, Rolecast & Non-Blocking Swarm
+## 🚀 What's New in v2.2 — Unified `/all-in-1-swarm:<subcommand>`, Rolecast (Swarm + Evolve + Optimize) & Interactive Slot Management
 
-`v2.0.0` unifies all sub-features under the `/all-in-1-swarm:<subcommand>` namespace (keeping legacy `/all-in-1-swarm-evolve` and `/all-in-1-swarm-optimize` 100% compatible), introduces **Rolecast** reusable worker division-of-labor memory, adds **non-blocking async bridge jobs** (`codex_start`/`coding_agent_start` + `*_jobs`/`*_log`/`*_cancel` so follow-up user messages are never queued behind long CLI runs), and keeps native **Swarm UI** (`swarm_pane` + `open_board` + `@monitor`) clean across upgrades.
+The `v2.x` series unifies all sub-features under `/all-in-1-swarm:<subcommand>` (keeping legacy `/all-in-1-swarm-evolve` and `/all-in-1-swarm-optimize` 100% compatible), introduces **Rolecast** reusable worker division-of-labor memory across **Swarm, Evolve, and Optimize** with `/all-in-1-swarm:list-rolecast` slot occupancy inspection and in-place interactive editing (`/all-in-1-swarm:edit-rolecast`), adds **non-blocking async bridge jobs** (`codex_start`/`coding_agent_start` + `*_jobs`/`*_log`/`*_cancel`), routes `/swarm` external-bridge workers through the installed CLI launchers (`codex-bridge` / `coding-bridge`), and keeps native **Swarm UI** (`swarm_pane` + `open_board` + `@monitor`) clean across upgrades.
 
 | Entrypoint | Purpose |
 | :--- | :--- |
 | `/all-in-1-swarm <task>` | Run a multi-model native Swarm with live Swarm UI Overview & Message Board |
 | `/all-in-1-swarm:allocate-rolecast [N] <division>` | Save a reusable multi-stage / parallel worker division into slot `N` (`1..999`, or lowest free slot) |
+| `/all-in-1-swarm:list-rolecast` *(alias `:rolecasts`)* | Inspect all occupied Rolecast slots (`1..999`, scope, stages, last used, next free slot) and interactively edit any saved Rolecast |
+| `/all-in-1-swarm:edit-rolecast <N\|alias> [changes]` | Edit an existing Rolecast's stages, models, efforts, guardrails, scope, alias, `profile`, or slot number in place |
 | `/all-in-1-swarm:<N> <task>` *(or `/all-in-1-swarm:rolecast<N> <task>`)* | Recall Rolecast `#N` and execute `<task>` with its exact stages, models, efforts & guardrails |
-| `/all-in-1-swarm:rolecasts` / `/all-in-1-swarm:deallocate-rolecast <N\|alias>` | List saved Rolecasts or remove one without renumbering other slots |
-| `/all-in-1-swarm:evolve <goal>` *(legacy `/all-in-1-swarm-evolve`)* | Scored multi-island discovery over a frozen baseline |
-| `/all-in-1-swarm:optimize <goal>` *(legacy `/all-in-1-swarm-optimize`)* | Focused trust-region refinement around a working baseline |
+| `/all-in-1-swarm:deallocate-rolecast <N\|alias>` | Remove a saved Rolecast slot without renumbering other slots |
+| `/all-in-1-swarm:evolve <goal>` *(or `:evolve:<N>`, legacy `/all-in-1-swarm-evolve`)* | Scored multi-island discovery over a frozen baseline (with scoped Rolecast support) |
+| `/all-in-1-swarm:optimize <goal>` *(or `:optimize:<N>`, legacy `/all-in-1-swarm-optimize`)* | Focused trust-region refinement around a working baseline (with scoped Rolecast support) |
 
 ## 🎭 Rolecast — Reusable Division-of-Labor Memory (`1 + 1 > 2`)
 
@@ -129,10 +131,13 @@ Save it once and reuse it forever on any task:
 ```text
 /all-in-1-swarm:allocate-rolecast 1 Use Gemini 4 Neon (high) to draft the spec, GPT-6.3-Astra (high) to review (approve unless there is a blocking bug — no nitpicking), Gemini 4 Neon (high) to finalize the spec, GPT-6.3-Astra (high) to implement & test, and Gemini 4 Neon (high) to verify & accept
 /all-in-1-swarm:1 Build OAuth token refresh with race-free locking and unit tests
+/all-in-1-swarm:list-rolecast
+/all-in-1-swarm:edit-rolecast 1 Switch Stage 2 reviewer to Claude Opus (high) and change scope to all
 /all-in-1-swarm:rolecast1
-/all-in-1-swarm:rolecasts
 /all-in-1-swarm:deallocate-rolecast 1
 ```
+
+- **Slot Occupancy & Interactive Editing (`/all-in-1-swarm:list-rolecast` & `:edit-rolecast`)**: Run `/all-in-1-swarm:list-rolecast` anytime to see every occupied slot (`1..999`), its scope (`swarm`/`evolve`/`optimize`/`all`), worker stages, last-used time, and the next free slot — then pick any saved Rolecast right from the prompt to inspect or edit its models, efforts, guardrails, alias, scope, `profile`, or slot number (preserving creation & MRU history via atomic `all-in-1-swarm rolecast edit`). You can also edit directly in one line with `/all-in-1-swarm:edit-rolecast <N|alias> <changes>` (or scoped `:evolve:list-rolecast` / `:optimize:list-rolecast`).
 
 - **Smart Rolecast Auto-Picker**: When you run plain `/all-in-1-swarm <task>` (or `/all-in-1-swarm:evolve <goal>` / `/all-in-1-swarm:optimize <goal>`) without specifying a division, it automatically reuses any compatible Rolecast already active in the current session — or, in a fresh session with saved Rolecasts for that mode, prompts you with your **3 most recently used Rolecasts** (defaulting `(Recommended)` to the most recently used one, plus an auto-route option) in your input language.
 - **Zero-friction Auto-Save UX**: Whenever you intentionally describe a new multi-model division in natural language alongside a task (or Evolve/Optimize worker/verifier split), Swarm executes without interrupting upfront, then automatically offers to save your division as the next free Rolecast `#n` — **in the same language you wrote** — showing the exact recall command to replay it next time. On Feishu/headless sessions, the offer is appended to the final reply and only saved after explicit follow-up confirmation.
@@ -143,7 +148,8 @@ Save it once and reuse it forever on any task:
 /all-in-1-swarm:evolve:2 Raise rubric accuracy while keeping latency flat
 /all-in-1-swarm:optimize:allocate-rolecast 3 Codex (high) reflective_diff + Claude blind verifier (1 slot)
 /all-in-1-swarm:optimize:3 Cut p95 parser latency without changing output
-/all-in-1-swarm:evolve:rolecasts
+/all-in-1-swarm:evolve:list-rolecast
+/all-in-1-swarm:evolve:edit-rolecast 2 Increase slots to 3 and add a second blind verifier seat
 ```
 
 - Sending `/all-in-1-swarm:<N>`, `/all-in-1-swarm:evolve:<N>`, or `/all-in-1-swarm:optimize:<N>` with no task/goal inspects the saved Rolecast without executing or reserving a run. Full aliases, locking, scopes, and CLI usage: [Rolecast protocol](skills/all-in-1-swarm/references/rolecast-protocol.md).
