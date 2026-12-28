@@ -196,7 +196,10 @@ test("reject secrets without echoing input and fail closed on invalid schemas or
 
 test("slash grammar supports primary, space, IME, alias and inspection forms", t => {
   const { cli } = fixture(t);
-  for (const prefix of ["/all-in-1-swarm:", "/all-in-1-swarm ", "／all-in-1-swarm：", "／all-in-1-swarm "]) {
+  for (const prefix of [
+    "/all-in-1-swarm:", "/all-in-1-swarm :", "/all-in-1-swarm : ", "/all-in-1-swarm ",
+    "／all-in-1-swarm：", "／all-in-1-swarm ：", "／all-in-1-swarm ",
+  ]) {
     for (const [suffix, expected] of [
       ["allocate-rolecast 2 plan then build", { action: "allocate", slot: 2, spec: "plan then build" }],
       ["allocate-rolecast plan then build", { action: "allocate", spec: "plan then build" }],
@@ -223,11 +226,12 @@ test("slash grammar supports primary, space, IME, alias and inspection forms", t
   for (const suffix of ["0", "1000", "rolecast0", "rolecast-A", "team", "evolve", "optimize", "deallocate-rolecast 1 extra", "allocate-rolecast 0 hello", "list-rolecast extra", "edit-rolecast 0 foo", "edit-rolecast 1000 foo", "edit-rolecast BadAlias foo"]) {
     assert.equal(parseRolecast("/all-in-1-swarm:" + suffix).matched, false);
   }
-  // Evolve and Optimize scoped Rolecast grammar (colon, legacy hyphen, short prefix, --rolecast flag, and IME)
+  // Evolve and Optimize scoped Rolecast grammar (colon, space-before-colon, legacy hyphen, short prefix, --rolecast flag, and IME)
   for (const mode of ["evolve", "optimize"]) {
     for (const prefix of [
-      `/all-in-1-swarm:${mode}:`, `/all-in-1-swarm-${mode}:`, `/${mode}:`,
-      `／all-in-1-swarm：${mode}：`, `／all-in-1-swarm-${mode}：`, `／${mode}：`,
+      `/all-in-1-swarm:${mode}:`, `/all-in-1-swarm :${mode}:`, `/all-in-1-swarm :${mode} :`,
+      `/all-in-1-swarm-${mode}:`, `/all-in-1-swarm-${mode} :`, `/${mode}:`, `/${mode} :`,
+      `／all-in-1-swarm：${mode}：`, `／all-in-1-swarm ：${mode} ：`, `／all-in-1-swarm-${mode}：`, `／${mode}：`,
     ]) {
       for (const [suffix, expected] of [
         ["allocate-rolecast 2 Codex diff + Claude judge", { action: "allocate", slot: 2, spec: "Codex diff + Claude judge" }],

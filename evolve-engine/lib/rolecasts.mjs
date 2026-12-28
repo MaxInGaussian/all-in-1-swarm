@@ -472,7 +472,7 @@ export function parseRolecast(raw) {
   const trimmed = typeof raw === "string" ? raw.trim() : "";
   if (!trimmed) return empty;
   const scoped = trimmed.match(
-    /^[/／](?:all-in-1-swarm(?:[-:：]\s*|\s+))?(evolve|optimize)(?:([:：])\s*(\S+)|\s+(\S+))(?:\s+([\s\S]*))?$/i
+    /^[/／](?:all-in-1-swarm(?:(?:\s*[:：]|-)\s*|\s+))?(evolve|optimize)(?:\s*([:：])\s*(\S+)|\s+(\S+))(?:\s+([\s\S]*))?$/i
   );
   if (scoped) {
     const scope = scoped[1].toLowerCase();
@@ -486,7 +486,7 @@ export function parseRolecast(raw) {
       allowFlag: !hasColon,
     });
   }
-  const base = trimmed.match(/^[/／]all-in-1-swarm(?:[:：]\s*|\s+)(\S+)(?:\s+([\s\S]*))?$/i);
+  const base = trimmed.match(/^[/／]all-in-1-swarm(?:\s*[:：]\s*|\s+)(\S+)(?:\s+([\s\S]*))?$/i);
   if (!base) return empty;
   return parseRolecastTail({
     empty,

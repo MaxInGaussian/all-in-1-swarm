@@ -4,7 +4,7 @@ A Rolecast is a reusable division of labor. It records stages, parallel lanes, w
 
 ## Recognize and route commands
 
-Pass the original message as one argument to `all-in-1-swarm rolecast parse "<text>" --json` using an argument array or safe quoting. Never evaluate user text as shell code. The result contains `matched`, `scope` (`"swarm"`, `"evolve"`, or `"optimize"`), `action`, `slot`, `alias`, `task`, `spec` and `raw`. A space can replace the colon (for `evolve` / `optimize`, bare numeric slots require a colon such as `:evolve:2`, or use `:evolve rolecast2` / `:evolve --rolecast 2`). Full-width `／` and `：` and legacy `/all-in-1-swarm-evolve:...` / `/all-in-1-swarm-optimize:...` prefixes also work. For malformed management requests or an empty allocation spec, show the syntax and leave state unchanged.
+Pass the original message as one argument to `all-in-1-swarm rolecast parse "<text>" --json` using an argument array or safe quoting. Never evaluate user text as shell code. The result contains `matched`, `scope` (`"swarm"`, `"evolve"`, or `"optimize"`), `action`, `slot`, `alias`, `task`, `spec` and `raw`. Optional spaces around `:` (such as `/all-in-1-swarm :list-rolecast` or `/all-in-1-swarm :2 <task>` from Antigravity slash autocomplete) and spaces replacing the colon (for `evolve` / `optimize`, bare numeric slots require a colon such as `:evolve:2` or `:evolve :2`, or use `:evolve rolecast2` / `:evolve --rolecast 2`) are accepted seamlessly. Full-width `／` and `：` and legacy `/all-in-1-swarm-evolve:...` / `/all-in-1-swarm-optimize:...` prefixes also work. For malformed management requests or an empty allocation spec, show the syntax and leave state unchanged.
 
 | User input | Coordinator action |
 | --- | --- |

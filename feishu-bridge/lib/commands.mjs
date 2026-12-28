@@ -34,6 +34,14 @@ const ROLECAST_SLOT_RE = /^[1-9]\d{0,2}$/;
 const ROLECAST_ALIAS_RE = /^[a-z][a-z0-9_-]{1,39}$/;
 const ROLECAST_TOKEN = `(?:(?:de)?allocate-rolecast|list-rolecasts?|edit-rolecast|rolecasts?|(?:rolecast-?)?[1-9]\\d{0,2}|rolecast-[a-z][a-z0-9_-]{1,39})`;
 const ROLECAST_SPACE_TOKEN = `(?:(?:de)?allocate-rolecast|list-rolecasts?|edit-rolecast|rolecasts?|rolecast-?[1-9]\\d{0,2}|rolecast-[a-z][a-z0-9_-]{1,39}|(?:--|[\\u2014\\u2013])rolecast(?:=|\\s|$))`;
+const SWARM_COLON_SUB_RE = new RegExp(
+  `^(\\/all-in-1-swarm)\\s+[:：]\\s*(?=(?:evolve|optimize|${ROLECAST_TOKEN})(?:\\s|$|[:：]))`,
+  "i"
+);
+const EVOLVE_COLON_SUB_RE = new RegExp(
+  `^(\\/(?:all-in-1-swarm[-:]\\s*)?(?:evolve|optimize))\\s+[:：]\\s*(?=${ROLECAST_TOKEN}(?:\\s|$))`,
+  "i"
+);
 const SWARM_COMMAND = new RegExp(
   `^[/／](?:all-in-1-swarm(?:[-:：]\\s*(?:evolve|optimize)(?:[:：]\\s*${ROLECAST_TOKEN}|\\s+${ROLECAST_SPACE_TOKEN})?|[:：]\\s*${ROLECAST_TOKEN})?|swarm|(?:evolve|optimize)(?:[:：]\\s*${ROLECAST_TOKEN}|\\s+${ROLECAST_SPACE_TOKEN})?)(?:\\s|$)`,
   "i"
@@ -71,7 +79,9 @@ function normalizeMobileCommandText(rawText) {
     text = "/" + text.slice(1);
   }
   return text
+    .replace(SWARM_COLON_SUB_RE, "$1:")
     .replace(/^(\/all-in-1-swarm)：/i, "$1:")
+    .replace(EVOLVE_COLON_SUB_RE, "$1:")
     .replace(/^(\/(?:all-in-1-swarm[-:]\s*)?(?:evolve|optimize))：/i, "$1:");
 }
 
@@ -711,7 +721,8 @@ export function buildFreshSessionPrompt(userText, { autoSwarmPrefix = true } = {
   const trimmed = String(userText || "").trim();
   if (!trimmed) return "";
   if (!autoSwarmPrefix) return trimmed;
-  if (SWARM_COMMAND.test(trimmed)) return normalizeMobileCommandText(trimmed);
+  const normalized = normalizeMobileCommandText(trimmed);
+  if (SWARM_COMMAND.test(normalized)) return normalized;
   return `/all-in-1-swarm ${trimmed}`;
 }
 

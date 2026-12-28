@@ -262,21 +262,47 @@ test("Rolecast commands reach the swarm once and preserve task punctuation", () 
       assert.equal(command.explicitSwarm, true, raw);
       assert.equal(command.text, canonical);
       assert.equal(buildFreshSessionPrompt(raw), canonical);
+      if (suffix.startsWith(":")) {
+        const spacedRaw = slash + "all-in-1-swarm " + (slash === "／" ? suffix.replace(":", "：") : suffix);
+        const spacedCmd = parseCommand(spacedRaw);
+        assert.equal(spacedCmd.type, "message", spacedRaw);
+        assert.equal(spacedCmd.explicitSwarm, true, spacedRaw);
+        assert.equal(spacedCmd.text, canonical, spacedRaw);
+        assert.equal(buildFreshSessionPrompt(spacedRaw), canonical, spacedRaw);
+      }
     }
   }
   assert.equal(parseCommand("／all-in-1-swarm：1 检查：甲／乙").text, "/all-in-1-swarm:1 检查：甲／乙");
+  assert.equal(parseCommand("/all-in-1-swarm : hello").explicitSwarm, true);
+  assert.equal(parseCommand("/all-in-1-swarm : hello").text, "/all-in-1-swarm : hello");
   for (const suffix of [":1bad", ":1000", ":rolecast-", ":other"]) {
     assert.equal(parseCommand("/all-in-1-swarm" + suffix).explicitSwarm, false);
   }
   for (const raw of [
     "/all-in-1-swarm:evolve Improve throughput",
+    "/all-in-1-swarm :evolve Improve throughput",
     "／all-in-1-swarm：evolve Improve throughput",
+    "／all-in-1-swarm ：evolve Improve throughput",
     "/all-in-1-swarm:optimize Tighten latency",
+    "/all-in-1-swarm :optimize Tighten latency",
     "／all-in-1-swarm：optimize status --run evo-1",
+    "/all-in-1-swarm :optimize status --run evo-1",
   ]) {
     const parsed = parseCommand(raw);
     assert.equal(parsed.type, "evolve", raw);
     assert.equal(parsed.mode, raw.includes("optimize") ? "optimize" : "evolve");
+  }
+  for (const raw of [
+    "/all-in-1-swarm :evolve :2 Raise rubric accuracy",
+    "/all-in-1-swarm :evolve:2 Raise rubric accuracy",
+    "/all-in-1-swarm-evolve :2 Raise rubric accuracy",
+    "/evolve :2 Raise rubric accuracy",
+    "／all-in-1-swarm ：optimize ：2 降低延迟",
+  ]) {
+    const parsed = parseCommand(raw);
+    assert.equal(parsed.type, "evolve", raw);
+    assert.equal(parsed.subcommand, "start", raw);
+    assert.equal(parsed.rolecast, "2", raw);
   }
 
   // Evolve & Optimize Rolecast management / empty-goal inspection -> explicitSwarm message (no run ID reserved)
@@ -291,19 +317,28 @@ test("Rolecast commands reach the swarm once and preserve task punctuation", () 
       `/all-in-1-swarm:${mode}:rolecasts`,
       `/all-in-1-swarm:${mode} rolecasts`,
       `/all-in-1-swarm:${mode}:list-rolecast`,
+      `/all-in-1-swarm :${mode}:list-rolecast`,
+      `/all-in-1-swarm :${mode} :list-rolecast`,
       `／all-in-1-swarm：${mode}：list-rolecast`,
+      `／all-in-1-swarm ：${mode} ：list-rolecast`,
       `/all-in-1-swarm-${mode}:list-rolecast`,
+      `/all-in-1-swarm-${mode} :list-rolecast`,
       `/all-in-1-swarm:${mode} list-rolecast`,
       `/all-in-1-swarm:${mode}:edit-rolecast 2 bump slots`,
+      `/all-in-1-swarm :${mode} :edit-rolecast 2 bump slots`,
       `/all-in-1-swarm:${mode} edit-rolecast fast_opt bump slots`,
       `/all-in-1-swarm:${mode}:2`,
+      `/all-in-1-swarm :${mode} :2`,
       `/all-in-1-swarm:${mode}:rolecast2`,
       `/all-in-1-swarm:${mode}:rolecast-fast_opt`,
       `/all-in-1-swarm:${mode} --rolecast 2`,
       `/${mode}:rolecasts`,
       `/${mode}:list-rolecast`,
+      `/${mode} :list-rolecast`,
       `/${mode}:edit-rolecast 2`,
+      `/${mode} :edit-rolecast 2`,
       `/${mode}:2`,
+      `/${mode} :2`,
     ]) {
       const parsed = parseCommand(raw);
       assert.equal(parsed.type, "message", raw);

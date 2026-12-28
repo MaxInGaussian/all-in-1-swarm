@@ -21,6 +21,8 @@ description: >-
 
 ## Unified `/all-in-1-swarm:<subcommand>` Routing
 
+*(Optional whitespace before/after `:` — such as `/all-in-1-swarm :list-rolecast`, `/all-in-1-swarm :2 <task>`, or `/all-in-1-swarm :evolve <goal>` inserted by Antigravity slash autocomplete — is equivalent to `/all-in-1-swarm:<subcommand>`.)*
+
 - `/all-in-1-swarm:evolve` *(legacy alias `/all-in-1-swarm-evolve`; supports Rolecasts `:evolve:allocate-rolecast`, `:evolve:list-rolecast`, `:evolve:edit-rolecast`, `:evolve:rolecasts`, `:evolve:<N> <goal>`, `:evolve --rolecast <N|alias> <goal>`)* → follow [Evolve](../all-in-1-swarm-evolve/SKILL.md) for scored discovery over a frozen baseline.
 - `/all-in-1-swarm:optimize` *(legacy alias `/all-in-1-swarm-optimize`; supports Rolecasts `:optimize:allocate-rolecast`, `:optimize:list-rolecast`, `:optimize:edit-rolecast`, `:optimize:rolecasts`, `:optimize:<N> <goal>`, `:optimize --rolecast <N|alias> <goal>`)* → follow [Optimize](../all-in-1-swarm-optimize/SKILL.md) for bounded refinement of a working baseline.
 - `/all-in-1-swarm:allocate-rolecast`, `/all-in-1-swarm:list-rolecast`, `/all-in-1-swarm:edit-rolecast`, `/all-in-1-swarm:deallocate-rolecast`, `/all-in-1-swarm:rolecasts`, `/all-in-1-swarm:<N>` / `/all-in-1-swarm:rolecast<N>` → follow [Rolecast protocol](references/rolecast-protocol.md).
